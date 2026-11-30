@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const zlib = require('node:zlib');
 const { spawnSync } = require('node:child_process');
 const { createNativeSectionByteReadAuthority, admitSectionBytesNode } = require('@aikdna/kdna-core/sections-bytes-node');
 const { admitSectionRequest, inspectWholeSectionSnapshot } = require('@aikdna/kdna-core/sections-node');
@@ -231,8 +232,25 @@ test('human rendering & review: CJK wrap, --no-wrap, closure notes & Qualified b
     assert.doesNotMatch(selRun.stdout, /触发条\n|替代限\n/);
     assert.match(selRun.stdout, /Qualified by: j:03/);
     assert.match(selRun.stdout, /Related judgment \(closure\) j:03/);
-    // On read@0.13.5, closure peer j:03 is reduced -> explicit reduced-boundaries notice MUST appear
-    assert.match(selRun.stdout, /\[Note: closure boundaries\/exceptions reduced/);
+    // On bundled read@0.13.6, reduced closure peers j:02 & j:03 preserve Scope/Boundaries/Misuse directly!
+    assert.match(selRun.stdout, /若立刻停手会造成更大不可逆损害，须先计算安全停点再退出。/);
+    assert.match(selRun.stdout, /不得把止损规则曲解为在无证据情况下随意放弃核心承诺。/);
+    assert.doesNotMatch(selRun.stdout, /\[Note: closure boundaries\/exceptions reduced/);
+    // Backward-compat fallback: when an older reduced model-view omits boundaries/exceptions, CLI emits explicit disclosure note
+    const strippedReducedHuman = renderReadHuman({
+      view_contract: 'kdna.read.model-view/0.2.0',
+      view: 'body',
+      status: 'ready',
+      fingerprint: { asset: { asset_id: 'asset:legacy', asset_version: '1.0.0' }, request_id: 'r:legacy' },
+      content: {
+        selected: { judgment_ids: ['j:1'] },
+        closure: [
+          { id: 'n1', role: 'judgment', value: { id: 'j:1', focus: 'Main', core_expression: { statement: 'Main claim.' } } },
+          { id: 'n2', role: 'judgment', state: 'reduced', handle_id: 'h:legacy', value: { id: 'j:2', focus: 'Peer', core_expression: { statement: 'Peer claim.' }, markers: { boundaries: 'provided' } } },
+        ],
+      },
+    });
+    assert.match(strippedReducedHuman, /\[Note: closure boundaries\/exceptions reduced \(boundaries=provided\); use --view raw or expand\s+handle h:legacy\]/);
     // Deferred example on j:01 is surfaced with expand hint in --format human
     assert.match(selRun.stdout, /Deferred examples \(1\): example:j:01/);
     assert.match(selRun.stdout, /--session with expand mode/);
@@ -690,12 +708,146 @@ test('scale & navigation: budget alignment at 50/100/300 judgments, stateless --
   }
 });
 
+function rewriteStoredZipEntry(zipBytes, entryName, replacementBytes) {
+  const container = readStoredContainer(zipBytes);
+  assert.ok(container, 'expected valid stored ZIP container');
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  for (const entry of container.entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const localExtraLen = entry.local.readUInt16LE(28);
+    const dataBytes = entry.name === entryName
+      ? replacementBytes
+      : entry.local.subarray(30 + nameBuf.length + localExtraLen);
+    const crc = zlib.crc32(dataBytes) >>> 0;
+
+    const lfh = Buffer.alloc(30 + nameBuf.length);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0x0800, 6);
+    lfh.writeUInt16LE(0, 8);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(dataBytes.length, 18);
+    lfh.writeUInt32LE(dataBytes.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(lfh, 30);
+
+    const cdh = Buffer.alloc(46 + nameBuf.length);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(0x0800, 8);
+    cdh.writeUInt16LE(0, 10);
+    cdh.writeUInt32LE(crc, 16);
+    cdh.writeUInt32LE(dataBytes.length, 20);
+    cdh.writeUInt32LE(dataBytes.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt32LE(offset, 42);
+    nameBuf.copy(cdh, 46);
+
+    localParts.push(lfh, dataBytes);
+    centralParts.push(cdh);
+    offset += lfh.length + dataBytes.length;
+  }
+  const cdBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(container.entries.length, 8);
+  eocd.writeUInt16LE(container.entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+test('bundled Core 0.37.12 + Read 0.13.6 live contracts: catalog_overview, deferred_summary, preserved closure constraints, doctor tuple, and pre-schema LOADER_VERSION_UNSUPPORTED', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-live-contracts-'));
+  try {
+    // 1. Doctor reports exact 0.47.0 / 0.37.12 / 0.13.6 tuple as ok
+    const docRes = runCli(['doctor']);
+    assert.equal(docRes.status, 0, docRes.stdout + docRes.stderr);
+    const doc = JSON.parse(docRes.stdout);
+    assert.equal(doc.status, 'ok');
+    assert.equal(doc.packages.cli.version, '0.47.0');
+    assert.equal(doc.packages.core.version, '0.37.12');
+    assert.equal(doc.packages.read.version, '0.13.6');
+
+    // Create a rich asset via real CLI
+    const draftPath = path.join(dir, 'live.draft.json');
+    const assetPath = path.join(dir, 'live.kdna');
+    fs.writeFileSync(draftPath, JSON.stringify(makeRichZhDraft(), null, 2));
+    assert.equal(runCli(['create', '--draft', draftPath, '--output', assetPath, '--allow-create', '--no-checksums']).status, 0);
+
+    // 2. Live L0 catalog (--view body AND --view raw) emits native content.catalog_overview from Read 0.13.6
+    const catBody = JSON.parse(runCli(['read', assetPath, '--mode', 'catalog', '--allow-read']).stdout);
+    assert.equal(catBody.status, 'catalog_only');
+    assert.ok(catBody.content.catalog_overview, 'Read 0.13.6 body catalog must emit content.catalog_overview');
+    assert.equal(catBody.content.catalog_overview.title, '中文判断渲染与验证套件');
+    assert.equal(catBody.content.catalog_overview.version, '1.1.0');
+    assert.equal(catBody.content.catalog_overview.highest_question, '如何在多判断资产中完整保留边界、例外与章节结构？');
+    assert.equal(catBody.content.catalog_overview.sections.length, 2);
+    assert.equal(catBody.content.catalog_overview.deferred_counts.examples, 1);
+
+    const catRaw = JSON.parse(runCli(['read', assetPath, '--mode', 'catalog', '--view', 'raw', '--allow-read']).stdout);
+    assert.ok(catRaw.envelope.content.catalog_overview, 'Read 0.13.6 raw catalog must also emit content.catalog_overview');
+    assert.equal(catRaw.envelope.content.catalog_overview.sections.length, 2);
+
+    // 3. Live exact_selection (--view body) emits native content.deferred_summary and preserves closure boundaries
+    const selBody = JSON.parse(runCli(['read', assetPath, '--mode', 'exact_selection', '--judgment-id', 'j:01', '--allow-read']).stdout);
+    assert.equal(selBody.status, 'ready');
+    assert.ok(selBody.content.deferred_summary, 'Read 0.13.6 body read must emit content.deferred_summary');
+    assert.equal(selBody.content.deferred_summary.counts_by_kind.example, 1);
+    assert.equal(selBody.content.deferred_summary.items[0].id, 'example:j:01');
+    assert.equal(typeof selBody.content.deferred_summary.items[0].handle_id, 'string');
+    const reducedJ3 = selBody.content.closure.find(n => n.role === 'judgment' && n.value?.id === 'j:03');
+    assert.ok(reducedJ3 && reducedJ3.state === 'reduced', 'j:03 must remain a reduced closure peer');
+    assert.ok(reducedJ3.value.scope?.statement, 'Read 0.13.6 must preserve scope on reduced closure peer');
+    assert.equal(reducedJ3.value.boundaries?.state, 'provided', 'Read 0.13.6 must preserve boundaries on reduced closure peer');
+    assert.equal(reducedJ3.value.misuse?.state, 'provided', 'Read 0.13.6 must preserve misuse on reduced closure peer');
+
+    // 4. Live pre-schema min_loader_version rejection (99.0.0 + unknown future field) emits LOADER_VERSION_UNSUPPORTED / READ_UNSUPPORTED_VERSION
+    const origBytes = fs.readFileSync(assetPath);
+    const origContainer = readStoredContainer(origBytes);
+    const mEntry = origContainer.entries.find(e => e.name === 'kdna.json');
+    const mLocalExtra = mEntry.local.readUInt16LE(28);
+    const manifestObj = JSON.parse(mEntry.local.subarray(30 + Buffer.byteLength('kdna.json') + mLocalExtra).toString('utf8'));
+    manifestObj.compatibility = { ...(manifestObj.compatibility ?? {}), min_loader_version: '99.0.0' };
+    manifestObj.future_schema_extension_field = 'must_not_trigger_schema_error_before_version_gate';
+    const futureBytes = rewriteStoredZipEntry(origBytes, 'kdna.json', Buffer.from(JSON.stringify(manifestObj), 'utf8'));
+    const futureAssetPath = path.join(dir, 'future-99.kdna');
+    fs.writeFileSync(futureAssetPath, futureBytes);
+
+    const valFuture = runCli(['validate', futureAssetPath]);
+    assert.equal(valFuture.status, 1);
+    const valFutureJson = JSON.parse(valFuture.stdout);
+    const valCode = valFutureJson.code ?? valFutureJson.reason ?? valFutureJson.diagnostics?.[0]?.code;
+    assert.equal(valCode, 'LOADER_VERSION_UNSUPPORTED', JSON.stringify(valFutureJson));
+    assert.match(valFuture.stdout, /99\.0\.0/);
+    assert.match(valFuture.stdout, /0\.37\.12/);
+
+    const readFuture = runCli(['read', futureAssetPath, '--mode', 'catalog', '--allow-read']);
+    assert.equal(readFuture.status, 1);
+    const readFutureJson = JSON.parse(readFuture.stdout);
+    const readCode = readFutureJson.code ?? readFutureJson.reason ?? readFutureJson.diagnostic?.code ?? readFutureJson.diagnostics?.[0]?.code;
+    assert.ok(['READ_UNSUPPORTED_VERSION', 'LOADER_VERSION_UNSUPPORTED'].includes(readCode), JSON.stringify(readFutureJson));
+    assert.match(readFuture.stdout, /99\.0\.0/);
+
+    const readFutureHuman = runCli(['read', futureAssetPath, '--mode', 'catalog', '--allow-read', '--format', 'human']);
+    assert.equal(readFutureHuman.status, 1);
+    assert.match(readFutureHuman.stdout, /READ_UNSUPPORTED_VERSION|LOADER_VERSION_UNSUPPORTED/);
+    assert.match(readFutureHuman.stdout, /kdna doctor/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('release hygiene: changelog completeness gate passes on live repo and blocks missing tags or SemVer-base read-contract collisions', () => {
   const repoRoot = path.resolve(__dirname, '..');
   const live = checkChangelog({ root: repoRoot });
   assert.deepEqual(live.failures, [], JSON.stringify(live.failures));
   assert.ok(live.documented.has('0.42.0'));
   assert.ok(live.documented.has('0.46.0'));
+  assert.ok(live.documented.has('0.47.0'));
 
   // Negative control: undocumented tag fails
   const missing = checkChangelog({ root: repoRoot, tags: ['0.46.0', '0.99.0'] });

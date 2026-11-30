@@ -2048,10 +2048,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     // Explicit CLI consent and native request admission precede asset reads.
     const admitted = admitRetainedSectionRequest(request);
     if (admitted.status !== 'admitted_request') { await emitResult(admitted, renderReadHuman); return 1; }
-    // Load whole_asset when catalog needs human/compact enrichment (title, highest_question, reading-sections);
-    // plain JSON catalog keeps the fast catalog-only section path.
-    const wantCatalogOnly = !options['--session'] && request.mode === 'catalog' && view === 'body' && !humanOutput && options['--compact'] !== true;
-    const loadFailure = await ensureRetained(wantCatalogOnly ? 'catalog' : 'whole_asset');
+    // Retain whole_asset snapshot so Read 0.13.6 catalog_overview receives full
+    // asset_declaration metadata (highest_question, reading-sections, deferred_counts).
+    const loadFailure = await ensureRetained('whole_asset');
     if (loadFailure !== null) return loadFailure;
     let result;
     delivered = false;
