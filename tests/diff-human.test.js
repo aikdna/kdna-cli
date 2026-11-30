@@ -124,7 +124,7 @@ test('human: read shapes (body, raw, catalog, rejections)', { skip: !have }, () 
   const body = cli('read', V1, ...SEL).json;
   const text = renderReadHuman(body);
   assert.match(text, /Read: ready \[view body\]/);
-  assert.match(text, /Asset: asset:team-update-format version 1\.0\.0/);
+  assert.match(text, /Asset: A sample author’s team-update preferences · v1\.0\.0 \(asset:team-update-format\)/);
   assert.match(text, /Judgment update:order - Weekly update order/);
   assert.match(text, /completed changes first, then current blockers/);
   const raw = cli('read', V1, ...SEL, '--view', 'raw').json;
@@ -191,11 +191,14 @@ test('compact: strips repeated asset-level bloat but keeps the judgment body', {
   // rejected / non-model-view input is returned unchanged
   const rejected = cli('read', V1, ...SEL, '--view', 'raw', '--budget', '3000').json;
   assert.equal(compactReadResult(rejected), rejected);
-  // --compact + --format human preserves full human-rendered judgment bodies instead of dropping content
+  // --compact + --format human returns explicit KDNA_ARGUMENT_CONFLICT (exit 2), honoring --format human
   const compactHuman = spawnSync(process.execPath, [CLI, 'read', V1, ...SEL, '--compact', '--format', 'human'], { encoding: 'utf8', maxBuffer: 1 << 26 });
-  assert.equal(compactHuman.status, 0, compactHuman.stderr);
-  assert.match(compactHuman.stdout, /Judgment update:order/);
-  assert.match(compactHuman.stdout, /completed changes first/);
+  assert.equal(compactHuman.status, 2);
+  assert.match(compactHuman.stdout, /KDNA_ARGUMENT_CONFLICT/);
+  // Passing compact JSON into renderReadHuman still renders full judgment bodies
+  const humanFromCompact = renderReadHuman(compact);
+  assert.match(humanFromCompact, /Judgment update:order/);
+  assert.match(humanFromCompact, /completed changes first/);
 });
 
 test('compact and human read preserve full mandatory safety closure, relationships, CJK wrapping, and human rejections', async () => {
@@ -472,13 +475,14 @@ test('clean human diff hides IR reference & ID wiring noise by default, shows --
   const orderNode = modRight.ir.nodes.find(n => n.role === 'judgment' && n.target.id === 'update:order');
   orderNode.value.core_expression.statement = 'Blockers always lead before shipped changes.';
   const impactDiff = diffViews(modLeft, modRight);
-  assert.equal(impactDiff.affected_by_change.length, 1);
-  assert.equal(impactDiff.affected_by_change[0].judgment_id, 'update:evidence');
-  assert.equal(impactDiff.affected_by_change[0].affected_by[0].kind, 'support');
+  assert.equal(impactDiff.affected_by_change.length, 2);
+  const byId = Object.fromEntries(impactDiff.affected_by_change.map(e => [e.judgment_id, e]));
+  assert.equal(byId['update:evidence'].affected_by[0].kind, 'support');
+  assert.equal(byId['update:rationale'].affected_by[0].kind, 'complement');
   const impactText = renderDiffHuman(impactDiff);
-  assert.match(impactText, /Affected related judgments \(1 downstream to review\)/);
+  assert.match(impactText, /Affected related judgments \(2 semantic neighbors to review\)/);
   assert.match(impactText, /update:evidence.*support from update:order/);
-  assert.doesNotMatch(impactText, /update:rationale.*complement/);
+  assert.match(impactText, /update:rationale.*complement with update:order/);
 });
 
 test('kdna review renders complete one-page author review sheet and enforces --allow-read & non-overwrite', { skip: !have }, () => {
@@ -689,14 +693,18 @@ test('read --format human and kdna review render Core 0.6.0 conditional exceptio
       const created = spawnSync(process.execPath, [CLI, 'create', '--draft', draftPath, '--output', assetPath, '--allow-create'], { encoding: 'utf8' });
       assert.equal(created.status, 0, created.stdout + created.stderr);
 
-      // 1. read --mode exact_selection --format human (non-compact & compact)
-      for (const extra of [[], ['--compact']]) {
-        const readRun = spawnSync(process.execPath, [
-          CLI, 'read', assetPath, '--mode', 'exact_selection',
-          '--judgment-id', 'j:exc,j:rule,j:open', '--allow-read', '--format', 'human', ...extra,
-        ], { encoding: 'utf8' });
-        assert.equal(readRun.status, 0, readRun.stdout + readRun.stderr);
-        const out = readRun.stdout;
+      // 1. read --mode exact_selection --format human (and --compact rendered via renderReadHuman)
+      const humanReadRun = spawnSync(process.execPath, [
+        CLI, 'read', assetPath, '--mode', 'exact_selection',
+        '--judgment-id', 'j:exc,j:rule,j:open', '--allow-read', '--format', 'human',
+      ], { encoding: 'utf8' });
+      assert.equal(humanReadRun.status, 0, humanReadRun.stdout + humanReadRun.stderr);
+      const compactReadRun = spawnSync(process.execPath, [
+        CLI, 'read', assetPath, '--mode', 'exact_selection',
+        '--judgment-id', 'j:exc,j:rule,j:open', '--allow-read', '--compact',
+      ], { encoding: 'utf8' });
+      assert.equal(compactReadRun.status, 0, compactReadRun.stdout + compactReadRun.stderr);
+      for (const out of [humanReadRun.stdout, renderReadHuman(JSON.parse(compactReadRun.stdout))]) {
         const flat = out.replace(/\s+/g, ' ');
         if (isZh) {
           assert.match(out, /Asset exceptions:/);

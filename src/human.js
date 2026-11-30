@@ -30,11 +30,28 @@ function isCjkBreakable(cp) {
 
 const OPEN_CJK_PUNCT = new Set([...'（《【「『“‘〈〔〖']);
 const CLOSE_CJK_PUNCT = new Set([...'，。！？；：、）》】」』”’〉〕〗…—']);
+const ASCII_OPEN_PUNCT = new Set([...'([{']);
+const ASCII_CLOSE_PUNCT = new Set([...'.,;:!?)]}"\'']);
 
 function displayWidth(str) {
   let w = 0;
   for (const ch of String(str)) w += isEastAsianWide(ch.codePointAt(0)) ? 2 : 1;
   return w;
+}
+
+// Recognize short CJK field labels such as `触发条件：` or `替代限制：` as atomic
+// tokens so hard-wrapping never splits a field label across two lines.
+function matchCjkFieldLabel(chars, start) {
+  let j = start;
+  let count = 0;
+  while (j < chars.length && count < 8 && isCjkBreakable(chars[j].codePointAt(0))) {
+    j++;
+    count++;
+  }
+  if (count >= 2 && j < chars.length && chars[j] === '：') {
+    return j + 1;
+  }
+  return -1;
 }
 
 function tokenizeParagraph(paragraph) {
@@ -49,14 +66,51 @@ function tokenizeParagraph(paragraph) {
       i++;
       continue;
     }
-    if (OPEN_CJK_PUNCT.has(ch) || isCjkBreakable(ch.codePointAt(0))) {
-      let unit = '';
+    // Absorb leading opening quotes/brackets before a CJK character or label.
+    const nextIsCjk = i + 1 < chars.length && (OPEN_CJK_PUNCT.has(chars[i + 1]) || isCjkBreakable(chars[i + 1].codePointAt(0)));
+    if ((ch === '"' || ch === '\'' || ASCII_OPEN_PUNCT.has(ch)) && nextIsCjk) {
+      let unit = ch;
+      i++;
       while (i < chars.length && OPEN_CJK_PUNCT.has(chars[i])) unit += chars[i++];
-      if (i < chars.length && isCjkBreakable(chars[i].codePointAt(0))) unit += chars[i++];
-      while (i < chars.length && CLOSE_CJK_PUNCT.has(chars[i])) unit += chars[i++];
+      const labelEnd = matchCjkFieldLabel(chars, i);
+      if (labelEnd !== -1) {
+        while (i < labelEnd) unit += chars[i++];
+      } else if (i < chars.length && isCjkBreakable(chars[i].codePointAt(0))) {
+        unit += chars[i++];
+      }
+      while (i < chars.length && (CLOSE_CJK_PUNCT.has(chars[i]) || (ASCII_CLOSE_PUNCT.has(chars[i]) && (i + 1 >= chars.length || !/[A-Za-z0-9]/.test(chars[i + 1]))))) {
+        unit += chars[i++];
+      }
       tokens.push({ text: unit, spaceBefore: tokens.length > 0 && sawSpace });
       sawSpace = false;
       continue;
+    }
+    if (OPEN_CJK_PUNCT.has(ch) || isCjkBreakable(ch.codePointAt(0))) {
+      let unit = '';
+      while (i < chars.length && OPEN_CJK_PUNCT.has(chars[i])) unit += chars[i++];
+      const labelEnd = matchCjkFieldLabel(chars, i);
+      if (labelEnd !== -1) {
+        while (i < labelEnd) unit += chars[i++];
+      } else if (i < chars.length && isCjkBreakable(chars[i].codePointAt(0))) {
+        unit += chars[i++];
+      }
+      while (i < chars.length && (CLOSE_CJK_PUNCT.has(chars[i]) || (ASCII_CLOSE_PUNCT.has(chars[i]) && (i + 1 >= chars.length || !/[A-Za-z0-9]/.test(chars[i + 1]))))) {
+        unit += chars[i++];
+      }
+      tokens.push({ text: unit, spaceBefore: tokens.length > 0 && sawSpace });
+      sawSpace = false;
+      continue;
+    }
+    // Avoid stranding standalone closing punctuation (e.g. trailing `"`) onto an orphan line.
+    if (!sawSpace && tokens.length > 0 && (CLOSE_CJK_PUNCT.has(ch) || ASCII_CLOSE_PUNCT.has(ch))) {
+      let punct = '';
+      while (i < chars.length && (CLOSE_CJK_PUNCT.has(chars[i]) || (ASCII_CLOSE_PUNCT.has(chars[i]) && (i + 1 >= chars.length || !/[A-Za-z0-9]/.test(chars[i + 1]))))) {
+        punct += chars[i++];
+      }
+      if (punct) {
+        tokens[tokens.length - 1].text += punct;
+        continue;
+      }
     }
     let word = '';
     while (i < chars.length && !/\s/u.test(chars[i]) && !OPEN_CJK_PUNCT.has(chars[i]) && !isCjkBreakable(chars[i].codePointAt(0))) {
@@ -68,9 +122,13 @@ function tokenizeParagraph(paragraph) {
   return tokens;
 }
 
-function wrap(text, indent = '  ', width = WIDTH) {
-  const indentWidth = displayWidth(indent);
+function wrap(text, indent = '  ', width = WIDTH, options = {}) {
+  const noWrap = options === true || options?.noWrap === true || width === Infinity;
   const paragraphs = String(text ?? '').split('\n');
+  if (noWrap) {
+    return paragraphs.map(p => indent + p).join('\n');
+  }
+  const indentWidth = displayWidth(indent);
   const out = [];
   for (const paragraph of paragraphs) {
     const tokens = tokenizeParagraph(paragraph);
@@ -123,26 +181,348 @@ const SYSTEM_EXPLANATIONS = {
   KDNA_SYSTEM_VALUE_ORDER_MISSING_ENTRIES: 'The value order is scoped to more judgments than it ranks.',
 };
 
-const CODE_NEXT_STEPS = {
-  READ_BUDGET_INSUFFICIENT: 'Retry with a larger --budget (above the required bytes shown); nothing was truncated.',
-  READ_RESPONSE_BUDGET_TOO_SMALL: 'Retry with a larger --budget (default 1000000; 4000000 for whole_asset); no content was delivered.',
-  READ_SELECTION_NOT_FOUND: 'Run `kdna read <file> --mode catalog --allow-read` and use a judgment id it lists.',
-  KDNA_JUDGMENT_ID_UNKNOWN: 'Run `kdna read <file> --mode catalog --allow-read` and select only judgment ids listed in the catalog.',
-  KDNA_READ_PERMISSION_REQUIRED: 'Re-run with --allow-read to grant this one local read.',
-  KDNA_ARGUMENT_INVALID: 'Check the command arguments against `kdna --help`.',
-  KDNA_ASSET_INPUT_INVALID: 'Check that the path is a readable .kdna regular file.',
-  KDNA_MODEL_VIEW_UNAVAILABLE: 'Use --view raw, or install a kdna-read with the model-view projection.',
-  READ_HANDLE_UNKNOWN: 'Request a fresh read and use a handle id that answer returned.',
-  KDNA_PASSWORD_REQUIRED: 'Pass --password-env <var>, --password-prompt (TTY), --password-file <path>, or --password-fd <fd> (3 or higher); passwords are never accepted on the command line.',
-  PROTECTION_AUTHENTICATION_FAILED: 'Check the password supplied via --password-env, --password-prompt, --password-file, or --password-fd; encrypted payload authentication failed.',
-  KDNA_PASSWORD_INVALID: 'Supply a non-empty UTF-8 password via --password-env <var>, --password-prompt, --password-file <path>, or --password-fd <fd>.',
-  KDNA_PASSWORD_SOURCE_REQUIRED: 'Pass --password-env <var>, --password-prompt (TTY), --password-file <path>, or --password-fd <fd> (3 or higher).',
-  KDNA_PASSWORD_ENV_UNSET: 'Set the named environment variable to a non-empty passphrase before running the command.',
-  KDNA_PASSWORD_TTY_REQUIRED: 'Interactive --password-prompt requires a TTY terminal; in non-interactive shells or Agents, use --password-env <var>, --password-file <path>, or --password-fd <fd>.',
-  KDNA_PASSWORD_MISMATCH: 'The two entered passphrases did not match; re-run and enter the same passphrase twice.',
-  KDNA_PASSWORD_PROMPT_CANCELED: 'Passphrase entry was canceled before completion.',
-  READ_SNAPSHOT_UNATTESTED: 'Run `kdna validate <file>` to inspect format and verification diagnostics.',
-};
+const ERROR_CODES = Object.freeze({
+  READ_BUDGET_INSUFFICIENT: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'The complete read response exceeds the active --budget limit.',
+    next: 'Retry with a larger --budget (above the required bytes shown); nothing was truncated.',
+  },
+  READ_RESPONSE_BUDGET_TOO_SMALL: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'The --budget limit is smaller than the rejection envelope itself.',
+    next: 'Retry with a larger --budget (default 1000000; 4000000 for whole_asset); no content was delivered.',
+  },
+  READ_SELECTION_NOT_FOUND: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'One or more requested judgment IDs do not exist in this asset.',
+    next: 'Run `kdna read <file> --mode catalog --allow-read` and use a judgment id it lists.',
+  },
+  KDNA_JUDGMENT_ID_UNKNOWN: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'Requested --judgment-id value was not found in the admitted asset catalog.',
+    next: 'Run `kdna read <file> --mode catalog --allow-read` and select only judgment ids listed in the catalog.',
+  },
+  KDNA_SECTION_UNKNOWN: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'Requested --section identifier did not match any section in kdna.reading-sections/1.',
+    next: 'Run `kdna read <file> --mode catalog --allow-read --format human` and use a listed section id, number, or exact title.',
+  },
+  KDNA_SECTION_UNAVAILABLE: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'The asset does not declare kdna.reading-sections/1 reading sections.',
+    next: 'Select judgments with --judgment-id instead, or declare sections[] in the authoring draft.',
+  },
+  KDNA_READ_PERMISSION_REQUIRED: {
+    category: 'permission',
+    exit_code: 1,
+    summary: 'Local read permission was not granted for this invocation.',
+    next: 'Re-run with --allow-read to grant this one local read.',
+  },
+  KDNA_CREATE_PERMISSION_REQUIRED: {
+    category: 'permission',
+    exit_code: 1,
+    summary: 'Local asset creation permission was not granted for this invocation.',
+    next: 'Re-run with --allow-create to grant creating one new .kdna file.',
+  },
+  KDNA_SOURCE_PERMISSION_REQUIRED: {
+    category: 'permission',
+    exit_code: 1,
+    summary: 'Local source open/pack/convert permission was not granted for this invocation.',
+    next: 'Re-run with --allow-source to grant this source operation.',
+  },
+  KDNA_ARGUMENT_INVALID: {
+    category: 'cli',
+    exit_code: 2,
+    summary: 'One or more CLI flags or positional arguments are missing, unknown, or malformed for this command.',
+    next: 'Inspect the offending flag/value above and compare against `kdna <command> --help`.',
+  },
+  KDNA_ARGUMENT_CONFLICT: {
+    category: 'cli',
+    exit_code: 2,
+    summary: 'Two mutually exclusive CLI flags were combined in the same invocation (for example --compact with --format human).',
+    next: 'Remove one of the conflicting flags: use --compact for lean JSON output, or --format human for human-readable text.',
+  },
+  KDNA_COMMAND_UNAVAILABLE: {
+    category: 'cli',
+    exit_code: 2,
+    summary: 'The requested subcommand is unknown or retired on this CLI surface.',
+    next: 'Run `kdna --help` to see all available commands.',
+  },
+  KDNA_PLAN_ADMISSION_UNAVAILABLE: {
+    category: 'cli',
+    exit_code: 2,
+    summary: 'Public plan admission is not available on this CLI surface.',
+    next: 'Use `kdna read`, `kdna inspect`, or `kdna validate`; reading never authorizes actions.',
+  },
+  KDNA_PLAN_EXECUTION_UNAVAILABLE: {
+    category: 'cli',
+    exit_code: 2,
+    summary: 'Public plan execution (`load`) is not available on this CLI surface.',
+    next: 'Use `kdna read --allow-read` for selective reading; this CLI never executes action plans.',
+  },
+  KDNA_ASSET_INPUT_INVALID: {
+    category: 'io',
+    exit_code: 1,
+    summary: 'The asset path could not be opened as a bounded regular .kdna file.',
+    next: 'Check that the path exists, is a regular file (not a directory/FIFO/symlink), and is within the 25 MiB limit.',
+  },
+  KDNA_AUTHORED_INPUT_INVALID: {
+    category: 'authoring',
+    exit_code: 2,
+    summary: 'The JSON authoring input could not be read or failed strict transport validation.',
+    next: 'Run `kdna validate-input <file> --format human` to pinpoint the exact field and fix hint.',
+  },
+  KDNA_DRAFT_INVALID: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'The kdna.draft/1 input failed schema or TODO placeholder validation.',
+    next: 'Run `kdna validate-input <draft.json> --format human` and fix each reported diagnostic.',
+  },
+  KDNA_INVALID_INIT_MODE: {
+    category: 'authoring',
+    exit_code: 2,
+    summary: 'The --mode passed to `kdna init` is not a supported draft mode.',
+    next: 'Use --mode minimal, interview, works, or research.',
+  },
+  KDNA_INVALID_INIT_LANG: {
+    category: 'authoring',
+    exit_code: 2,
+    summary: 'The --lang passed to `kdna init` is not supported.',
+    next: 'Use --lang en or --lang zh.',
+  },
+  KDNA_OUTPUT_EXISTS: {
+    category: 'io',
+    exit_code: 1,
+    summary: 'The target --output path already exists; KDNA CLI never overwrites existing files.',
+    next: 'Choose a new --output filename (for example bump the version suffix) so earlier artifacts stay preserved.',
+  },
+  KDNA_SAVE_FAILED: {
+    category: 'io',
+    exit_code: 1,
+    summary: 'Atomic file creation failed while writing the output file.',
+    next: 'Verify the parent directory exists and is writable, then retry with a fresh output path.',
+  },
+  KDNA_MODEL_VIEW_UNAVAILABLE: {
+    category: 'read',
+    exit_code: 2,
+    summary: 'The installed @aikdna/kdna-read package does not provide the requested model-view projection.',
+    next: 'Use --view raw, or run `kdna doctor` to verify the installed @aikdna/kdna-read version.',
+  },
+  READ_MODEL_VIEW_UNAVAILABLE: {
+    category: 'read',
+    exit_code: 2,
+    summary: 'The read envelope shape could not be projected by the installed model-view contract.',
+    next: 'Re-run with --view raw to inspect the unprojected library envelope, and run `kdna doctor`.',
+  },
+  READ_MODEL_VIEW_UNSUPPORTED_VERSION: {
+    category: 'read',
+    exit_code: 2,
+    summary: 'The requested --view-accept contract version is not served by this CLI/Read installation.',
+    next: 'Drop --view-accept to use the built-in contract, or upgrade @aikdna/kdna-cli and @aikdna/kdna-read together.',
+  },
+  READ_HANDLE_UNKNOWN: {
+    category: 'read',
+    exit_code: 2,
+    summary: 'The expansion handle_id does not belong to the active process-local session or has expired.',
+    next: 'Request a fresh read in the same `--session` process and pass one of the handle_ids it returned.',
+  },
+  KDNA_READ_SESSION_REQUIRED: {
+    category: 'read',
+    exit_code: 2,
+    summary: 'Expansion (`--mode expand`) requires a process-local `--session` so handles stay bound to their issuing snapshot.',
+    next: 'Use `kdna read <file> --session --allow-read` and send a read followed by an expand request on stdin.',
+  },
+  KDNA_SESSION_JSON_INVALID: {
+    category: 'read',
+    exit_code: 2,
+    summary: 'A stdin line sent to `read --session` was not valid bounded UTF-8 JSON.',
+    next: 'Send one valid JSON ReadRequest object per newline-delimited line on stdin.',
+  },
+  KDNA_SESSION_INPUT_TOO_LARGE: {
+    category: 'read',
+    exit_code: 2,
+    summary: 'A single stdin line sent to `read --session` exceeded the 1 MiB transport line limit.',
+    next: 'Split requests into smaller newline-delimited JSON objects under 1 MiB each.',
+  },
+  KDNA_MULTI_ASSET_TARGET_REQUIRED: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'A multi-asset `--session` request omitted `asset_id` / `selection.asset_id` so the target asset is ambiguous.',
+    next: 'Include `asset_id` (or `selection.asset_id`) matching one of the explicitly provided `--assets` files.',
+  },
+  KDNA_ASSET_ID_UNKNOWN: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'The requested `asset_id` did not match any asset provided via `--assets`.',
+    next: 'Run catalog mode on `--assets` first and use an exact `asset_id` from the allowlisted files.',
+  },
+  KDNA_PASSWORD_REQUIRED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'The target .kdna container is password-protected and no passphrase source was supplied.',
+    next: 'Pass --password-env <var>, --password-prompt (TTY), --password-file <path>, or --password-fd <fd> (3 or higher); passwords are never accepted on the command line.',
+  },
+  PROTECTION_AUTHENTICATION_FAILED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'AEAD decryption/authentication of payload.kdnab failed with the supplied passphrase.',
+    next: 'Check the password supplied via --password-env, --password-prompt, --password-file, or --password-fd; encrypted payload authentication failed.',
+  },
+  KDNA_PASSWORD_INVALID: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'The passphrase read from the configured source was empty or invalid UTF-8.',
+    next: 'Supply a non-empty UTF-8 password via --password-env <var>, --password-prompt, --password-file <path>, or --password-fd <fd>.',
+  },
+  KDNA_PASSWORD_SOURCE_REQUIRED: {
+    category: 'protection',
+    exit_code: 2,
+    summary: 'protect/unprotect requires exactly one explicit passphrase source.',
+    next: 'Pass --password-env <var>, --password-prompt (TTY), --password-file <path>, or --password-fd <fd> (3 or higher).',
+  },
+  KDNA_PASSWORD_ENV_UNSET: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'The environment variable named by --password-env is unset or empty.',
+    next: 'Set the named environment variable to a non-empty passphrase before running the command.',
+  },
+  KDNA_PASSWORD_TTY_REQUIRED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Interactive --password-prompt cannot read a hidden passphrase without an attached TTY.',
+    next: 'Interactive --password-prompt requires a TTY terminal; in non-interactive shells or Agents, use --password-env <var>, --password-file <path>, or --password-fd <fd>.',
+  },
+  KDNA_PASSWORD_MISMATCH: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Passphrase confirmation during `protect --password-prompt` did not match.',
+    next: 'The two entered passphrases did not match; re-run and enter the same passphrase twice.',
+  },
+  KDNA_PASSWORD_PROMPT_CANCELED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Interactive passphrase entry was canceled by the user (Ctrl-C / EOF).',
+    next: 'Passphrase entry was canceled before completion.',
+  },
+  KDNA_PROTECT_FAILED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Password protection failed while encrypting the container.',
+    next: 'Run `kdna validate <file>` on the input asset first; protect accepts valid unprotected 0.6.0 containers.',
+  },
+  KDNA_UNPROTECT_FAILED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Offline decryption failed while unprotecting the container.',
+    next: 'Verify the container is password-protected (`kdna inspect --metadata <file>`) and that the passphrase is correct.',
+  },
+  KDNA_SOURCE_EDITS_INVALID: {
+    category: 'source',
+    exit_code: 2,
+    summary: 'The --edits JSON file passed to source-pack failed shape validation.',
+    next: 'Run `kdna validate-input <edits.json> --format human` to inspect the exact field diagnostics.',
+  },
+  KDNA_SOURCE_SIGNED_CHECKSUMS_REFUSED: {
+    category: 'source',
+    exit_code: 1,
+    summary: 'Cannot regenerate checksums.json on a cryptographically signed container during source-pack.',
+    next: 'Revise from the public authored input with `kdna create`, then sign the new asset again.',
+  },
+  KDNA_SOURCE_ORIGINAL_UNVERIFIED: {
+    category: 'source',
+    exit_code: 1,
+    summary: 'The original container failed verification against --expected-a before repacking.',
+    next: 'Run `kdna inspect <file>` to confirm Digest A and pass that exact sha256:... value to --expected-a.',
+  },
+  KDNA_SOURCE_CHECKSUMS_REFRESH_FAILED: {
+    category: 'source',
+    exit_code: 1,
+    summary: 'Regenerating or self-checking checksums.json on the repacked container failed.',
+    next: 'Inspect the nested `core` diagnostic and run `kdna doctor` to verify Core installation integrity.',
+  },
+  READ_SNAPSHOT_UNATTESTED: {
+    category: 'core',
+    exit_code: 1,
+    summary: 'Core returned a snapshot that could not be attested for whole-asset inspection.',
+    next: 'Run `kdna validate <file>` to inspect format and verification diagnostics.',
+  },
+  READ_INPUT_INVALID: {
+    category: 'core',
+    exit_code: 1,
+    summary: 'The input file is not a valid KDNA container or the ReadRequest schema is invalid.',
+    next: 'Verify the file is a .kdna archive (and in --session mode use `selection.judgment_ids` array, not singular `judgment_id`).',
+  },
+  READ_CORE_INVALID: {
+    category: 'core',
+    exit_code: 1,
+    summary: 'Core rejected the container or authored payload during schema or semantic validation.',
+    next: 'Inspect the `diagnostic` field pointer (or run `kdna validate-input <file> --format human` / `kdna doctor` if the asset targets a newer Core).',
+  },
+  READ_UNSUPPORTED_VERSION: {
+    category: 'core',
+    exit_code: 1,
+    summary: 'The container format, tuple version, or asset compatibility.min_loader_version is outside this CLI/Core release line (Read maps Core LOADER_VERSION_UNSUPPORTED here).',
+    next: 'Inspect diagnostic.field for required vs installed Core versions, run `kdna doctor`, upgrade `@aikdna/kdna-cli`, or for 0.5 public assets use `kdna convert`.',
+  },
+  LOADER_VERSION_UNSUPPORTED: {
+    category: 'core',
+    exit_code: 1,
+    summary: 'The asset declares compatibility.min_loader_version newer than the installed @aikdna/kdna-core.',
+    next: 'Upgrade `@aikdna/kdna-cli` (and its bundled `@aikdna/kdna-core`) to at least the required min_loader_version; run `kdna doctor` to check your current tuple.',
+  },
+  COMPATIBILITY_LOADER_VERSION_UNSUPPORTED: {
+    category: 'core',
+    exit_code: 1,
+    summary: 'The asset declares compatibility.min_loader_version newer than the installed @aikdna/kdna-core.',
+    next: 'Upgrade `@aikdna/kdna-cli` (and its bundled `@aikdna/kdna-core`) to at least the required min_loader_version; run `kdna doctor` to check your current tuple.',
+  },
+  SECTION_TYPED_SHAPE: {
+    category: 'core',
+    exit_code: 1,
+    summary: 'A typed section inside the 0.6.0 container failed schema validation (often caused by an older Core reading newer fields or a malformed section).',
+    next: 'Run `kdna doctor` to check whether your CLI/Core is older than the asset’s min_loader_version, or run `kdna validate <file>` for section diagnostics.',
+  },
+  METADATA_MANIFEST_SHAPE: {
+    category: 'core',
+    exit_code: 1,
+    summary: 'The container kdna.json manifest failed 0.6.0 metadata schema validation.',
+    next: 'Inspect diagnostic.field and run `kdna validate <file>` or `kdna doctor` to check Core compatibility.',
+  },
+  METADATA_PROTECTION_SHAPE: {
+    category: 'core',
+    exit_code: 1,
+    summary: 'The password-protected container metadata failed 0.6.0 protection schema validation.',
+    next: 'Inspect diagnostic.field and verify the container was created with `kdna protect`.',
+  },
+  METADATA_PAYLOAD_SHAPE: {
+    category: 'core',
+    exit_code: 1,
+    summary: 'The container payload metadata header failed 0.6.0 schema validation.',
+    next: 'Inspect diagnostic.field and run `kdna validate <file>` to inspect container integrity.',
+  },
+  SOURCE_INPUT_INVALID: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'Core creation or source-pack rejected the authored input shape.',
+    next: 'Run `kdna validate-input <file> --format human` and compare against docs/authoring-field-reference.md.',
+  },
+  KDNA_CLI_UNAVAILABLE: {
+    category: 'cli',
+    exit_code: 1,
+    summary: 'The CLI process encountered an unexpected runtime or stdout transport failure.',
+    next: 'Run `kdna doctor` to check Node.js (>=22) and installed package integrity.',
+  },
+});
+
+const CODE_NEXT_STEPS = Object.freeze(
+  Object.fromEntries(Object.entries(ERROR_CODES).map(([code, info]) => [code, info.next])),
+);
 
 function nextStep(code, command = 'read') {
   if (code && CODE_NEXT_STEPS[code]) return CODE_NEXT_STEPS[code];
@@ -150,9 +530,116 @@ function nextStep(code, command = 'read') {
   return 'See the diagnostic code above; re-run without --format human for the full JSON diagnostic.';
 }
 
-function assetLine(asset) {
+function pluralJudgments(count) {
+  return `${count} ${count === 1 ? 'judgment' : 'judgments'}`;
+}
+
+function assetLine(asset, { judgmentCount } = {}) {
   if (!isObject(asset)) return null;
-  return `${asset.asset_id ?? '?'} version ${asset.asset_version ?? '?'}` + (asset.judgment_version && asset.judgment_version !== asset.asset_version ? ` (judgments ${asset.judgment_version})` : '');
+  const display = typeof asset.display_name === 'string' && asset.display_name.trim()
+    ? asset.display_name.trim()
+    : (typeof asset.title === 'string' && asset.title.trim() ? asset.title.trim() : null);
+  const version = asset.asset_version ?? asset.version ?? '?';
+  const id = asset.asset_id ?? '?';
+  if (display) {
+    const countPart = typeof judgmentCount === 'number' ? ` · ${pluralJudgments(judgmentCount)}` : '';
+    const jvPart = asset.judgment_version && asset.judgment_version !== version ? ` [judgments ${asset.judgment_version}]` : '';
+    return `${display} · v${version}${countPart}${jvPart} (${id})`;
+  }
+  return `${id} version ${version}` + (asset.judgment_version && asset.judgment_version !== version ? ` (judgments ${asset.judgment_version})` : '');
+}
+
+// Parse `kdna.reading-sections/1` either from a Core IR extension array or a pre-parsed sections array.
+function extractReadingSections(source) {
+  if (!source) return [];
+  if (Array.isArray(source)) {
+    // Already-parsed sections array (e.g. from enriched catalog or review doc)
+    if (source.length > 0 && isObject(source[0]) && Array.isArray(source[0].judgment_ids)) {
+      return source
+        .filter(s => isObject(s) && Array.isArray(s.judgment_ids))
+        .map((s, idx) => ({
+          id: typeof s.id === 'string' && s.id ? s.id : `section:${idx + 1}`,
+          number: typeof s.number === 'string' && s.number ? s.number : String(idx + 1),
+          title: typeof s.title === 'string' && s.title ? s.title : (typeof s.id === 'string' ? s.id : `Section ${idx + 1}`),
+          range: typeof s.range === 'string' && s.range ? s.range : null,
+          judgment_ids: s.judgment_ids.filter(id => typeof id === 'string' && id),
+        }));
+    }
+    // Core IR `extensions[]` array containing `kdna.reading-sections/1`
+    const ext = source.find(e => isObject(e) && (e.definition === 'kdna.reading-sections/1' || e.id === 'extension:reading-sections'));
+    if (!ext || !isObject(ext.value) || ext.value.kind !== 'record' || !Array.isArray(ext.value.fields)) return [];
+    const sectionsField = ext.value.fields.find(f => f?.name === 'sections' && f?.value?.kind === 'list' && Array.isArray(f.value.items));
+    if (!sectionsField) return [];
+    const readTextField = (fields, name) => {
+      const f = fields.find(x => x?.name === name);
+      if (f?.value?.kind === 'text' && typeof f.value.value === 'string' && f.value.value.trim()) return f.value.value.trim();
+      return null;
+    };
+    const out = [];
+    sectionsField.value.items.forEach((item, idx) => {
+      if (!isObject(item) || item.kind !== 'record' || !Array.isArray(item.fields)) return;
+      const jField = item.fields.find(f => f?.name === 'judgment_ids' && f?.value?.kind === 'list' && Array.isArray(f.value.items));
+      const judgment_ids = jField
+        ? jField.value.items.filter(x => x?.kind === 'text' && typeof x.value === 'string' && x.value).map(x => x.value)
+        : [];
+      out.push({
+        id: readTextField(item.fields, 'id') ?? `section:${idx + 1}`,
+        number: readTextField(item.fields, 'number') ?? String(idx + 1),
+        title: readTextField(item.fields, 'title') ?? `Section ${idx + 1}`,
+        range: readTextField(item.fields, 'range'),
+        judgment_ids,
+      });
+    });
+    return out;
+  }
+  if (isObject(source)) {
+    if (Array.isArray(source.sections) && source.sections.length) return extractReadingSections(source.sections);
+    if (Array.isArray(source.extensions) && source.extensions.length) return extractReadingSections(source.extensions);
+  }
+  return [];
+}
+
+function summarizeDeferredFromIndex(assetIndex, expansionHandles, deliveredExampleIds = new Set()) {
+  const collected = [];
+  const seen = new Set();
+  const handleByTargetId = new Map();
+  if (Array.isArray(expansionHandles)) {
+    for (const h of expansionHandles) {
+      const tid = h?.target?.id ?? h?.target_id;
+      const hid = h?.handle_id ?? h?.id;
+      if (typeof tid === 'string' && typeof hid === 'string') handleByTargetId.set(tid, hid);
+    }
+  }
+  if (Array.isArray(assetIndex)) {
+    for (const entry of assetIndex) {
+      if (!isObject(entry) || !isObject(entry.target)) continue;
+      const kind = entry.target.kind;
+      if (kind !== 'example' && kind !== 'revision') continue;
+      const id = entry.target.id;
+      if (!id || seen.has(id) || (kind === 'example' && deliveredExampleIds.has(id))) continue;
+      if (entry.body_delivery === 'inline') continue;
+      seen.add(id);
+      const handleId = typeof entry.handle_id === 'string' ? entry.handle_id : (handleByTargetId.get(id) ?? undefined);
+      collected.push({
+        id,
+        kind,
+        display_name: typeof entry.display_name === 'string' && entry.display_name ? entry.display_name : id,
+        ...(typeof entry.owner_judgment_id === 'string' && entry.owner_judgment_id ? { owner_judgment_id: entry.owner_judgment_id } : {}),
+        ...(handleId ? { handle_id: handleId } : {}),
+      });
+    }
+  }
+  if (!collected.length) return null;
+  // Match @aikdna/kdna-read deferred_summary contract: prioritize example items first, cap at 64.
+  collected.sort((a, b) => (a.kind === 'example' ? 0 : 1) - (b.kind === 'example' ? 0 : 1));
+  const counts_by_kind = {};
+  for (const item of collected) counts_by_kind[item.kind] = (counts_by_kind[item.kind] ?? 0) + 1;
+  return {
+    total: collected.length,
+    counts_by_kind,
+    items: collected.slice(0, 64),
+    ...(collected.length > 64 ? { truncated: true } : {}),
+  };
 }
 
 function statesBlock(states) {
@@ -258,20 +745,148 @@ function codeOf(result) {
     ?? result?.admission_rejection?.code ?? result?.admission_rejection?.diagnostic?.code ?? result?.transport_failure?.code;
 }
 
-function renderRejection(command, result) {
+function renderRejection(command, result, options = {}) {
   const code = codeOf(result);
+  const wrapOpts = options?.noWrap ? { noWrap: true } : {};
   const out = [`${command}: ${result?.status ?? 'unknown status'}${code ? ' ' + code : ''}`];
-  if (typeof result?.message === 'string') out.push(wrap(result.message));
-  else if (typeof result?.reason === 'string' && result.reason !== code) out.push(wrap(result.reason));
+  if (typeof result?.message === 'string') out.push(wrap(result.message, '  ', WIDTH, wrapOpts));
+  else if (typeof result?.reason === 'string' && result.reason !== code) out.push(wrap(result.reason, '  ', WIDTH, wrapOpts));
+  if (isObject(result?.diagnostic)) {
+    const d = result.diagnostic;
+    const parts = [];
+    if (typeof d.flag === 'string') parts.push(`flag: ${d.flag}`);
+    if (d.value !== undefined) parts.push(`value: ${JSON.stringify(d.value)}`);
+    if (typeof d.field === 'string' && d.field) parts.push(`field: ${d.field}`);
+    if (typeof d.reason === 'string' && d.reason) parts.push(`reason: ${d.reason}`);
+    if (typeof d.required_min_loader_version === 'string') parts.push(`required_min_loader_version: ${d.required_min_loader_version}`);
+    if (typeof d.current_core_version === 'string') parts.push(`current_core_version: ${d.current_core_version}`);
+    if (parts.length) out.push(wrap('Detail: ' + parts.join(', '), '  ', WIDTH, wrapOpts));
+    if (typeof d.hint === 'string' && d.hint) out.push(wrap('Hint: ' + d.hint, '  ', WIDTH, wrapOpts));
+  }
+  if (Array.isArray(result?.diagnostics) && result.diagnostics.length) {
+    for (const d of result.diagnostics) {
+      if (isObject(d)) {
+        out.push(wrap(`! [${d.field || '/'}] (${d.code ?? '?'}) ${d.message ?? ''}${d.hint ? ` — Hint: ${d.hint}` : ''}`.trimEnd(), '  ', WIDTH, wrapOpts));
+      }
+    }
+  }
   if (isObject(result?.unencrypted_manifest)) {
     const m = result.unencrypted_manifest;
     const label = [m.asset_id, m.version && `v${m.version}`, m.title && `— ${m.title}`].filter(Boolean).join(' ');
-    if (label) out.push(wrap('Unencrypted manifest: ' + label, ''));
+    if (label) out.push(wrap('Unencrypted manifest: ' + label, '', WIDTH, wrapOpts));
     if (isObject(m.creator) && typeof m.creator.name === 'string') out.push(`Creator: ${m.creator.name}`);
   }
   const step = typeof result?.next === 'string' ? result.next : (code ? nextStep(code, command) : null);
-  if (step) out.push('Next: ' + step);
+  if (step) out.push(wrap('Next: ' + step, '', WIDTH, wrapOpts));
   if (!code && typeof result?.next !== 'string') out.push(pretty(result));
+  return out.join('\n') + '\n';
+}
+
+function renderCreate(result, options = {}) {
+  if (!isObject(result)) return fallback('create: unexpected result', result);
+  if (result.status !== 'saved') return renderRejection('create', result, options);
+  const out = [`Asset created: ${result.output?.file ?? '?'}`];
+  if (typeof result.output?.bytes === 'number') out.push(`Bytes: ${result.output.bytes}`);
+  if (typeof result.output?.sha256 === 'string') out.push('SHA-256: ' + shortDigest('sha256:' + result.output.sha256));
+  if (isObject(result.checksums)) {
+    out.push(`Checksums: ${result.checksums.status ?? 'generated'} (${result.checksums.entry ?? 'checksums.json'}, self-check: ${result.checksums.self_check ?? 'accepted'})`);
+  }
+  if (isObject(result.evidence?.output)) {
+    const o = result.evidence.output;
+    const parts = ['A', 'C', 'E'].filter(k => typeof o[k] === 'string').map(k => `${k} ${shortDigest(o[k])}`);
+    if (parts.length) out.push('Digests: ' + parts.join('  '));
+  }
+  out.push(...statesBlock(result.states));
+  return out.join('\n') + '\n';
+}
+
+function renderCompile(result, options = {}) {
+  if (!isObject(result)) return fallback('compile: unexpected result', result);
+  if (result.status === 'saved') {
+    const out = [`Compiled authored input saved: ${result.output?.file ?? '?'}`];
+    if (typeof result.output?.bytes === 'number') out.push(`Bytes: ${result.output.bytes}`);
+    if (typeof result.output?.sha256 === 'string') out.push('SHA-256: ' + shortDigest('sha256:' + result.output.sha256));
+    if (typeof result.judgment_count === 'number') out.push(`Judgments: ${result.judgment_count}`);
+    return out.join('\n') + '\n';
+  }
+  if (result.manifest && result.payload) {
+    const count = Array.isArray(result.payload.judgments) ? result.payload.judgments.length : 0;
+    const out = [
+      'Compiled authored input: ' + (assetLine({
+        asset_id: result.manifest.asset_id,
+        asset_version: result.manifest.version,
+        title: result.manifest.title,
+      }, { judgmentCount: count }) ?? '(unknown)'),
+      `Compatibility min_loader_version: ${result.manifest.compatibility?.min_loader_version ?? '?'}`,
+      `Judgments: ${count}`,
+    ];
+    return out.join('\n') + '\n';
+  }
+  return renderRejection('compile', result, options);
+}
+
+function renderDoctor(report, options = {}) {
+  if (!isObject(report)) return fallback('doctor: unexpected result', report);
+  const wrapOpts = options?.noWrap ? { noWrap: true } : {};
+  const out = [`KDNA doctor: ${report.status ?? 'unknown'}`];
+  if (isObject(report.node)) {
+    out.push(`Node.js: ${report.node.version ?? '?'} (required ${report.node.required ?? '>=22'}) [${report.node.ok ? 'ok' : 'FAIL'}]`);
+  }
+  if (isObject(report.packages)) {
+    out.push('Packages:');
+    for (const key of ['cli', 'core', 'read']) {
+      const p = report.packages[key];
+      if (!p) continue;
+      const expected = p.expected_version && p.expected_version !== p.version ? ` (expected ${p.expected_version})` : '';
+      out.push(`  ${p.name ?? key}: ${p.version ?? 'missing'}${expected} [${p.ok ? 'ok' : 'MISMATCH'}]`);
+    }
+  }
+  if (isObject(report.contract)) {
+    out.push(`Contract tuple: container ${report.contract.tuple?.container ?? '?'}, core ${report.contract.tuple?.core ?? '?'}, read ${report.contract.tuple?.read ?? '?'}`);
+    out.push(`Model-view projection: ${report.contract.model_view ?? 'unavailable'} [${report.contract.model_view_ok ? 'ok' : 'MISSING'}]`);
+  }
+  if (isObject(report.skills)) {
+    out.push(`Local skills check: ${report.skills.status ?? 'not_checked'}`);
+    if (Array.isArray(report.skills.warnings)) {
+      for (const w of report.skills.warnings) out.push(wrap('! ' + w, '  ', WIDTH, wrapOpts));
+    }
+  }
+  if (Array.isArray(report.issues) && report.issues.length) {
+    out.push('Issues:');
+    for (const issue of report.issues) out.push(wrap('! ' + issue, '  ', WIDTH, wrapOpts));
+  } else {
+    out.push('Issues: none');
+  }
+  if (typeof report.upgrade_command === 'string') {
+    out.push(`Upgrade command: ${report.upgrade_command}`);
+  }
+  return out.join('\n') + '\n';
+}
+
+function renderExplain(info, options = {}) {
+  if (!isObject(info)) return fallback('explain: unexpected result', info);
+  const wrapOpts = options?.noWrap ? { noWrap: true } : {};
+  if (Array.isArray(info.codes)) {
+    const out = [`KDNA error codes (${info.codes.length}):`];
+    for (const entry of info.codes) {
+      out.push(`  ${entry.code} [${entry.category}, exit ${entry.exit_code}] — ${entry.summary}`);
+    }
+    return out.join('\n') + '\n';
+  }
+  if (info.status === 'unknown_code') {
+    const out = [`Unknown error code: ${info.code ?? '?'}`];
+    if (Array.isArray(info.suggestions) && info.suggestions.length) {
+      out.push('Similar codes: ' + info.suggestions.join(', '));
+    }
+    out.push('Run `kdna explain --list` to see all documented error codes.');
+    return out.join('\n') + '\n';
+  }
+  const out = [
+    `Code: ${info.code}`,
+    `Category: ${info.category} (exit ${info.exit_code})`,
+    wrap('Summary: ' + info.summary, '', WIDTH, wrapOpts),
+    wrap('Next: ' + info.next, '', WIDTH, wrapOpts),
+  ];
   return out.join('\n') + '\n';
 }
 
@@ -411,35 +1026,35 @@ function authoredStatement(value) {
     ?? (value?.result?.value?.kind === 'text' ? value.result.value.value : undefined);
 }
 
-function stateBlockLines(label, entry, indent = '  ') {
+function stateBlockLines(label, entry, indent = '  ', wrapOpts = {}) {
   if (!isObject(entry) || entry.state === 'none' || entry.value === null || entry.value === undefined) return [];
   const items = Array.isArray(entry.value) ? entry.value : [entry.value];
   if (!items.length) return [];
   const lines = [`${indent}${label}:`];
   const itemIndent = indent + '    ';
   for (const item of items) {
-    if (typeof item === 'string') lines.push(wrap('- ' + item, itemIndent));
-    else if (isObject(item) && typeof item.statement === 'string') lines.push(wrap(`- ${typeof item.effect === 'string' ? '[' + item.effect + '] ' : ''}${item.statement}`, itemIndent));
-    else lines.push(wrap('- ' + JSON.stringify(item), itemIndent));
+    if (typeof item === 'string') lines.push(wrap('- ' + item, itemIndent, WIDTH, wrapOpts));
+    else if (isObject(item) && typeof item.statement === 'string') lines.push(wrap(`- ${typeof item.effect === 'string' ? '[' + item.effect + '] ' : ''}${item.statement}`, itemIndent, WIDTH, wrapOpts));
+    else lines.push(wrap('- ' + JSON.stringify(item), itemIndent, WIDTH, wrapOpts));
   }
   return lines;
 }
 
-function listBlockLines(label, items, indent = '  ') {
+function listBlockLines(label, items, indent = '  ', wrapOpts = {}) {
   if (!Array.isArray(items) || items.length === 0) return [];
   const lines = [`${indent}${label}:`];
   const itemIndent = indent + '    ';
   for (const item of items) {
-    if (typeof item === 'string') lines.push(wrap('- ' + item, itemIndent));
+    if (typeof item === 'string') lines.push(wrap('- ' + item, itemIndent, WIDTH, wrapOpts));
     else if (isObject(item) && typeof item.statement === 'string') {
       const prefix = typeof item.effect === 'string' ? `[${item.effect}] ` : '';
-      lines.push(wrap(`- ${prefix}${item.statement}`, itemIndent));
-    } else lines.push(wrap('- ' + JSON.stringify(item), itemIndent));
+      lines.push(wrap(`- ${prefix}${item.statement}`, itemIndent, WIDTH, wrapOpts));
+    } else lines.push(wrap('- ' + JSON.stringify(item), itemIndent, WIDTH, wrapOpts));
   }
   return lines;
 }
 
-function renderSharedDeclarations(sharedList) {
+function renderSharedDeclarations(sharedList, wrapOpts = {}) {
   if (!Array.isArray(sharedList) || sharedList.length === 0) return [];
   const lines = ['Shared declarations:'];
   for (const sd of sharedList) {
@@ -448,7 +1063,7 @@ function renderSharedDeclarations(sharedList) {
     const tag = typeof sd.name === 'string' && sd.name.trim() ? `${kind}: ${sd.name.trim()}` : kind;
     const values = Array.isArray(sd.value) ? sd.value : (typeof sd.value === 'string' ? [sd.value] : []);
     if (values.length === 0 && typeof sd.statement === 'string') values.push(sd.statement);
-    for (const v of values) lines.push(wrap(`- [${tag}] ${v}`, '  '));
+    for (const v of values) lines.push(wrap(`- [${tag}] ${v}`, '  ', WIDTH, wrapOpts));
   }
   return lines.length > 1 ? lines : [];
 }
@@ -481,396 +1096,8 @@ function conditionStatement(cond, fallbackId = null) {
   return fallbackId;
 }
 
-function exceptionBlockLines(label, entryOrItems, conditionsById, isZh, indent = '  ') {
-  let items;
-  if (Array.isArray(entryOrItems)) {
-    items = entryOrItems;
-  } else if (isObject(entryOrItems)) {
-    if (entryOrItems.state === 'none' || entryOrItems.value === null || entryOrItems.value === undefined) return [];
-    items = Array.isArray(entryOrItems.value) ? entryOrItems.value : [entryOrItems.value];
-  } else {
-    return [];
-  }
-  if (!items.length) return [];
-  const lines = [`${indent}${label}:`];
-  const itemIndent = indent + '    ';
-  for (const item of items) {
-    if (typeof item === 'string') lines.push(wrap('- ' + item, itemIndent));
-    else if (isObject(item)) lines.push(wrap('- ' + formatExceptionText(item, conditionsById, isZh), itemIndent));
-    else lines.push(wrap('- ' + JSON.stringify(item), itemIndent));
-  }
-  return lines;
-}
-
-function renderJudgmentEntry(headingPrefix, id, value, reasonsByJudgment, reasonsById, examplesByJudgment, languages, conditionsById = new Map()) {
-  const out = ['', `${headingPrefix} ${id}${value.focus ? ' - ' + value.focus : ''}`];
-  const useEnglishRoles = preferEnglishRoles(languages, value);
-  const statement = authoredStatement(value);
-  if (statement) out.push(wrap(statement));
-  if (value.form === 'rule') {
-    out.push(wrap(`Form: ${useEnglishRoles ? 'rule (result-forming rule)' : 'rule（结果形成规则）'}`, '  '));
-    if (isObject(value.formation_rule)) {
-      if (typeof value.formation_rule.statement === 'string' && value.formation_rule.statement.trim()) {
-        out.push(wrap('Formation rule: ' + value.formation_rule.statement.trim(), '  '));
-      }
-      const ruleConds = (Array.isArray(value.formation_rule.condition_refs) ? value.formation_rule.condition_refs : [])
-        .map(ref => {
-          const cid = typeof ref === 'string' ? ref : ref?.id;
-          return conditionStatement(cid ? conditionsById.get(cid) : null, cid ?? null);
-        })
-        .filter(Boolean);
-      if (ruleConds.length) {
-        out.push('  Rule conditions:');
-        for (const c of ruleConds) out.push(wrap('- ' + c, '      '));
-      }
-    }
-  }
-  if (value.answer_kind === 'other' && isObject(value.answer_other)) {
-    const ao = value.answer_other;
-    const name = typeof ao.name === 'string' && ao.name.trim() ? ao.name.trim() : (useEnglishRoles ? 'Undecided' : '待定');
-    const def = typeof ao.definition === 'string' && ao.definition.trim() ? ao.definition.trim() : '';
-    const excl = typeof ao.exclusion_reason === 'string' && ao.exclusion_reason.trim() ? ao.exclusion_reason.trim() : '';
-    const line = useEnglishRoles
-      ? `Answer kind: other [open/undecided] - ${name}${def ? ': ' + def : ''}${excl ? ' (exclusion: ' + excl + ')' : ''}`
-      : `Answer kind: other（开放/待定）— ${name}${def ? '：' + def : ''}${excl ? '（说明：' + excl + '）' : ''}`;
-    out.push(wrap(line, '  '));
-  }
-  if (value.scope?.statement) out.push(wrap('Scope: ' + value.scope.statement, '  '));
-
-  // Method + components
-  const methodTerm = value.method?.method?.term;
-  const components = Array.isArray(value.method?.components) ? value.method.components : [];
-  if (methodTerm || components.length) {
-    out.push(`  Method (${methodTerm ?? 'unspecified'}):`);
-    for (const comp of components) {
-      if (!isObject(comp) || typeof comp.statement !== 'string') continue;
-      const rawRole = comp.role ?? 'component';
-      const mTerm = comp.method?.term ?? methodTerm;
-      const roleLabel = useEnglishRoles
-        ? (englishAliasFor(mTerm, rawRole) ?? rawRole)
-        : (chineseLabelFor(mTerm, rawRole) ?? rawRole);
-      out.push(wrap(`- [${roleLabel}] ${comp.statement}`, '      '));
-    }
-  }
-
-  // Reasons (from reason_refs or judgment_ref match)
-  const matchedReasons = [];
-  const seenReasonIds = new Set();
-  if (Array.isArray(value.reason_refs)) {
-    for (const ref of value.reason_refs) {
-      const r = reasonsById.get(ref);
-      if (r && !seenReasonIds.has(r.id)) { seenReasonIds.add(r.id); matchedReasons.push(r); }
-    }
-  }
-  for (const r of (reasonsByJudgment.get(id) ?? [])) {
-    const key = r.id ?? r.statement;
-    if (!seenReasonIds.has(key)) { seenReasonIds.add(key); matchedReasons.push(r); }
-  }
-  if (matchedReasons.length) {
-    out.push('  Reasons:');
-    for (const r of matchedReasons) {
-      if (typeof r.statement === 'string') out.push(wrap(`- ${r.statement}`, '      '));
-    }
-  }
-
-  out.push(...stateBlockLines('Boundaries', value.boundaries, '  '));
-  out.push(...exceptionBlockLines('Exceptions', value.exceptions, conditionsById, !useEnglishRoles, '  '));
-  out.push(...stateBlockLines('Misuse', value.misuse, '  '));
-
-  // Examples adopting this judgment
-  const exList = examplesByJudgment.get(id) ?? [];
-  if (exList.length) {
-    out.push('  Examples:');
-    for (const ex of exList) {
-      const resultText = Array.isArray(ex.results) && ex.results[0]?.statement ? ` => ${ex.results[0].statement}` : '';
-      const summary = [ex.title && `[${ex.title}]`, ex.context, ex.application && `-> ${ex.application}${resultText}`].filter(Boolean).join(' ');
-      if (summary) out.push(wrap('- ' + summary, '      '));
-    }
-  }
-  return out;
-}
-
-function renderRelationshipsBlock(relationships) {
-  if (!Array.isArray(relationships) || relationships.length === 0) return [];
-  const lines = ['', `Relationships (${relationships.length}):`];
-  for (const rel of relationships) {
-    if (!isObject(rel)) continue;
-    const kind = rel.kind?.term ?? rel.kind ?? 'relation';
-    const parts = Array.isArray(rel.participants)
-      ? rel.participants.map(p => `${p?.role?.term ? p.role.term + ':' : ''}${p?.judgment_ref ?? '?'}`).join(' -> ')
-      : (rel.id ?? '');
-    const stmt = typeof rel.statement === 'string' && rel.statement.trim() ? ` — ${rel.statement}` : '';
-    lines.push(wrap(`- [${kind}] ${parts}${stmt}`, '  '));
-  }
-  return lines;
-}
-
-function indexReasonsAndExamples(reasons, examples) {
-  const reasonsById = new Map();
-  const reasonsByJudgment = new Map();
-  for (const r of (reasons ?? [])) {
-    if (!isObject(r)) continue;
-    if (r.id) reasonsById.set(r.id, r);
-    if (r.judgment_ref) {
-      if (!reasonsByJudgment.has(r.judgment_ref)) reasonsByJudgment.set(r.judgment_ref, []);
-      reasonsByJudgment.get(r.judgment_ref).push(r);
-    }
-  }
-  const examplesByJudgment = new Map();
-  for (const ex of (examples ?? [])) {
-    if (!isObject(ex)) continue;
-    const adopted = Array.isArray(ex.adopted_judgments) ? ex.adopted_judgments : [];
-    for (const a of adopted) {
-      const jid = a?.judgment_id;
-      if (jid) {
-        if (!examplesByJudgment.has(jid)) examplesByJudgment.set(jid, []);
-        examplesByJudgment.get(jid).push(ex);
-      }
-    }
-  }
-  return { reasonsById, reasonsByJudgment, examplesByJudgment };
-}
-
-function renderRead(result) {
-  if (!isObject(result)) return fallback('read: unexpected result', result);
-  const n = normalizeRead(result);
-  const out = [`Read: ${n.status ?? 'unknown'}${n.mode ? ' (' + n.mode + ')' : ''}${n.view ? ' [view ' + n.view + ']' : ''}`];
-  const asset = assetLine(n.asset);
-  if (asset) out.push('Asset: ' + asset);
-  if (n.request_id) out.push('Request: ' + n.request_id);
-  const code = codeOf(result);
-  const failed = !['ready', 'catalog_only', 'accepted', 'complete'].includes(n.status);
-  if (failed || code) {
-    out.push('Code: ' + (code ?? '(none given)'));
-    if (typeof result.message === 'string') out.push(wrap(result.message));
-    else if (typeof result.reason === 'string' && result.reason !== code) out.push(wrap(result.reason));
-    if (Array.isArray(result.unknown_judgment_ids) && result.unknown_judgment_ids.length) {
-      out.push(wrap('Unknown judgment IDs: ' + result.unknown_judgment_ids.join(', ')));
-    }
-    if (Array.isArray(result.catalog_judgment_ids) && result.catalog_judgment_ids.length) {
-      out.push(wrap('Catalog judgment IDs: ' + result.catalog_judgment_ids.join(', ')));
-    }
-  }
-  if (n.budget) {
-    const num = v => (typeof v === 'string' && /^[0-9]+$/.test(v) ? String(BigInt(v)) : String(v ?? '?'));
-    out.push(`Budget: required ${num(n.budget.required_bytes)} bytes, limit ${num(n.budget.limit_bytes)} bytes`);
-  }
-
-  if (n.shape === 'compact') {
-    const c = n.compactData;
-    if (Array.isArray(c.catalog)) {
-      out.push(`Catalog (${c.catalog.length} judgment${c.catalog.length === 1 ? '' : 's'})`);
-      for (const entry of c.catalog) out.push(`  - ${entry?.judgment_id ?? '?'}  ${entry?.focus ?? ''}`.trimEnd());
-    }
-    const judgments = Array.isArray(c.judgments) ? c.judgments : [];
-    const related = Array.isArray(c.related_judgments) ? c.related_judgments : [];
-    if (judgments.length) {
-      if (c.asset?.title) out.push('Title: ' + c.asset.title);
-      if (c.asset?.scope) out.push(wrap('Asset scope: ' + c.asset.scope, ''));
-      const hq = c.declarations?.highest_question?.value ?? (typeof c.declarations?.highest_question === 'string' ? c.declarations.highest_question : null);
-      if (hq) out.push(wrap('Highest question: ' + hq, ''));
-      const compactLangs = c.asset?.languages;
-      const conditionsById = indexConditions(c.declarations?.conditions);
-      const assetUseEnglish = preferEnglishRoles(compactLangs, judgments[0]?.body);
-      out.push(...renderSharedDeclarations(c.declarations?.shared_declarations));
-      out.push(...stateBlockLines('Asset boundaries', c.declarations?.boundaries, ''));
-      out.push(...exceptionBlockLines('Asset exceptions', c.declarations?.exceptions, conditionsById, !assetUseEnglish, ''));
-      out.push(...stateBlockLines('Asset anti-misuse', c.declarations?.misuse, ''));
-      out.push('Selected: ' + judgments.map(j => j.id).join(', '));
-      const { reasonsById, reasonsByJudgment, examplesByJudgment } = indexReasonsAndExamples(c.reasons, c.examples);
-      for (const j of judgments) {
-        if (isObject(j?.body)) out.push(...renderJudgmentEntry('Judgment', j.id, j.body, reasonsByJudgment, reasonsById, examplesByJudgment, compactLangs, conditionsById));
-      }
-      for (const j of related) {
-        if (isObject(j?.body)) out.push(...renderJudgmentEntry('Related judgment (closure)', j.id, j.body, reasonsByJudgment, reasonsById, examplesByJudgment, compactLangs, conditionsById));
-      }
-      out.push(...renderRelationshipsBlock(c.relationships));
-    }
-    if (Array.isArray(c.missing) && c.missing.length) out.push('', `Missing: ${c.missing.length} item(s) referenced but not present`);
-  } else if (isObject(n.content)) {
-    const content = n.content;
-    const ids = selectedIds(content);
-    const closure = collectClosure(content);
-    if (Array.isArray(content.catalog) && (n.status === 'catalog_only' || (ids.length === 0 && closure.selectedJudgments.length === 0))) {
-      out.push(`Catalog (${content.catalog.length} judgment${content.catalog.length === 1 ? '' : 's'})`);
-      for (const entry of content.catalog) out.push(`  - ${entry?.judgment_id ?? '?'}  ${entry?.focus ?? ''}`.trimEnd());
-    }
-    if (closure.selectedJudgments.length || ids.length) {
-      if (closure.declaration?.title) out.push('Title: ' + closure.declaration.title);
-      if (closure.declaration?.scope?.statement) out.push(wrap('Asset scope: ' + closure.declaration.scope.statement, ''));
-      const hq = closure.declaration?.declarations?.highest_question?.value;
-      if (typeof hq === 'string') out.push(wrap('Highest question: ' + hq, ''));
-      const declLangs = closure.declaration?.languages ?? n.asset?.languages;
-      const conditionsById = indexConditions(closure.assetConditions);
-      const assetUseEnglish = preferEnglishRoles(declLangs, closure.selectedJudgments[0]?.node?.value);
-      out.push(...renderSharedDeclarations(closure.sharedDeclarations));
-      if (closure.assetBoundaries.length) out.push(...listBlockLines('Asset boundaries', closure.assetBoundaries, ''));
-      else out.push(...stateBlockLines('Asset boundaries', closure.declaration?.declarations?.boundaries, ''));
-      if (closure.assetExceptions.length) out.push(...exceptionBlockLines('Asset exceptions', closure.assetExceptions, conditionsById, !assetUseEnglish, ''));
-      if (closure.assetMisuse.length) out.push(...listBlockLines('Asset anti-misuse', closure.assetMisuse, ''));
-      if (ids.length) out.push('Selected: ' + ids.join(', '));
-      const { reasonsById, reasonsByJudgment, examplesByJudgment } = indexReasonsAndExamples(closure.reasons, closure.examples);
-      for (const { id, node } of closure.selectedJudgments) {
-        out.push(...renderJudgmentEntry('Judgment', id, node.value, reasonsByJudgment, reasonsById, examplesByJudgment, declLangs, conditionsById));
-      }
-      for (const { id, node } of closure.relatedJudgments) {
-        out.push(...renderJudgmentEntry('Related judgment (closure)', id, node.value, reasonsByJudgment, reasonsById, examplesByJudgment, declLangs, conditionsById));
-      }
-      out.push(...renderRelationshipsBlock(closure.relationships));
-    }
-    if (Array.isArray(content.missing) && content.missing.length) out.push('', `Missing: ${content.missing.length} item(s) referenced but not present`);
-  }
-
-  const deferred = [...(n.omissions ?? []), ...(Array.isArray(n.omitted?.content) ? n.omitted.content.map(field => ({ state: 'omitted_in_view', field })) : [])];
-  if (n.handles?.length) out.push('', `Expansion handles (${n.handles.length}): ` + n.handles.join(', '), '  Use --session with expand mode to fetch deferred content.');
-  const real = deferred.filter(entry => entry?.state === 'explicitly_omitted' && entry.reason);
-  for (const entry of real) out.push(`Deferred: ${entry.field ?? '?'} on ${entry.target ?? '?'} (${entry.reason}${entry.expandable ? ', expandable' : ''})`);
-  if (n.omitted?.content?.length) out.push('Omitted from this view: ' + n.omitted.content.join(', ') + ' (use --view raw for everything).');
-  if (n.attested) out.push('Attested: ' + Object.entries(n.attested).map(([k, v]) => `${k} ${shortDigest(v)}`).join('  '));
-  if (n.diagnostics?.length) out.push(...diagnosticsBlock(n.diagnostics));
-  if (failed) {
-    const step = typeof result?.next === 'string' ? result.next : nextStep(code, 'read');
-    out.push('Next: ' + step);
-  }
-  if (n.shape === 'bare' && !code && !isObject(n.content)) out.push(pretty(result));
-  return out.join('\n') + '\n';
-}
-
-// ---- compact ----------------------------------------------------------------------------------------
-
-const EMPTY_STATES = new Set(['none']);
-function prune(value) {
-  if (Array.isArray(value)) {
-    const items = value.map(prune).filter(item => item !== undefined);
-    return items.length ? items : undefined;
-  }
-  if (isObject(value)) {
-    if (EMPTY_STATES.has(value.state) && (value.value === null || value.value === undefined)) return undefined;
-    const out = {};
-    for (const [key, item] of Object.entries(value)) {
-      const kept = prune(item);
-      if (kept !== undefined) out[key] = kept;
-    }
-    return Object.keys(out).length ? out : undefined;
-  }
-  return value === null ? undefined : value;
-}
-
-/**
- * Closure-preserving lean projection of a model-view (`--view body`) read result, for `read --compact`.
- *
- * Strips repeated IR wrapper boilerplate (`content.declarations` & `content.closure` node envelopes,
- * SHA-1 `references` edge graph, `provenance`, `fingerprint.omitted`/`recovery`, full 45-entry `catalog`
- * when judgment bodies are delivered, and per-judgment `result_contract` / `method_interpretation`)
- * WHILE preserving 100% of mandatory safety and reasoning closure:
- *   - `judgments`: selected judgment bodies (`{id, focus, body}`);
- *   - `related_judgments`: non-selected upstream/qualifying/conflicting judgments pulled in by Core's
- *     mandatory closure (when present);
- *   - `declarations`: asset-level declarations (`highest_question`, plus resolved asset-wide
- *     `boundaries`, `misuse`, `conditions`, `exceptions`, and `shared_declarations` from closure nodes);
- *   - `relationships`: non-empty inter-judgment relationships (`support`, `qualify`, `conflict`, `complement`);
- *   - `reasons`, `materials`, `examples`, `sources`: closure nodes referenced by the delivered judgments
- *     (omitted when empty).
- */
-function compactReadResult(projected) {
-  if (!isObject(projected) || !isObject(projected.content) || !(projected.view_contract || projected.fingerprint)) return projected;
-  const { content } = projected, fp = projected.fingerprint ?? {};
-  const closure = collectClosure(content);
-  const { declaration } = closure;
-  const asset = prune({
-    ...(fp.asset ?? {}),
-    title: declaration?.title,
-    scope: declaration?.scope?.statement,
-    ...(Array.isArray(declaration?.languages) && declaration.languages.length ? { languages: declaration.languages } : {}),
-  });
-  const mapJudgment = ({ id, node }) => {
-    const { result_contract, method_interpretation, ...body } = node.value; // eslint-disable-line no-unused-vars
-    return { id, focus: node.value.focus ?? null, body: prune(body) ?? {} };
-  };
-  const judgments = closure.selectedJudgments.map(mapJudgment);
-  const relatedJudgments = closure.relatedJudgments.map(mapJudgment);
-
-  const out = {
-    compact: 'kdna.read.compact/1',
-    view_contract: projected.view_contract,
-    view: projected.view,
-    status: projected.status,
-    request_id: fp.request_id,
-    snapshot_id: fp.snapshot_id,
-    asset,
-  };
-  if (fp.attested) out.attested = fp.attested;
-  if (judgments.length) out.judgments = judgments;
-  else if (Array.isArray(content.catalog)) out.catalog = content.catalog.map(entry => ({ judgment_id: entry?.judgment_id, focus: entry?.focus ?? null }));
-  if (relatedJudgments.length) out.related_judgments = relatedJudgments;
-
-  const declaredBase = isObject(declaration?.declarations) ? { ...declaration.declarations } : {};
-  if (closure.assetBoundaries.length) {
-    declaredBase.boundaries = { state: 'provided', value: closure.assetBoundaries };
-  } else if (isObject(declaredBase.boundaries) && declaredBase.boundaries.state === 'provided' && declaredBase.boundaries.value === undefined) {
-    delete declaredBase.boundaries;
-  }
-  if (closure.assetMisuse.length) declaredBase.misuse = { state: 'provided', value: closure.assetMisuse };
-  if (closure.assetConditions.length) declaredBase.conditions = closure.assetConditions;
-  if (closure.assetExceptions.length) declaredBase.exceptions = closure.assetExceptions;
-  if (closure.sharedDeclarations.length) declaredBase.shared_declarations = closure.sharedDeclarations;
-
-  const declared = prune(declaredBase);
-  if (declared) out.declarations = declared;
-  const relationships = prune(closure.relationships);
-  if (relationships) out.relationships = relationships;
-  const reasons = prune(closure.reasons);
-  if (reasons) out.reasons = reasons;
-  const materials = prune(closure.materials);
-  if (materials) out.materials = materials;
-  const examples = prune(closure.examples);
-  if (examples) out.examples = examples;
-  const sources = prune(closure.sources);
-  if (sources) out.sources = sources;
-
-  const handles = handleIds(content);
-  if (handles.length) out.expansion_handles = handles;
-  if (Array.isArray(content.missing) && content.missing.length) out.missing = content.missing;
-  for (const key of Object.keys(out)) if (out[key] === undefined) delete out[key];
-  return out;
-}
-
-function renderInspectHuman(result) { return safe(renderInspect, result, 'inspect'); }
-function renderValidateHuman(result) { return safe(renderValidate, result, 'validate'); }
-function renderReadHuman(result) { return safe(renderRead, result, 'read'); }
-function renderRejectionHuman(command, result) { return safe(r => renderRejection(command, r), result, command); }
-
-function renderValidateInput(result) {
-  if (!isObject(result)) return fallback('validate-input: unexpected result', result);
-  if (result.status === 'valid') {
-    const out = [
-      `Valid input: yes (kind ${result.input_kind ?? '?'}, judgments ${result.judgment_count ?? '?'})`,
-      'Diagnostics: none',
-    ];
-    const advisories = Array.isArray(result.advisories) ? result.advisories : [];
-    if (advisories.length === 0) out.push('Advisories: none');
-    else {
-      out.push('Advisories (non-blocking):');
-      for (const adv of advisories) {
-        out.push(`  * [${adv?.code ?? '?'}] ${adv?.path ?? '?'}: ${adv?.message ?? ''}`.trimEnd());
-      }
-    }
-    return out.join('\n') + '\n';
-  }
-  const diags = Array.isArray(result.diagnostics) ? result.diagnostics : [];
-  const out = [`Valid input: no (${diags.length} diagnostic${diags.length === 1 ? '' : 's'})`];
-  for (const d of diags) {
-    out.push(`  ! [${d?.field || '/'}] (${d?.code ?? '?'}) ${d?.message ?? ''}${d?.hint ? ` — Hint: ${d.hint}` : ''}`.trimEnd());
-  }
-  return out.join('\n') + '\n';
-}
-
-function renderValidateInputHuman(result) { return safe(renderValidateInput, result, 'validate-input'); }
-
-// ---- one-page author review sheet (`kdna review`) ---------------------------------------------------
-
-function formatExceptionText(exc, conditionsById, isZh) {
-  if (!isObject(exc)) return String(exc ?? '');
+function exceptionParts(exc, conditionsById, isZh) {
+  if (!isObject(exc)) return { stmt: String(exc ?? ''), when: null, effectText: null };
   const rawRefs = [];
   if (exc.when !== undefined && exc.when !== null) rawRefs.push(exc.when);
   if (Array.isArray(exc.condition_refs)) rawRefs.push(...exc.condition_refs);
@@ -904,6 +1131,717 @@ function formatExceptionText(exc, conditionsById, isZh) {
     }
   }
   const stmt = typeof exc.statement === 'string' && exc.statement.trim() ? exc.statement.trim() : null;
+  return { stmt, when, effectText };
+}
+
+function exceptionBlockLines(label, entryOrItems, conditionsById, isZh, indent = '  ', wrapOpts = {}) {
+  let items;
+  if (Array.isArray(entryOrItems)) {
+    items = entryOrItems;
+  } else if (isObject(entryOrItems)) {
+    if (entryOrItems.state === 'none' || entryOrItems.value === null || entryOrItems.value === undefined) return [];
+    items = Array.isArray(entryOrItems.value) ? entryOrItems.value : [entryOrItems.value];
+  } else {
+    return [];
+  }
+  if (!items.length) return [];
+  const lines = [`${indent}${label}:`];
+  const itemIndent = indent + '    ';
+  const subIndent = indent + '      ';
+  for (const item of items) {
+    if (typeof item === 'string') {
+      lines.push(wrap('- ' + item, itemIndent, WIDTH, wrapOpts));
+    } else if (isObject(item)) {
+      const { stmt, when, effectText } = exceptionParts(item, conditionsById, isZh);
+      const parts = [stmt, when, effectText].filter(Boolean);
+      if (parts.length === 0) {
+        lines.push(wrap('- ' + (item.id ?? 'exception'), itemIndent, WIDTH, wrapOpts));
+      } else {
+        lines.push(wrap('- ' + parts[0], itemIndent, WIDTH, wrapOpts));
+        for (let i = 1; i < parts.length; i++) {
+          lines.push(wrap(parts[i], subIndent, WIDTH, wrapOpts));
+        }
+      }
+    } else {
+      lines.push(wrap('- ' + JSON.stringify(item), itemIndent, WIDTH, wrapOpts));
+    }
+  }
+  return lines;
+}
+
+function indexQualifiers(relationships) {
+  const byTarget = new Map();
+  if (!Array.isArray(relationships)) return byTarget;
+  for (const rel of relationships) {
+    if (!isObject(rel)) continue;
+    const kind = rel.kind?.term ?? rel.kind;
+    if (kind !== 'qualify') continue;
+    const parts = Array.isArray(rel.participants) ? rel.participants : [];
+    const qualifier = parts.find(p => (p?.role?.term ?? p?.role) === 'qualifier')?.judgment_ref;
+    const qualified = parts.find(p => (p?.role?.term ?? p?.role) === 'qualified')?.judgment_ref;
+    if (!qualifier || !qualified) continue;
+    if (!byTarget.has(qualified)) byTarget.set(qualified, []);
+    byTarget.get(qualified).push({
+      qualifier_id: qualifier,
+      statement: typeof rel.statement === 'string' && rel.statement.trim() ? rel.statement.trim() : null,
+    });
+  }
+  return byTarget;
+}
+
+function renderJudgmentEntry(headingPrefix, id, value, reasonsByJudgment, reasonsById, examplesByJudgment, languages, conditionsById = new Map(), extra = {}) {
+  const wrapOpts = extra?.wrapOpts ?? {};
+  const nodeMeta = extra?.nodeMeta ?? null;
+  const qualifiersByTarget = extra?.qualifiersByTarget ?? null;
+  const focusById = extra?.focusById ?? null;
+  const out = ['', `${headingPrefix} ${id}${value.focus ? ' - ' + value.focus : ''}`];
+  const useEnglishRoles = preferEnglishRoles(languages, value);
+  const statement = authoredStatement(value);
+  if (statement) out.push(wrap(statement, '  ', WIDTH, wrapOpts));
+  if (value.form === 'rule') {
+    out.push(wrap(`Form: ${useEnglishRoles ? 'rule (result-forming rule)' : 'rule（结果形成规则）'}`, '  ', WIDTH, wrapOpts));
+    if (isObject(value.formation_rule)) {
+      if (typeof value.formation_rule.statement === 'string' && value.formation_rule.statement.trim()) {
+        out.push(wrap('Formation rule: ' + value.formation_rule.statement.trim(), '  ', WIDTH, wrapOpts));
+      }
+      const ruleConds = (Array.isArray(value.formation_rule.condition_refs) ? value.formation_rule.condition_refs : [])
+        .map(ref => {
+          const cid = typeof ref === 'string' ? ref : ref?.id;
+          return conditionStatement(cid ? conditionsById.get(cid) : null, cid ?? null);
+        })
+        .filter(Boolean);
+      if (ruleConds.length) {
+        out.push('  Rule conditions:');
+        for (const c of ruleConds) out.push(wrap('- ' + c, '      ', WIDTH, wrapOpts));
+      }
+    }
+  }
+  if (value.answer_kind === 'other' && isObject(value.answer_other)) {
+    const ao = value.answer_other;
+    const name = typeof ao.name === 'string' && ao.name.trim() ? ao.name.trim() : (useEnglishRoles ? 'Undecided' : '待定');
+    const def = typeof ao.definition === 'string' && ao.definition.trim() ? ao.definition.trim() : '';
+    const excl = typeof ao.exclusion_reason === 'string' && ao.exclusion_reason.trim() ? ao.exclusion_reason.trim() : '';
+    const line = useEnglishRoles
+      ? `Answer kind: other [open/undecided] - ${name}${def ? ': ' + def : ''}${excl ? ' (exclusion: ' + excl + ')' : ''}`
+      : `Answer kind: other（开放/待定）— ${name}${def ? '：' + def : ''}${excl ? '（说明：' + excl + '）' : ''}`;
+    out.push(wrap(line, '  ', WIDTH, wrapOpts));
+  }
+  if (value.scope?.statement) out.push(wrap('Scope: ' + value.scope.statement, '  ', WIDTH, wrapOpts));
+
+  // Method + components
+  const methodTerm = value.method?.method?.term;
+  const components = Array.isArray(value.method?.components) ? value.method.components : [];
+  if (methodTerm || components.length) {
+    out.push(`  Method (${methodTerm ?? 'unspecified'}):`);
+    for (const comp of components) {
+      if (!isObject(comp) || typeof comp.statement !== 'string') continue;
+      const rawRole = comp.role ?? 'component';
+      const mTerm = comp.method?.term ?? methodTerm;
+      const roleLabel = useEnglishRoles
+        ? (englishAliasFor(mTerm, rawRole) ?? rawRole)
+        : (chineseLabelFor(mTerm, rawRole) ?? rawRole);
+      out.push(wrap(`- [${roleLabel}] ${comp.statement}`, '      ', WIDTH, wrapOpts));
+    }
+  }
+
+  // Reasons (from reason_refs or judgment_ref match)
+  const matchedReasons = [];
+  const seenReasonIds = new Set();
+  if (Array.isArray(value.reason_refs)) {
+    for (const ref of value.reason_refs) {
+      const r = reasonsById.get(ref);
+      if (r && !seenReasonIds.has(r.id)) { seenReasonIds.add(r.id); matchedReasons.push(r); }
+    }
+  }
+  for (const r of (reasonsByJudgment.get(id) ?? [])) {
+    const key = r.id ?? r.statement;
+    if (!seenReasonIds.has(key)) { seenReasonIds.add(key); matchedReasons.push(r); }
+  }
+  if (matchedReasons.length) {
+    out.push('  Reasons:');
+    for (const r of matchedReasons) {
+      if (typeof r.statement === 'string') out.push(wrap(`- ${r.statement}`, '      ', WIDTH, wrapOpts));
+    }
+  }
+
+  out.push(...stateBlockLines('Boundaries', value.boundaries, '  ', wrapOpts));
+  out.push(...exceptionBlockLines('Exceptions', value.exceptions, conditionsById, !useEnglishRoles, '  ', wrapOpts));
+  out.push(...stateBlockLines('Misuse', value.misuse, '  ', wrapOpts));
+
+  // Explicit disclosure notice when an older model-view reduced a closure judgment and omitted boundaries/exceptions.
+  const isReduced = nodeMeta?.state === 'reduced' || nodeMeta?.body_delivery === 'deferred';
+  const markers = isObject(value.markers) ? value.markers : null;
+  if (isReduced || markers) {
+    const missingBoundaries = value.boundaries === undefined && markers?.boundaries && markers.boundaries !== 'none';
+    const missingExceptions = value.exceptions === undefined && markers?.exceptions && markers.exceptions !== 'none';
+    const handleHint = nodeMeta?.handle_id ? ` or expand handle ${nodeMeta.handle_id}` : '';
+    if (missingBoundaries || missingExceptions) {
+      const omittedList = [
+        missingBoundaries ? `boundaries=${markers.boundaries}` : null,
+        missingExceptions ? `exceptions=${markers.exceptions}` : null,
+      ].filter(Boolean).join(', ');
+      out.push(wrap(`[Note: closure boundaries/exceptions reduced (${omittedList}); use --view raw${handleHint}]`, '  ', WIDTH, wrapOpts));
+    } else if (isReduced && value.boundaries === undefined && value.exceptions === undefined && value.misuse === undefined) {
+      out.push(wrap(`[Note: closure boundaries/exceptions reduced; use --view raw${handleHint}]`, '  ', WIDTH, wrapOpts));
+    }
+  }
+
+  // Inline `Qualified by:` links from relationships
+  const qualifiers = qualifiersByTarget?.get ? (qualifiersByTarget.get(id) ?? []) : [];
+  if (qualifiers.length) {
+    for (const q of qualifiers) {
+      const qFocus = focusById?.get ? focusById.get(q.qualifier_id) : null;
+      const focusPart = qFocus ? ` (${qFocus})` : '';
+      const stmtPart = q.statement ? ` — ${q.statement}` : '';
+      out.push(wrap(`Qualified by: ${q.qualifier_id}${focusPart}${stmtPart}`, '  ', WIDTH, wrapOpts));
+    }
+  }
+
+  // Examples adopting this judgment
+  const exList = examplesByJudgment.get(id) ?? [];
+  if (exList.length) {
+    out.push('  Examples:');
+    for (const ex of exList) {
+      const resultText = Array.isArray(ex.results) && ex.results[0]?.statement ? ` => ${ex.results[0].statement}` : '';
+      const summary = [ex.title && `[${ex.title}]`, ex.context, ex.application && `-> ${ex.application}${resultText}`].filter(Boolean).join(' ');
+      if (summary) out.push(wrap('- ' + summary, '      ', WIDTH, wrapOpts));
+    }
+  }
+  return out;
+}
+
+function renderRelationshipsBlock(relationships, wrapOpts = {}) {
+  if (!Array.isArray(relationships) || relationships.length === 0) return [];
+  const lines = ['', `Relationships (${relationships.length}):`];
+  for (const rel of relationships) {
+    if (!isObject(rel)) continue;
+    const kind = rel.kind?.term ?? rel.kind ?? 'relation';
+    const parts = Array.isArray(rel.participants)
+      ? rel.participants.map(p => `${p?.role?.term ? p.role.term + ':' : ''}${p?.judgment_ref ?? '?'}`).join(' -> ')
+      : (rel.id ?? '');
+    const stmt = typeof rel.statement === 'string' && rel.statement.trim() ? ` — ${rel.statement}` : '';
+    lines.push(wrap(`- [${kind}] ${parts}${stmt}`, '  ', WIDTH, wrapOpts));
+  }
+  return lines;
+}
+
+function indexReasonsAndExamples(reasons, examples) {
+  const reasonsById = new Map();
+  const reasonsByJudgment = new Map();
+  for (const r of (reasons ?? [])) {
+    if (!isObject(r)) continue;
+    if (r.id) reasonsById.set(r.id, r);
+    if (r.judgment_ref) {
+      if (!reasonsByJudgment.has(r.judgment_ref)) reasonsByJudgment.set(r.judgment_ref, []);
+      reasonsByJudgment.get(r.judgment_ref).push(r);
+    }
+  }
+  const examplesByJudgment = new Map();
+  for (const ex of (examples ?? [])) {
+    if (!isObject(ex)) continue;
+    const adopted = Array.isArray(ex.adopted_judgments) ? ex.adopted_judgments : [];
+    for (const a of adopted) {
+      const jid = a?.judgment_id;
+      if (jid) {
+        if (!examplesByJudgment.has(jid)) examplesByJudgment.set(jid, []);
+        examplesByJudgment.get(jid).push(ex);
+      }
+    }
+  }
+  return { reasonsById, reasonsByJudgment, examplesByJudgment };
+}
+
+function renderCatalogEntries(catalog, sections, wrapOpts = {}) {
+  const out = [`Catalog (${pluralJudgments(catalog.length)})`];
+  if (Array.isArray(sections) && sections.length > 0) {
+    const byId = new Map(catalog.map(e => [e?.judgment_id, e]));
+    const shown = new Set();
+    for (const sec of sections) {
+      const members = (sec.judgment_ids ?? []).map(id => byId.get(id)).filter(Boolean);
+      if (!members.length) continue;
+      const head = `  [${sec.number || sec.id}] ${sec.title}${sec.range ? ` (${sec.range})` : ''}`;
+      out.push(wrap(head, '', WIDTH, wrapOpts));
+      for (const entry of members) {
+        shown.add(entry.judgment_id);
+        out.push(`    - ${entry?.judgment_id ?? '?'}  ${entry?.focus ?? ''}`.trimEnd());
+      }
+    }
+    const remaining = catalog.filter(e => !shown.has(e?.judgment_id));
+    if (remaining.length) {
+      out.push('  [Other]');
+      for (const entry of remaining) out.push(`    - ${entry?.judgment_id ?? '?'}  ${entry?.focus ?? ''}`.trimEnd());
+    }
+    return out;
+  }
+  for (const entry of catalog) out.push(`  - ${entry?.judgment_id ?? '?'}  ${entry?.focus ?? ''}`.trimEnd());
+  return out;
+}
+
+function renderDeferredSummaryBlock(deferredSummary, deferredCounts, wrapOpts = {}) {
+  const out = [];
+  if (isObject(deferredSummary)) {
+    const rawItems = Array.isArray(deferredSummary.items)
+      ? deferredSummary.items
+      : (Array.isArray(deferredSummary.examples) ? deferredSummary.examples : []);
+    const countsByKind = isObject(deferredSummary.counts_by_kind)
+      ? deferredSummary.counts_by_kind
+      : (isObject(deferredSummary.counts) ? deferredSummary.counts : null);
+    const exampleItems = rawItems.filter(i => !i?.kind || i.kind === 'example');
+    const exampleCount = countsByKind?.example
+      ?? deferredSummary.example_count
+      ?? exampleItems.length
+      ?? 0;
+    const totalCount = deferredSummary.total ?? deferredSummary.total_deferred ?? rawItems.length ?? exampleCount;
+    const formatItem = item => {
+      const label = item?.display_name && item.display_name !== item.id
+        ? `${item.id} (${item.display_name})`
+        : (item?.id ?? '?');
+      return item?.handle_id ? `${label} [${item.handle_id}]` : label;
+    };
+    if (exampleCount > 0) {
+      const preview = exampleItems.slice(0, 6).map(formatItem);
+      const remaining = Math.max(exampleCount, exampleItems.length) - preview.length;
+      const more = remaining > 0 ? `, +${remaining} more` : (deferredSummary.truncated ? ', ...' : '');
+      const otherCount = Math.max(0, totalCount - exampleCount);
+      const otherNote = otherCount > 0 ? ` (+${otherCount} other deferred item${otherCount === 1 ? '' : 's'})` : '';
+      out.push('');
+      out.push(wrap(
+        `Deferred examples (${exampleCount})${preview.length ? ': ' + preview.join(', ') + more : ''}${otherNote}`,
+        '',
+        WIDTH,
+        wrapOpts,
+      ));
+      out.push(wrap('Use --session with expand mode (or --view raw for handles) to fetch deferred examples.', '  ', WIDTH, wrapOpts));
+      return out;
+    }
+    if (totalCount > 0) {
+      const preview = rawItems.slice(0, 6).map(formatItem);
+      const remaining = Math.max(totalCount, rawItems.length) - preview.length;
+      const more = remaining > 0 ? `, +${remaining} more` : (deferredSummary.truncated ? ', ...' : '');
+      out.push('');
+      out.push(wrap(
+        `Deferred items (${totalCount})${preview.length ? ': ' + preview.join(', ') + more : ''}`,
+        '',
+        WIDTH,
+        wrapOpts,
+      ));
+      out.push(wrap('Use --session with expand mode (or --view raw for handles) to fetch deferred content.', '  ', WIDTH, wrapOpts));
+      return out;
+    }
+  }
+  if (isObject(deferredCounts)) {
+    const exCount = deferredCounts.examples ?? deferredCounts.example ?? 0;
+    const revCount = deferredCounts.revisions ?? deferredCounts.revision ?? 0;
+    const totalCount = deferredCounts.total ?? (exCount + revCount);
+    if (exCount > 0) {
+      const otherNote = revCount > 0 ? ` (+${revCount} revision${revCount === 1 ? '' : 's'})` : '';
+      out.push('');
+      out.push(`Deferred examples (${exCount})${otherNote}: use --session with expand mode (or --view raw for handles) to inspect.`);
+    } else if (totalCount > 0) {
+      out.push('');
+      out.push(`Deferred items (${totalCount}): use --session with expand mode (or --view raw for handles) to inspect.`);
+    }
+  }
+  return out;
+}
+
+function renderMultiCatalog(result, options = {}) {
+  const wrapOpts = options?.noWrap ? { noWrap: true } : {};
+  const assets = Array.isArray(result.assets) ? result.assets : [];
+  const out = [`Read: ${result.status ?? 'ready'} (multi-asset catalog, ${assets.length} asset${assets.length === 1 ? '' : 's'})`];
+  for (let i = 0; i < assets.length; i++) {
+    const item = assets[i];
+    out.push('');
+    if (item.status !== 'catalog_only' && item.status !== 'ready') {
+      out.push(`[${i + 1}] ${item.file ?? '?'}: ${item.status ?? 'rejected'}${item.code ? ' ' + item.code : ''}`);
+      continue;
+    }
+    const label = assetLine(item.asset, { judgmentCount: Array.isArray(item.catalog) ? item.catalog.length : undefined });
+    out.push(`[${i + 1}] ${label ?? item.file ?? '?'}`);
+    if (item.file) out.push(`  File: ${item.file}`);
+    if (typeof item.highest_question === 'string' && item.highest_question) {
+      out.push(wrap('Highest question: ' + item.highest_question, '  ', WIDTH, wrapOpts));
+    }
+    if (Array.isArray(item.catalog)) {
+      out.push(...renderCatalogEntries(item.catalog, item.sections ?? [], wrapOpts).map(l => '  ' + l));
+    }
+    out.push(...renderDeferredSummaryBlock(item.deferred_summary, item.deferred_counts, wrapOpts));
+  }
+  return out.join('\n') + '\n';
+}
+
+function renderRead(result, options = {}) {
+  if (!isObject(result)) return fallback('read: unexpected result', result);
+  if (result.multi_asset === 'kdna.read.multi-catalog/1') return renderMultiCatalog(result, options);
+  const wrapOpts = options?.noWrap ? { noWrap: true } : {};
+  const ctx = isObject(options?.context) ? options.context : {};
+  const n = normalizeRead(result);
+  const out = [`Read: ${n.status ?? 'unknown'}${n.mode ? ' (' + n.mode + ')' : ''}${n.view ? ' [view ' + n.view + ']' : ''}`];
+
+  const compactData = n.shape === 'compact' ? n.compactData : null;
+  const content = n.shape === 'compact' ? null : (isObject(n.content) ? n.content : null);
+  const overview = isObject(content?.catalog_overview) ? content.catalog_overview : null;
+  const closure = content ? collectClosure(content) : null;
+  const catalogList = compactData?.catalog ?? content?.catalog ?? null;
+
+  const displayName = compactData?.asset?.display_name
+    ?? compactData?.asset?.title
+    ?? overview?.display_name
+    ?? overview?.title
+    ?? content?.asset?.display_name
+    ?? content?.asset?.title
+    ?? closure?.declaration?.title
+    ?? n.asset?.display_name
+    ?? n.asset?.title
+    ?? ctx.displayName
+    ?? ctx.title
+    ?? null;
+  const enrichedAsset = isObject(n.asset)
+    ? { ...n.asset, ...(displayName && !n.asset.display_name && !n.asset.title ? { display_name: displayName } : {}) }
+    : n.asset;
+  const isCatalogView = Boolean(
+    Array.isArray(catalogList)
+    && (n.status === 'catalog_only' || (n.shape === 'compact' ? !(compactData?.judgments?.length) : (selectedIds(content).length === 0 && !(closure?.selectedJudgments?.length)))),
+  );
+  const asset = assetLine(enrichedAsset, { judgmentCount: isCatalogView && Array.isArray(catalogList) ? catalogList.length : undefined });
+  if (asset) out.push('Asset: ' + asset);
+  if (n.request_id) out.push('Request: ' + n.request_id);
+  const code = codeOf(result);
+  const failed = !['ready', 'catalog_only', 'accepted', 'complete'].includes(n.status);
+  if (failed || code) {
+    out.push('Code: ' + (code ?? '(none given)'));
+    if (typeof result.message === 'string') out.push(wrap(result.message, '  ', WIDTH, wrapOpts));
+    else if (typeof result.reason === 'string' && result.reason !== code) out.push(wrap(result.reason, '  ', WIDTH, wrapOpts));
+    if (isObject(result.diagnostic)) {
+      const d = result.diagnostic;
+      const parts = [
+        typeof d.flag === 'string' ? `flag: ${d.flag}` : null,
+        d.value !== undefined ? `value: ${JSON.stringify(d.value)}` : null,
+        typeof d.field === 'string' && d.field ? `field: ${d.field}` : null,
+        typeof d.reason === 'string' && d.reason ? `reason: ${d.reason}` : null,
+      ].filter(Boolean);
+      if (parts.length) out.push(wrap('Detail: ' + parts.join(', '), '  ', WIDTH, wrapOpts));
+      if (typeof d.hint === 'string' && d.hint) out.push(wrap('Hint: ' + d.hint, '  ', WIDTH, wrapOpts));
+    }
+    if (Array.isArray(result.unknown_judgment_ids) && result.unknown_judgment_ids.length) {
+      out.push(wrap('Unknown judgment IDs: ' + result.unknown_judgment_ids.join(', '), '  ', WIDTH, wrapOpts));
+    }
+    if (Array.isArray(result.catalog_judgment_ids) && result.catalog_judgment_ids.length) {
+      out.push(wrap('Catalog judgment IDs: ' + result.catalog_judgment_ids.join(', '), '  ', WIDTH, wrapOpts));
+    }
+    if (Array.isArray(result.available_sections) && result.available_sections.length) {
+      out.push(wrap('Available sections: ' + result.available_sections.map(s => `${s.id} (${s.title})`).join(', '), '  ', WIDTH, wrapOpts));
+    }
+  }
+  if (n.budget) {
+    const num = v => (typeof v === 'string' && /^[0-9]+$/.test(v) ? String(BigInt(v)) : String(v ?? '?'));
+    out.push(`Budget: required ${num(n.budget.required_bytes)} bytes, limit ${num(n.budget.limit_bytes)} bytes`);
+  }
+
+  const sections = extractReadingSections(
+    compactData?.sections
+    ?? overview?.sections
+    ?? content?.sections
+    ?? closure?.declaration?.extensions
+    ?? ctx.sections,
+  );
+  const sectionByJudgment = new Map();
+  for (const sec of sections) {
+    for (const jid of sec.judgment_ids) sectionByJudgment.set(jid, sec);
+  }
+  const resolvedHighestQuestion = compactData?.highest_question
+    ?? compactData?.declarations?.highest_question?.value
+    ?? (typeof compactData?.declarations?.highest_question === 'string' ? compactData.declarations.highest_question : null)
+    ?? overview?.highest_question
+    ?? content?.highest_question
+    ?? closure?.declaration?.declarations?.highest_question?.value
+    ?? ctx.highestQuestion
+    ?? null;
+
+  let deliveredExampleIds = new Set();
+
+  if (n.shape === 'compact') {
+    const c = compactData;
+    if (Array.isArray(c.catalog)) {
+      if (typeof resolvedHighestQuestion === 'string' && resolvedHighestQuestion) {
+        out.push(wrap('Highest question: ' + resolvedHighestQuestion, '', WIDTH, wrapOpts));
+      }
+      out.push(...renderCatalogEntries(c.catalog, sections, wrapOpts));
+    }
+    const judgments = Array.isArray(c.judgments) ? c.judgments : [];
+    const related = Array.isArray(c.related_judgments) ? c.related_judgments : [];
+    if (judgments.length) {
+      if (c.asset?.title) out.push('Title: ' + c.asset.title);
+      if (c.asset?.scope) out.push(wrap('Asset scope: ' + c.asset.scope, '', WIDTH, wrapOpts));
+      if (typeof resolvedHighestQuestion === 'string' && resolvedHighestQuestion) out.push(wrap('Highest question: ' + resolvedHighestQuestion, '', WIDTH, wrapOpts));
+      const compactLangs = c.asset?.languages;
+      const conditionsById = indexConditions(c.declarations?.conditions);
+      const assetUseEnglish = preferEnglishRoles(compactLangs, judgments[0]?.body);
+      out.push(...renderSharedDeclarations(c.declarations?.shared_declarations, wrapOpts));
+      out.push(...stateBlockLines('Asset boundaries', c.declarations?.boundaries, '', wrapOpts));
+      out.push(...exceptionBlockLines('Asset exceptions', c.declarations?.exceptions, conditionsById, !assetUseEnglish, '', wrapOpts));
+      out.push(...stateBlockLines('Asset anti-misuse', c.declarations?.misuse, '', wrapOpts));
+      out.push('Selected: ' + judgments.map(j => j.id).join(', '));
+      const { reasonsById, reasonsByJudgment, examplesByJudgment } = indexReasonsAndExamples(c.reasons, c.examples);
+      deliveredExampleIds = new Set((c.examples ?? []).map(e => e?.id).filter(Boolean));
+      const qualifiersByTarget = indexQualifiers(c.relationships);
+      const focusById = new Map([...judgments, ...related].map(j => [j.id, j.focus ?? j.body?.focus ?? null]));
+      let lastSecId = null;
+      for (const j of judgments) {
+        const sec = sectionByJudgment.get(j.id);
+        if (sec && sec.id !== lastSecId) {
+          out.push('', `Section [${sec.number || sec.id}] ${sec.title}${sec.range ? ` (${sec.range})` : ''}`);
+          lastSecId = sec.id;
+        }
+        if (isObject(j?.body)) {
+          out.push(...renderJudgmentEntry('Judgment', j.id, j.body, reasonsByJudgment, reasonsById, examplesByJudgment, compactLangs, conditionsById, {
+            nodeMeta: { state: j.state, handle_id: j.handle_id },
+            qualifiersByTarget,
+            focusById,
+            wrapOpts,
+          }));
+        }
+      }
+      for (const j of related) {
+        if (isObject(j?.body)) {
+          out.push(...renderJudgmentEntry('Related judgment (closure)', j.id, j.body, reasonsByJudgment, reasonsById, examplesByJudgment, compactLangs, conditionsById, {
+            nodeMeta: { state: j.state, handle_id: j.handle_id },
+            qualifiersByTarget,
+            focusById,
+            wrapOpts,
+          }));
+        }
+      }
+      out.push(...renderRelationshipsBlock(c.relationships, wrapOpts));
+    }
+    if (Array.isArray(c.missing) && c.missing.length) out.push('', `Missing: ${c.missing.length} item(s) referenced but not present`);
+  } else if (content) {
+    const ids = selectedIds(content);
+    if (Array.isArray(content.catalog) && (n.status === 'catalog_only' || (ids.length === 0 && closure.selectedJudgments.length === 0))) {
+      if (typeof resolvedHighestQuestion === 'string' && resolvedHighestQuestion) {
+        out.push(wrap('Highest question: ' + resolvedHighestQuestion, '', WIDTH, wrapOpts));
+      }
+      out.push(...renderCatalogEntries(content.catalog, sections, wrapOpts));
+    }
+    if (closure.selectedJudgments.length || ids.length) {
+      if (closure.declaration?.title) out.push('Title: ' + closure.declaration.title);
+      if (closure.declaration?.scope?.statement) out.push(wrap('Asset scope: ' + closure.declaration.scope.statement, '', WIDTH, wrapOpts));
+      if (typeof resolvedHighestQuestion === 'string' && resolvedHighestQuestion) out.push(wrap('Highest question: ' + resolvedHighestQuestion, '', WIDTH, wrapOpts));
+      const declLangs = closure.declaration?.languages ?? n.asset?.languages;
+      const conditionsById = indexConditions(closure.assetConditions);
+      const assetUseEnglish = preferEnglishRoles(declLangs, closure.selectedJudgments[0]?.node?.value);
+      out.push(...renderSharedDeclarations(closure.sharedDeclarations, wrapOpts));
+      if (closure.assetBoundaries.length) out.push(...listBlockLines('Asset boundaries', closure.assetBoundaries, '', wrapOpts));
+      else out.push(...stateBlockLines('Asset boundaries', closure.declaration?.declarations?.boundaries, '', wrapOpts));
+      if (closure.assetExceptions.length) out.push(...exceptionBlockLines('Asset exceptions', closure.assetExceptions, conditionsById, !assetUseEnglish, '', wrapOpts));
+      if (closure.assetMisuse.length) out.push(...listBlockLines('Asset anti-misuse', closure.assetMisuse, '', wrapOpts));
+      if (ids.length) out.push('Selected: ' + ids.join(', '));
+      const { reasonsById, reasonsByJudgment, examplesByJudgment } = indexReasonsAndExamples(closure.reasons, closure.examples);
+      deliveredExampleIds = new Set(closure.examples.map(e => e?.id).filter(Boolean));
+      const qualifiersByTarget = indexQualifiers(closure.relationships);
+      const focusById = new Map([
+        ...closure.selectedJudgments.map(({ id, node }) => [id, node.value?.focus ?? null]),
+        ...closure.relatedJudgments.map(({ id, node }) => [id, node.value?.focus ?? null]),
+      ]);
+      let lastSecId = null;
+      for (const { id, node } of closure.selectedJudgments) {
+        const sec = sectionByJudgment.get(id);
+        if (sec && sec.id !== lastSecId) {
+          out.push('', `Section [${sec.number || sec.id}] ${sec.title}${sec.range ? ` (${sec.range})` : ''}`);
+          lastSecId = sec.id;
+        }
+        out.push(...renderJudgmentEntry('Judgment', id, node.value, reasonsByJudgment, reasonsById, examplesByJudgment, declLangs, conditionsById, {
+          nodeMeta: { state: node.state, body_delivery: node.body_delivery, handle_id: node.handle_id },
+          qualifiersByTarget,
+          focusById,
+          wrapOpts,
+        }));
+      }
+      for (const { id, node } of closure.relatedJudgments) {
+        out.push(...renderJudgmentEntry('Related judgment (closure)', id, node.value, reasonsByJudgment, reasonsById, examplesByJudgment, declLangs, conditionsById, {
+          nodeMeta: { state: node.state, body_delivery: node.body_delivery, handle_id: node.handle_id },
+          qualifiersByTarget,
+          focusById,
+          wrapOpts,
+        }));
+      }
+      out.push(...renderRelationshipsBlock(closure.relationships, wrapOpts));
+    }
+    if (Array.isArray(content.missing) && content.missing.length) out.push('', `Missing: ${content.missing.length} item(s) referenced but not present`);
+  }
+
+  const deferred = [...(n.omissions ?? []), ...(Array.isArray(n.omitted?.content) ? n.omitted.content.map(field => ({ state: 'omitted_in_view', field })) : [])];
+  if (n.handles?.length) out.push('', `Expansion handles (${n.handles.length}): ` + n.handles.join(', '), '  Use --session with expand mode to fetch deferred content.');
+  const deferredSummary = compactData?.deferred_summary
+    ?? content?.deferred_summary
+    ?? ctx.deferredSummary
+    ?? summarizeDeferredFromIndex(content?.asset_index ?? ctx.assetIndex, content?.expansion_handles ?? ctx.expansionHandles, deliveredExampleIds);
+  const deferredCounts = compactData?.deferred_counts ?? overview?.deferred_counts ?? content?.deferred_counts ?? ctx.deferredCounts ?? null;
+  out.push(...renderDeferredSummaryBlock(deferredSummary, deferredCounts, wrapOpts));
+  const real = deferred.filter(entry => entry?.state === 'explicitly_omitted' && entry.reason);
+  for (const entry of real) out.push(`Deferred: ${entry.field ?? '?'} on ${entry.target ?? '?'} (${entry.reason}${entry.expandable ? ', expandable' : ''})`);
+  if (n.omitted?.content?.length) out.push('Omitted from this view: ' + n.omitted.content.join(', ') + ' (use --view raw for everything).');
+  if (n.attested) out.push('Attested: ' + Object.entries(n.attested).map(([k, v]) => `${k} ${shortDigest(v)}`).join('  '));
+  if (n.diagnostics?.length) out.push(...diagnosticsBlock(n.diagnostics));
+  if (failed) {
+    const step = typeof result?.next === 'string' ? result.next : nextStep(code, 'read');
+    out.push(wrap('Next: ' + step, '', WIDTH, wrapOpts));
+  }
+  if (n.shape === 'bare' && !code && !isObject(n.content)) out.push(pretty(result));
+  return out.join('\n') + '\n';
+}
+
+// ---- compact ----------------------------------------------------------------------------------------
+
+const EMPTY_STATES = new Set(['none']);
+function prune(value) {
+  if (Array.isArray(value)) {
+    const items = value.map(prune).filter(item => item !== undefined);
+    return items.length ? items : undefined;
+  }
+  if (isObject(value)) {
+    if (EMPTY_STATES.has(value.state) && (value.value === null || value.value === undefined)) return undefined;
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      const kept = prune(item);
+      if (kept !== undefined) out[key] = kept;
+    }
+    return Object.keys(out).length ? out : undefined;
+  }
+  return value === null ? undefined : value;
+}
+
+/**
+ * Closure-preserving lean projection of a model-view (`--view body`) read result, for `read --compact`.
+ */
+function compactReadResult(projected, options = {}) {
+  if (!isObject(projected) || !isObject(projected.content) || !(projected.view_contract || projected.fingerprint)) return projected;
+  const { content } = projected, fp = projected.fingerprint ?? {};
+  const overview = isObject(content.catalog_overview) ? content.catalog_overview : null;
+  const ctx = isObject(options?.context) ? options.context : {};
+  const closure = collectClosure(content);
+  const { declaration } = closure;
+  const displayTitle = overview?.display_name ?? overview?.title ?? content.asset?.display_name ?? content.asset?.title ?? declaration?.title ?? ctx.displayName ?? ctx.title;
+  const asset = prune({
+    ...(fp.asset ?? {}),
+    ...(displayTitle ? { title: displayTitle } : {}),
+    scope: declaration?.scope?.statement,
+    ...(Array.isArray(declaration?.languages) && declaration.languages.length ? { languages: declaration.languages } : {}),
+  });
+  const mapJudgment = ({ id, node }) => {
+    const { result_contract, method_interpretation, ...body } = node.value; // eslint-disable-line no-unused-vars
+    return {
+      id,
+      focus: node.value.focus ?? null,
+      ...(typeof node.state === 'string' ? { state: node.state } : {}),
+      ...(typeof node.handle_id === 'string' ? { handle_id: node.handle_id } : {}),
+      body: prune(body) ?? {},
+    };
+  };
+  const judgments = closure.selectedJudgments.map(mapJudgment);
+  const relatedJudgments = closure.relatedJudgments.map(mapJudgment);
+
+  const out = {
+    compact: 'kdna.read.compact/1',
+    view_contract: projected.view_contract,
+    view: projected.view,
+    status: projected.status,
+    request_id: fp.request_id,
+    snapshot_id: fp.snapshot_id,
+    asset,
+  };
+  if (fp.attested) out.attested = fp.attested;
+  const sections = extractReadingSections(overview?.sections ?? content.sections ?? declaration?.extensions ?? ctx.sections);
+  const hq = overview?.highest_question ?? content.highest_question ?? ctx.highestQuestion ?? null;
+  if (judgments.length) {
+    out.judgments = judgments;
+  } else if (Array.isArray(content.catalog)) {
+    if (typeof hq === 'string' && hq) out.highest_question = hq;
+    out.catalog = content.catalog.map(entry => ({ judgment_id: entry?.judgment_id, focus: entry?.focus ?? null }));
+  }
+  if (sections.length) out.sections = sections;
+  if (relatedJudgments.length) out.related_judgments = relatedJudgments;
+
+  const declaredBase = isObject(declaration?.declarations) ? { ...declaration.declarations } : {};
+  if (closure.assetBoundaries.length) {
+    declaredBase.boundaries = { state: 'provided', value: closure.assetBoundaries };
+  } else if (isObject(declaredBase.boundaries) && declaredBase.boundaries.state === 'provided' && declaredBase.boundaries.value === undefined) {
+    delete declaredBase.boundaries;
+  }
+  if (closure.assetMisuse.length) declaredBase.misuse = { state: 'provided', value: closure.assetMisuse };
+  if (closure.assetConditions.length) declaredBase.conditions = closure.assetConditions;
+  if (closure.assetExceptions.length) declaredBase.exceptions = closure.assetExceptions;
+  if (closure.sharedDeclarations.length) declaredBase.shared_declarations = closure.sharedDeclarations;
+
+  const declared = prune(declaredBase);
+  if (declared) out.declarations = declared;
+  const relationships = prune(closure.relationships);
+  if (relationships) out.relationships = relationships;
+  const reasons = prune(closure.reasons);
+  if (reasons) out.reasons = reasons;
+  const materials = prune(closure.materials);
+  if (materials) out.materials = materials;
+  const examples = prune(closure.examples);
+  if (examples) out.examples = examples;
+  const sources = prune(closure.sources);
+  if (sources) out.sources = sources;
+
+  const deliveredExampleIds = new Set(closure.examples.map(e => e?.id).filter(Boolean));
+  const deferredSummary = content.deferred_summary
+    ?? ctx.deferredSummary
+    ?? summarizeDeferredFromIndex(content.asset_index ?? ctx.assetIndex, content.expansion_handles ?? ctx.expansionHandles, deliveredExampleIds);
+  if (deferredSummary) out.deferred_summary = deferredSummary;
+  const deferredCounts = overview?.deferred_counts ?? content.deferred_counts ?? ctx.deferredCounts ?? null;
+  if (deferredCounts) out.deferred_counts = deferredCounts;
+
+  const handles = handleIds(content);
+  if (handles.length) out.expansion_handles = handles;
+  if (Array.isArray(content.missing) && content.missing.length) out.missing = content.missing;
+  for (const key of Object.keys(out)) if (out[key] === undefined) delete out[key];
+  return out;
+}
+
+function renderInspectHuman(result, options) { return safe(r => renderInspect(r, options), result, 'inspect'); }
+function renderValidateHuman(result, options) { return safe(r => renderValidate(r, options), result, 'validate'); }
+function renderReadHuman(result, options) { return safe(r => renderRead(r, options), result, 'read'); }
+function renderRejectionHuman(command, result, options) { return safe(r => renderRejection(command, r, options), result, command); }
+function renderCreateHuman(result, options) { return safe(r => renderCreate(r, options), result, 'create'); }
+function renderCompileHuman(result, options) { return safe(r => renderCompile(r, options), result, 'compile'); }
+function renderDoctorHuman(report, options) { return safe(r => renderDoctor(r, options), report, 'doctor'); }
+function renderExplainHuman(info, options) { return safe(r => renderExplain(info, options), info, 'explain'); }
+
+function renderValidateInput(result) {
+  if (!isObject(result)) return fallback('validate-input: unexpected result', result);
+  if (result.status === 'valid') {
+    const out = [
+      `Valid input: yes (kind ${result.input_kind ?? '?'}, judgments ${result.judgment_count ?? '?'})`,
+      'Diagnostics: none',
+    ];
+    const advisories = Array.isArray(result.advisories) ? result.advisories : [];
+    if (advisories.length === 0) out.push('Advisories: none');
+    else {
+      out.push('Advisories (non-blocking):');
+      for (const adv of advisories) {
+        out.push(`  * [${adv?.code ?? '?'}] ${adv?.path ?? '?'}: ${adv?.message ?? ''}`.trimEnd());
+      }
+    }
+    return out.join('\n') + '\n';
+  }
+  const diags = Array.isArray(result.diagnostics) ? result.diagnostics : [];
+  const out = [`Valid input: no (${diags.length} diagnostic${diags.length === 1 ? '' : 's'})`];
+  for (const d of diags) {
+    out.push(`  ! [${d?.field || '/'}] (${d?.code ?? '?'}) ${d?.message ?? ''}${d?.hint ? ` — Hint: ${d.hint}` : ''}`.trimEnd());
+  }
+  return out.join('\n') + '\n';
+}
+
+function renderValidateInputHuman(result) { return safe(renderValidateInput, result, 'validate-input'); }
+
+// ---- one-page author review sheet (`kdna review`) ---------------------------------------------------
+
+function formatExceptionText(exc, conditionsById, isZh) {
+  if (!isObject(exc)) return String(exc ?? '');
+  const { stmt, when, effectText } = exceptionParts(exc, conditionsById, isZh);
   return [stmt, when, effectText].filter(Boolean).join(isZh ? '｜' : ' | ') || (exc.id ?? 'exception');
 }
 
@@ -1126,6 +2064,7 @@ function buildReviewDocument(view) {
     .map(m => ({ id: m.id ?? null, kind: m.kind ?? null, name: m.name ?? m.term ?? null, statement: extractText(m.statement ?? m.definition ?? m.content) }));
   const hqRaw = assetDecl?.declarations?.highest_question;
   const highestQuestion = isObject(hqRaw) && hqRaw.state === 'provided' ? extractText(hqRaw.value) : extractText(hqRaw);
+  const sections = extractReadingSections(assetDecl?.extensions);
 
   return {
     format: 'kdna.review/1',
@@ -1157,6 +2096,7 @@ function buildReviewDocument(view) {
     asset_boundaries: assetBoundaries.map(b => ({ id: b.id ?? null, effect: b.effect ?? null, statement: extractText(b.statement) })),
     asset_exceptions: assetExceptions.map(e => ({ id: e.id ?? null, text: formatExceptionText(e, conditionsById, !useEnglish) })),
     asset_misuse: assetMisuse.map(m => ({ id: m.id ?? null, statement: extractText(m.statement) })),
+    sections,
     judgment_count: judgments.length,
     judgments,
     relationships: normalizedRels,
@@ -1182,25 +2122,73 @@ function escapeTableCell(value) {
   return String(value ?? '').replace(/\r?\n+/g, ' ').replace(/\|/g, '\\|').trim();
 }
 
+const ZH_BOUNDARY_EFFECT_LABELS = Object.freeze({
+  limit: '限制',
+  exclude: '排除',
+  out_of_domain: '域外',
+});
+const ZH_REASON_ROLE_LABELS = Object.freeze({
+  support: '支持',
+  counter: '反驳',
+  qualification: '限定',
+  calibration: '校准',
+});
+const ZH_RELATION_KIND_LABELS = Object.freeze({
+  support: '支持',
+  qualify: '限定',
+  conflict: '冲突',
+  complement: '补充',
+});
+const ZH_RELATION_ROLE_LABELS = Object.freeze({
+  supporter: '支撑方',
+  claim: '被支撑方',
+  qualifier: '限定方',
+  qualified: '被限定方',
+  side_a: '冲突甲方',
+  side_b: '冲突乙方',
+  supplement: '补充方',
+  base: '基准方',
+});
+const ZH_SHARED_KIND_LABELS = Object.freeze({
+  worldview: '共同认识',
+  value_order: '取舍优先序',
+  role: '角色声明',
+});
+const ZH_MATERIAL_KIND_LABELS = Object.freeze({
+  foundation: '基础前提',
+  definition: '定义',
+  premise: '前提',
+  material: '材料',
+});
+
+function formatMarkdownNestedListItem(text, bulletIndent = '  ', contIndent = '    ') {
+  const lines = String(text ?? '').split(/\r?\n/);
+  if (lines.length === 1) return `${bulletIndent}- ${lines[0]}`;
+  return [`${bulletIndent}- ${lines[0]}`, ...lines.slice(1).map(l => (l.trim() ? `${contIndent}${l}` : ''))].filter((l, i) => i === 0 || l !== '').join('\n');
+}
+
 function conciseClaimForTable(statement, zh) {
   const clean = escapeTableCell(statement);
   if (!clean) return '-';
-  const softLimit = zh ? 105 : 150;
+  const softLimit = zh ? 120 : 150;
   if (clean.length <= softLimit) return clean;
-  const firstSentence = zh
-    ? clean.match(/^[^。！？!?]+[。！？!?]/)
-    : clean.match(/^[^.!?]+[.!?](?=\s|$)/);
-  if (firstSentence && firstSentence[0].length <= (zh ? 120 : 180)) return firstSentence[0];
-  // Prefer stopping cleanly at a clause separator (; / ： / ，) before falling back to word/char boundary.
-  const firstClause = zh
-    ? clean.match(/^[^。！？!?；;]{20,105}[；;]/)
-    : clean.match(/^[^.!?;]{40,150};/);
-  if (firstClause) return firstClause[0].replace(/[；;]$/, zh ? '…' : '...');
   if (zh) {
-    const cut = clean.slice(0, 96);
-    const p = Math.max(cut.lastIndexOf('，'), cut.lastIndexOf('；'), cut.lastIndexOf('：'));
-    return (p >= 45 ? cut.slice(0, p) : cut) + '…';
+    // Accumulate full Chinese sentences up to ~120 chars rather than truncating at a short first `。`.
+    const sentences = clean.match(/[^。！？!?]+[。！？!?]/g) || [];
+    let acc = '';
+    for (const s of sentences) {
+      if (acc.length + s.length <= 120) acc += s;
+      else break;
+    }
+    if (acc.length >= 45) return acc.length < clean.length ? acc + '…' : acc;
+    const cut = clean.slice(0, 118);
+    const p = Math.max(cut.lastIndexOf('；'), cut.lastIndexOf('。'), cut.lastIndexOf('，'), cut.lastIndexOf('：'));
+    return (p >= 55 ? cut.slice(0, p) : cut) + '…';
   }
+  const firstSentence = clean.match(/^[^.!?]+[.!?](?=\s|$)/);
+  if (firstSentence && firstSentence[0].length <= 180) return firstSentence[0];
+  const firstClause = clean.match(/^[^.!?;]{40,150};/);
+  if (firstClause) return firstClause[0].replace(/;$/, '...');
   const cut = clean.slice(0, 145);
   const sp = cut.lastIndexOf(' ');
   return (sp > 90 ? cut.slice(0, sp) : cut) + '...';
@@ -1215,9 +2203,95 @@ function formatGuardrailsCell(j, zh) {
     if (r > 0) parts.push(`关联 ${r}`);
     return parts.join(' / ');
   }
-  const parts = [`${b} ${b === 1 ? 'boundary' : 'boundaries'}`, `${e} ${e === 1 ? 'exc.' : 'exc.'}`];
+  const parts = [`${b} ${b === 1 ? 'boundary' : 'boundaries'}`, `${e} exc.`];
   if (r > 0) parts.push(`${r} rel.`);
   return parts.join(', ');
+}
+
+function renderReviewJudgmentMarkdown(j, zh, headingLevel = '###') {
+  const out = [];
+  out.push('', `${headingLevel} ${j.index}. \`${j.id}\`${j.focus ? ` — ${j.focus}` : ''}`);
+  if (j.lifecycle?.status) out.push(`- **${zh ? '状态' : 'Lifecycle'}**: ${j.lifecycle.status}`);
+  if (j.form === 'rule') out.push(`- **${zh ? '判断形态' : 'Form'}**: ${zh ? '结果形成规则 (`rule`)' : 'Result-forming rule (`rule`)'}`);
+  if (j.answer_kind === 'other' && isObject(j.answer_other)) {
+    const ao = j.answer_other;
+    const aoText = zh
+      ? `开放 / 待定（\`other\`）— ${ao.name ?? '待定'}${ao.definition ? `：${ao.definition}` : ''}${ao.exclusion_reason ? `（说明：${ao.exclusion_reason}）` : ''}`
+      : `Open / Undecided (\`other\`) - ${ao.name ?? 'Undecided'}${ao.definition ? `: ${ao.definition}` : ''}${ao.exclusion_reason ? ` (exclusion: ${ao.exclusion_reason})` : ''}`;
+    out.push(`- **${zh ? '回答类型' : 'Answer Kind'}**: ${aoText}`);
+  }
+  if (j.statement) out.push(`- **${zh ? '核心判断' : 'Core Claim'}**: ${j.statement}`);
+  if (j.form === 'rule' && isObject(j.formation_rule)) {
+    if (j.formation_rule.statement) out.push(`- **${zh ? '形成规则' : 'Formation Rule'}**: ${j.formation_rule.statement}`);
+    if (Array.isArray(j.formation_rule.conditions) && j.formation_rule.conditions.length) {
+      out.push(`- **${zh ? '规则条件' : 'Rule Conditions'}**:`);
+      for (const c of j.formation_rule.conditions) out.push(`  - ${c}`);
+    }
+  }
+  if (j.scope) out.push(`- **${zh ? '适用条件' : 'Applies When'}**: ${j.scope}`);
+  if (j.method) {
+    out.push(`- **${zh ? '判断方法' : 'Method'}** (\`${j.method.term ?? 'unspecified'}\`):`);
+    for (const c of (j.method.components ?? [])) out.push(`  - [${c.role_label}] ${c.statement}`);
+  }
+  if (j.reasons?.length) {
+    out.push(`- **${zh ? '推理依据' : 'Reasons'}**:`);
+    for (const r of j.reasons) {
+      const roleLabel = r.role ? (zh ? (ZH_REASON_ROLE_LABELS[r.role] ?? r.role) : r.role) : null;
+      out.push(`  - ${roleLabel ? `[${roleLabel}] ` : ''}${r.statement}`);
+    }
+  }
+  if (j.materials?.length) {
+    out.push(`- **${zh ? '引用前提 / 材料' : 'Premises & Materials'}**:`);
+    for (const m of j.materials) {
+      const mk = m.kind ?? m.use_role ?? 'material';
+      const mkLabel = zh ? (ZH_MATERIAL_KIND_LABELS[mk] ?? mk) : mk;
+      out.push(`  - [${mkLabel}] ${m.name ? `${m.name}: ` : ''}${m.statement ?? m.id}`);
+    }
+  }
+  if (j.boundaries?.length) {
+    out.push(`- **${zh ? '停手边界' : 'Boundaries'}**:`);
+    for (const b of j.boundaries) {
+      const effLabel = b.effect ? (zh ? (ZH_BOUNDARY_EFFECT_LABELS[b.effect] ?? b.effect) : b.effect) : null;
+      out.push(`  - ${effLabel ? `[${effLabel}] ` : ''}${b.statement ?? b.id}`);
+    }
+  }
+  if (j.exceptions?.length) {
+    out.push(`- **${zh ? '条件例外' : 'Conditional Exceptions'}**:`);
+    for (const e of j.exceptions) out.push(`  - ${e.text}`);
+  }
+  if (j.misuse?.length) {
+    out.push(`- **${zh ? '常见误用' : 'Misuse Warnings'}**:`);
+    for (const m of j.misuse) out.push(`  - ${m.statement ?? m.id}`);
+  }
+  if (j.examples?.length) {
+    out.push(`- **${zh ? '正反实例' : 'Examples'}**:`);
+    for (const ex of j.examples) {
+      const normalizedContext = typeof ex.context === 'string' && zh
+        ? ex.context.replace(/\nInput:\s*/g, '\n输入：')
+        : ex.context;
+      const parts = [
+        ex.title && `**${ex.title}**`,
+        normalizedContext,
+        ex.input && `${zh ? '输入：' : 'Input: '}${ex.input}`,
+        ex.application && `→ ${ex.application}`,
+        ex.result && `=> ${ex.result}`,
+      ].filter(Boolean);
+      out.push(formatMarkdownNestedListItem(parts.join(' ')));
+    }
+  }
+  if (j.relationships?.length) {
+    out.push(`- **${zh ? '关联判断' : 'Related Judgments'}**:`);
+    for (const rel of j.relationships) {
+      const kindLabel = zh ? (ZH_RELATION_KIND_LABELS[rel.kind] ?? rel.kind) : rel.kind;
+      const selfLabel = rel.self_role ? (zh ? (ZH_RELATION_ROLE_LABELS[rel.self_role] ?? rel.self_role) : rel.self_role) : null;
+      const otherLabel = rel.other_role ? (zh ? (ZH_RELATION_ROLE_LABELS[rel.other_role] ?? rel.other_role) : rel.other_role) : null;
+      const roleTag = selfLabel && otherLabel ? `${selfLabel} → ${otherLabel}` : kindLabel;
+      const focusPart = rel.other_focus ? (zh ? `（${rel.other_focus}）` : ` (${rel.other_focus})`) : '';
+      const stmtPart = rel.statement ? ` — ${rel.statement}` : '';
+      out.push(`  - [${kindLabel} | ${roleTag}] \`${rel.other_id ?? '?'}\`${focusPart}${stmtPart}`);
+    }
+  }
+  return out;
 }
 
 function renderReviewMarkdown(review) {
@@ -1255,7 +2329,8 @@ function renderReviewMarkdown(review) {
   };
 
   if (Array.isArray(review.judgments) && review.judgments.length > 0) {
-    out.push('', secHeading(`核心判断一屏拍板速览表（共 ${review.judgment_count} 条）`, `Quick Sign-off Summary (${review.judgment_count} Judgments)`));
+    const countLabelEn = `${review.judgment_count} ${review.judgment_count === 1 ? 'Judgment' : 'Judgments'}`;
+    out.push('', secHeading(`核心判断一屏拍板速览表（共 ${review.judgment_count} 条）`, `Quick Sign-off Summary (${countLabelEn})`));
     out.push('');
     if (zh) {
       out.push('| # | 判断 ID | 解决的核心问题 | 核心主张 | 边界 / 例外 / 关联 | 审定 |');
@@ -1286,21 +2361,26 @@ function renderReviewMarkdown(review) {
     if (review.shared_declarations?.length) {
       out.push('', zh ? '### 共同声明' : '### Shared Declarations');
       for (const sd of review.shared_declarations) {
-        const label = [sd.kind, sd.name].filter(Boolean).join(': ');
+        const kindLabel = sd.kind ? (zh ? (ZH_SHARED_KIND_LABELS[sd.kind] ?? sd.kind) : sd.kind) : null;
+        const label = [kindLabel, sd.name && sd.name !== kindLabel ? sd.name : null].filter(Boolean).join(': ');
         const items = sd.values?.length ? sd.values : (sd.statement ? [sd.statement] : []);
-        for (const item of items) out.push(`- [${label || 'declaration'}] ${item}`);
+        for (const item of items) out.push(`- [${label || (zh ? '声明' : 'declaration')}] ${item}`);
       }
     }
     if (review.foundations?.length) {
       out.push('', zh ? '### 基础前提与定义' : '### Foundations, Premises & Definitions');
       for (const m of review.foundations) {
-        const head = [m.kind, m.name].filter(Boolean).join(' · ');
+        const mk = m.kind ? (zh ? (ZH_MATERIAL_KIND_LABELS[m.kind] ?? m.kind) : m.kind) : null;
+        const head = [mk, m.name].filter(Boolean).join(' · ');
         out.push(`- **${head || m.id}**: ${m.statement ?? ''}`.trimEnd());
       }
     }
     if (review.asset_boundaries?.length) {
       out.push('', zh ? '### 作品级停手边界' : '### Asset-Level Boundaries');
-      for (const b of review.asset_boundaries) out.push(`- ${b.effect ? `[${b.effect}] ` : ''}${b.statement ?? b.id}`);
+      for (const b of review.asset_boundaries) {
+        const effLabel = b.effect ? (zh ? (ZH_BOUNDARY_EFFECT_LABELS[b.effect] ?? b.effect) : b.effect) : null;
+        out.push(`- ${effLabel ? `[${effLabel}] ` : ''}${b.statement ?? b.id}`);
+      }
     }
     if (review.asset_exceptions?.length) {
       out.push('', zh ? '### 作品级条件例外' : '### Asset-Level Conditional Exceptions');
@@ -1313,65 +2393,29 @@ function renderReviewMarkdown(review) {
   }
 
   out.push('', secHeading(`逐条判断完整审稿清样（共 ${review.judgment_count} 条）`, `Full Judgment-by-Judgment Review Sheet (${review.judgment_count})`));
-  for (const j of (review.judgments ?? [])) {
-    out.push('', `### ${j.index}. \`${j.id}\`${j.focus ? ` — ${j.focus}` : ''}`);
-    if (j.lifecycle?.status) out.push(`- **${zh ? '状态' : 'Lifecycle'}**: ${j.lifecycle.status}`);
-    if (j.form === 'rule') out.push(`- **${zh ? '判断形态' : 'Form'}**: ${zh ? '结果形成规则 (`rule`)' : 'Result-forming rule (`rule`)'}`);
-    if (j.answer_kind === 'other' && isObject(j.answer_other)) {
-      const ao = j.answer_other;
-      const aoText = zh
-        ? `开放 / 待定（\`other\`）— ${ao.name ?? '待定'}${ao.definition ? `：${ao.definition}` : ''}${ao.exclusion_reason ? `（说明：${ao.exclusion_reason}）` : ''}`
-        : `Open / Undecided (\`other\`) - ${ao.name ?? 'Undecided'}${ao.definition ? `: ${ao.definition}` : ''}${ao.exclusion_reason ? ` (exclusion: ${ao.exclusion_reason})` : ''}`;
-      out.push(`- **${zh ? '回答类型' : 'Answer Kind'}**: ${aoText}`);
-    }
-    if (j.statement) out.push(`- **${zh ? '核心判断' : 'Core Claim'}**: ${j.statement}`);
-    if (j.form === 'rule' && isObject(j.formation_rule)) {
-      if (j.formation_rule.statement) out.push(`- **${zh ? '形成规则' : 'Formation Rule'}**: ${j.formation_rule.statement}`);
-      if (Array.isArray(j.formation_rule.conditions) && j.formation_rule.conditions.length) {
-        out.push(`- **${zh ? '规则条件' : 'Rule Conditions'}**:`);
-        for (const c of j.formation_rule.conditions) out.push(`  - ${c}`);
+  const reviewSections = Array.isArray(review.sections) ? review.sections : [];
+  if (reviewSections.length > 0) {
+    const byId = new Map((review.judgments ?? []).map(j => [j.id, j]));
+    const renderedIds = new Set();
+    for (const sec of reviewSections) {
+      const items = (sec.judgment_ids ?? []).map(id => byId.get(id)).filter(Boolean);
+      if (!items.length) continue;
+      const prefix = sec.number ? `${sec.number}. ` : '';
+      const rangePart = sec.range ? ` (${sec.range})` : '';
+      out.push('', `### ${prefix}${sec.title}${rangePart}`);
+      for (const j of items) {
+        renderedIds.add(j.id);
+        out.push(...renderReviewJudgmentMarkdown(j, zh, '####'));
       }
     }
-    if (j.scope) out.push(`- **${zh ? '适用条件' : 'Applies When'}**: ${j.scope}`);
-    if (j.method) {
-      out.push(`- **${zh ? '判断方法' : 'Method'}** (\`${j.method.term ?? 'unspecified'}\`):`);
-      for (const c of (j.method.components ?? [])) out.push(`  - [${c.role_label}] ${c.statement}`);
+    const leftovers = (review.judgments ?? []).filter(j => !renderedIds.has(j.id));
+    if (leftovers.length) {
+      out.push('', zh ? '### 其他判断' : '### Other Judgments');
+      for (const j of leftovers) out.push(...renderReviewJudgmentMarkdown(j, zh, '####'));
     }
-    if (j.reasons?.length) {
-      out.push(`- **${zh ? '推理依据' : 'Reasons'}**:`);
-      for (const r of j.reasons) out.push(`  - ${r.role ? `[${r.role}] ` : ''}${r.statement}`);
-    }
-    if (j.materials?.length) {
-      out.push(`- **${zh ? '引用前提 / 材料' : 'Premises & Materials'}**:`);
-      for (const m of j.materials) out.push(`  - [${m.kind ?? m.use_role ?? 'material'}] ${m.name ? `${m.name}: ` : ''}${m.statement ?? m.id}`);
-    }
-    if (j.boundaries?.length) {
-      out.push(`- **${zh ? '停手边界' : 'Boundaries'}**:`);
-      for (const b of j.boundaries) out.push(`  - ${b.effect ? `[${b.effect}] ` : ''}${b.statement ?? b.id}`);
-    }
-    if (j.exceptions?.length) {
-      out.push(`- **${zh ? '条件例外' : 'Conditional Exceptions'}**:`);
-      for (const e of j.exceptions) out.push(`  - ${e.text}`);
-    }
-    if (j.misuse?.length) {
-      out.push(`- **${zh ? '常见误用' : 'Misuse Warnings'}**:`);
-      for (const m of j.misuse) out.push(`  - ${m.statement ?? m.id}`);
-    }
-    if (j.examples?.length) {
-      out.push(`- **${zh ? '正反实例' : 'Examples'}**:`);
-      for (const ex of j.examples) {
-        const parts = [ex.title && `**${ex.title}**`, ex.context, ex.input && `${zh ? '输入：' : 'Input: '}${ex.input}`, ex.application && `→ ${ex.application}`, ex.result && `=> ${ex.result}`].filter(Boolean);
-        out.push(`  - ${parts.join(' ')}`);
-      }
-    }
-    if (j.relationships?.length) {
-      out.push(`- **${zh ? '关联判断' : 'Related Judgments'}**:`);
-      for (const rel of j.relationships) {
-        const roleTag = rel.self_role && rel.other_role ? `${rel.self_role} → ${rel.other_role}` : rel.kind;
-        const focusPart = rel.other_focus ? (zh ? `（${rel.other_focus}）` : ` (${rel.other_focus})`) : '';
-        const stmtPart = rel.statement ? ` — ${rel.statement}` : '';
-        out.push(`  - [${rel.kind} | ${roleTag}] \`${rel.other_id ?? '?'}\`${focusPart}${stmtPart}`);
-      }
+  } else {
+    for (const j of (review.judgments ?? [])) {
+      out.push(...renderReviewJudgmentMarkdown(j, zh, '###'));
     }
   }
 
@@ -1394,12 +2438,17 @@ function renderReviewMarkdown(review) {
   return out.join('\n') + '\n';
 }
 
-function renderProtectHuman(result) { return safe(renderProtect, result, 'protect'); }
-function renderUnprotectHuman(result) { return safe(renderUnprotect, result, 'unprotect'); }
+function renderProtectHuman(result, options) { return safe(r => renderProtect(r, options), result, 'protect'); }
+function renderUnprotectHuman(result, options) { return safe(r => renderUnprotect(r, options), result, 'unprotect'); }
 function renderReviewHuman(review) { return safe(renderReviewMarkdown, review, 'review'); }
 
 module.exports = {
   wrap,
+  ERROR_CODES,
+  CODE_NEXT_STEPS,
+  pluralJudgments,
+  extractReadingSections,
+  summarizeDeferredFromIndex,
   renderInspectHuman,
   renderValidateHuman,
   renderValidateInputHuman,
@@ -1407,6 +2456,10 @@ module.exports = {
   renderRejectionHuman,
   renderProtectHuman,
   renderUnprotectHuman,
+  renderCreateHuman,
+  renderCompileHuman,
+  renderDoctorHuman,
+  renderExplainHuman,
   compactReadResult,
   buildReviewDocument,
   renderReviewMarkdown,

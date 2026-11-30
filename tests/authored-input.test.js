@@ -66,7 +66,15 @@ test('exclusive atomic save preserves old files and symlinks, including competin
     assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
     assert.equal(results.find(result => result.status === 'rejected').reason.message, 'KDNA_OUTPUT_EXISTS');
     assert.deepEqual(await fs.readFile(target), results[0].status === 'fulfilled' ? one : two);
-    assert.equal((await fs.stat(target)).mode & 0o777, 0o600);
+    if (process.platform !== 'win32') {
+      const currentUmask = process.umask();
+      process.umask(currentUmask);
+      assert.equal((await fs.stat(target)).mode & 0o777, 0o644 & ~currentUmask);
+      const secret = path.join(directory, 'protected.kdna');
+      await saveNewAsset(secret, Buffer.from('protected bytes'), () => {}, { mode: 0o600 });
+      assert.equal((await fs.stat(secret)).mode & 0o777, 0o600);
+      await fs.unlink(secret);
+    }
     assert.deepEqual((await fs.readdir(directory)).sort(), ['asset.kdna', 'link.kdna', 'new.kdna']);
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 });
