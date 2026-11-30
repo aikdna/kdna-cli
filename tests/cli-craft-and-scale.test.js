@@ -584,6 +584,56 @@ test('scale & navigation: budget alignment at 50/100/300 judgments, stateless --
     assert.equal(sessionRows[0].fingerprint.asset.asset_id, 'asset:craft-zh-suite');
     assert.equal(sessionRows[1].fingerprint.asset.asset_id, 'asset:second-asset');
 
+    // Multi-asset --session duplicate asset_id (v1.0.0 + v1.1.0): fail closed without version, route accurately with asset_version
+    const draftBv2 = makeRichZhDraft({
+      asset: { id: 'second-asset', title: '第二份测试资产 v1.1', summary: '多版本路由测试。', language: 'zh-CN', version: '1.1.0', lineage: [], history: { coverage: 'complete', statement: '修订', entries: [] } },
+      sections: undefined,
+      relationships: [],
+      judgments: [{ id: 'b:01', focus: '第二份资产 v1.1 核心判断', statement: '显式指定 asset_version 精确路由到 1.1.0。', applies_when: '同 asset_id 多版本并存时。', boundaries: '禁止静默覆盖早期版本槽位。' }],
+    });
+    const draftBv2Path = path.join(dir, 'b-v2.draft.json');
+    const assetBv2Path = path.join(dir, 'b-v2.kdna');
+    fs.writeFileSync(draftBv2Path, JSON.stringify(draftBv2, null, 2));
+    assert.equal(runCli(['create', '--draft', draftBv2Path, '--output', assetBv2Path, '--allow-create']).status, 0);
+
+    const dupSessionInput = [
+      JSON.stringify({ request_id: 'dup:ambig', tuple: binding.tuple, budget_bytes: 1000000, mode: 'exact_selection', selection: { asset_id: 'asset:second-asset', judgment_ids: ['b:01'] }, handle: null }),
+      JSON.stringify({ request_id: 'dup:v1', tuple: binding.tuple, budget_bytes: 1000000, mode: 'exact_selection', selection: { asset_id: 'asset:second-asset', asset_version: '1.0.0', judgment_ids: ['b:01'] }, handle: null }),
+      JSON.stringify({ request_id: 'dup:v2', tuple: binding.tuple, budget_bytes: 1000000, mode: 'exact_selection', asset_version: '1.1.0', selection: { asset_id: 'asset:second-asset', judgment_ids: ['b:01'] }, handle: null }),
+      JSON.stringify({ request_id: 'dup:miss', tuple: binding.tuple, budget_bytes: 1000000, mode: 'exact_selection', selection: { asset_id: 'asset:second-asset', asset_version: '9.9.9', judgment_ids: ['b:01'] }, handle: null }),
+    ].join('\n') + '\n';
+    const dupSessionRun = runCli(['read', '--assets', `${assetBPath},${assetBv2Path}`, '--session', '--allow-read'], { input: dupSessionInput });
+    assert.equal(dupSessionRun.status, 1);
+    const dupRows = dupSessionRun.stdout.trim().split('\n').map(JSON.parse);
+    assert.equal(dupRows.length, 4);
+    assert.equal(dupRows[0].code, 'KDNA_ASSET_AMBIGUOUS');
+    assert.deepEqual(dupRows[0].available_versions.sort(), ['1.0.0', '1.1.0']);
+    assert.equal(dupRows[1].status, 'ready');
+    assert.equal(dupRows[1].fingerprint.asset.asset_version, '1.0.0');
+    assert.equal(dupRows[2].status, 'ready');
+    assert.equal(dupRows[2].fingerprint.asset.asset_version, '1.1.0');
+    assert.equal(dupRows[3].code, 'KDNA_ASSET_ID_UNKNOWN');
+    assert.equal(dupRows[3].requested_asset_version, '9.9.9');
+    assert.equal(runCli(['explain', 'KDNA_ASSET_AMBIGUOUS']).status, 0);
+
+    // Table cell escaping in review Markdown escapes backslashes before pipes (no unescaped `|` injection)
+    const pipeDoc = {
+      format: 'kdna.review/1',
+      asset: { id: 'asset:esc', title: 'Escape Test', version: '1.0.0', languages: ['en'] },
+      actors: [],
+      declarations: { boundaries: [], exceptions: [], misuse: [] },
+      sections: [],
+      judgments: [{ id: 'j:esc', focus: 'Path C:\\tmp\\|pipe', statement: 'Escape a\\|b cleanly.' }],
+      relationships: [],
+      examples: [],
+      materials: [],
+      sources: [],
+      revisions: [],
+    };
+    const pipeMd = renderReviewMarkdown(pipeDoc);
+    assert.match(pipeMd, /Path C:\\\\tmp\\\\\\\|pipe/);
+    assert.match(pipeMd, /Escape a\\\\\\\|b cleanly\./);
+
     // Directory path passed to --assets is refused (zero directory scanning)
     const dirRefused = runCli(['read', '--assets', dir, '--mode', 'catalog', '--allow-read']);
     assert.equal(dirRefused.status, 1);

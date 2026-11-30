@@ -362,6 +362,12 @@ const ERROR_CODES = Object.freeze({
     summary: 'The requested `asset_id` did not match any asset provided via `--assets`.',
     next: 'Run catalog mode on `--assets` first and use an exact `asset_id` from the allowlisted files.',
   },
+  KDNA_ASSET_AMBIGUOUS: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'Multiple allowlisted `--assets` files share the requested `asset_id` so the target version is ambiguous.',
+    next: 'Pass `selection.asset_version` (or `asset_version`) to disambiguate, or bind distinct versions/files per session.',
+  },
   KDNA_PASSWORD_REQUIRED: {
     category: 'protection',
     exit_code: 1,
@@ -2119,7 +2125,7 @@ function buildReviewDocument(view) {
 }
 
 function escapeTableCell(value) {
-  return String(value ?? '').replace(/\r?\n+/g, ' ').replace(/\|/g, '\\|').trim();
+  return String(value ?? '').replace(/\r?\n+/g, ' ').replace(/\\/g, '\\\\').replace(/\|/g, '\\|').trim();
 }
 
 const ZH_BOUNDARY_EFFECT_LABELS = Object.freeze({

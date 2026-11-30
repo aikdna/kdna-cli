@@ -1861,11 +1861,15 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
 
     if (options['--session']) {
       const slots = [];
-      const byAssetId = new Map();
+      const slotsByAssetId = new Map();
       for (const p of assetFiles) {
         const slot = await loadAssetSlot(p);
         slots.push(slot);
-        if (!slot.error && slot.view?.asset?.asset_id) byAssetId.set(slot.view.asset.asset_id, slot);
+        const aid = !slot.error ? slot.view?.asset?.asset_id : null;
+        if (aid) {
+          if (!slotsByAssetId.has(aid)) slotsByAssetId.set(aid, []);
+          slotsByAssetId.get(aid).push(slot);
+        }
       }
       let code = 0;
       try {
@@ -1903,6 +1907,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             const cleanReq = { ...req, handle: resolution.handle };
             delete cleanReq.handle_id;
             delete cleanReq.asset_id;
+            delete cleanReq.asset_version;
             const res = await runSlotRead(matchedSlot, cleanReq);
             await present(res.result, res.raw, matchedSlot.view);
             code = Math.max(code, res.code);
@@ -1920,28 +1925,67 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             await emitResult({
               status: 'rejected',
               code: 'KDNA_MULTI_ASSET_TARGET_REQUIRED',
-              available_asset_ids: [...byAssetId.keys()],
+              available_asset_ids: [...slotsByAssetId.keys()],
               action_authorized: false,
             }, renderReadHuman);
             code = Math.max(code, 1);
             continue;
           }
-          const slot = byAssetId.get(targetAssetId);
-          if (!slot) {
+          const candidates = slotsByAssetId.get(targetAssetId) ?? [];
+          if (candidates.length === 0) {
             await emitResult({
               status: 'rejected',
               code: 'KDNA_ASSET_ID_UNKNOWN',
               requested_asset_id: targetAssetId,
-              available_asset_ids: [...byAssetId.keys()],
+              available_asset_ids: [...slotsByAssetId.keys()],
               action_authorized: false,
             }, renderReadHuman);
             code = Math.max(code, 1);
             continue;
           }
+          const targetVersion = typeof req.selection?.asset_version === 'string' && req.selection.asset_version
+            ? req.selection.asset_version
+            : (typeof req.asset_version === 'string' && req.asset_version ? req.asset_version : null);
+          let slot = null;
+          if (candidates.length === 1) {
+            slot = candidates[0];
+          } else {
+            const matched = targetVersion
+              ? candidates.filter(s => s.view?.asset?.asset_version === targetVersion)
+              : candidates;
+            if (matched.length === 1) {
+              slot = matched[0];
+            } else if (matched.length === 0) {
+              await emitResult({
+                status: 'rejected',
+                code: 'KDNA_ASSET_ID_UNKNOWN',
+                requested_asset_id: targetAssetId,
+                requested_asset_version: targetVersion,
+                available_versions: candidates.map(s => s.view?.asset?.asset_version).filter(Boolean),
+                action_authorized: false,
+              }, renderReadHuman);
+              code = Math.max(code, 1);
+              continue;
+            } else {
+              await emitResult({
+                status: 'rejected',
+                code: 'KDNA_ASSET_AMBIGUOUS',
+                requested_asset_id: targetAssetId,
+                ...(targetVersion ? { requested_asset_version: targetVersion } : {}),
+                matching_count: matched.length,
+                available_versions: [...new Set(matched.map(s => s.view?.asset?.asset_version).filter(Boolean))],
+                action_authorized: false,
+              }, renderReadHuman);
+              code = Math.max(code, 1);
+              continue;
+            }
+          }
           const cleanReq = { ...req };
           delete cleanReq.asset_id;
-          if (cleanReq.selection && typeof cleanReq.selection === 'object' && !cleanReq.selection.asset_version && slot.view?.asset?.asset_version) {
-            cleanReq.selection = { ...cleanReq.selection, asset_version: slot.view.asset.asset_version };
+          delete cleanReq.asset_version;
+          if (cleanReq.selection && typeof cleanReq.selection === 'object' && !cleanReq.selection.asset_version) {
+            const effectiveVersion = targetVersion ?? slot.view?.asset?.asset_version;
+            if (effectiveVersion) cleanReq.selection = { ...cleanReq.selection, asset_version: effectiveVersion };
           }
           const res = await runSlotRead(slot, cleanReq);
           await present(res.result, res.raw, slot.view);
