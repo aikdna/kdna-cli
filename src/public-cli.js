@@ -2,7 +2,7 @@
 const { randomUUID, createHash } = require('node:crypto');
 const { parseJsonBytes, readAuthoredInput, readAssetBytes, readBoundedFile, saveNewAsset } = require('./authored-input.js');
 const { INIT_MODES, INIT_LANGS, DUPLICATE_ROLE_FIX_HINT, inspectMethodComponents, checkVersionPairAlignment, scaffoldDraft, compileDraft, validateInput, validateWithCore } = require('./draft.js');
-const { renderInspectHuman, renderValidateHuman, renderValidateInputHuman, renderReadHuman, renderRejectionHuman, renderProtectHuman, renderUnprotectHuman, compactReadResult, buildReviewDocument, renderReviewHuman } = require('./human.js');
+const { renderInspectHuman, renderValidateHuman, renderValidateInputHuman, renderReadHuman, renderRejectionHuman, renderProtectHuman, renderUnprotectHuman, renderCreateHuman, renderCompileHuman, renderDoctorHuman, renderExplainHuman, compactReadResult, buildReviewDocument, renderReviewHuman, ERROR_CODES, pluralJudgments, extractReadingSections, summarizeDeferredFromIndex } = require('./human.js');
 const { readSourceEdits, CHECKSUMS_ENTRY, classifySourceContainer, containerHasEntry } = require('./source-input.js');
 const { Readable, Writable } = require('node:stream');
 const binding = require('../public-contract-binding.json');
@@ -77,7 +77,8 @@ function authoringGuidance(input,rejected){
   }
   return guidance.length?guidance:null;
 }
-const commands = new Set(['init', 'compile', 'validate-input', 'create', 'protect', 'unprotect', 'diff', 'review', 'source-open', 'source-pack', 'convert', 'inspect', 'validate', 'read', 'plan', 'load']);
+const commands = new Set(['init', 'compile', 'validate-input', 'create', 'protect', 'unprotect', 'diff', 'review', 'source-open', 'source-pack', 'convert', 'inspect', 'validate', 'read', 'doctor', 'explain', 'plan', 'load']);
+const RAW_PROJECTED_CEILING = 32_000_000;
 const independentStates = () => ({ writer: 'not_evaluated', confirmation: 'not_evaluated', read_permission: 'not_evaluated', action_authorization: 'not_evaluated' });
 const COMMAND_HELP = {
   init: [
@@ -86,19 +87,19 @@ const COMMAND_HELP = {
     '  emits Chinese prompt text); --example emits a filled, ready-to-compile starter draft.',
   ],
   compile: [
-    'kdna compile <draft.json> [--output <authored.json>]',
+    'kdna compile <draft.json> [--output <authored.json>] [--format json|human] [--no-wrap]',
     '  Expands a completed draft (all TODO: placeholders replaced) into the full authored input that',
     '  create accepts, filling every optional empty collection; prints it, or saves a new file with --output.',
   ],
   'validate-input': [
-    'kdna validate-input <draft-or-authored-or-edits.json> [--format json|human]',
+    'kdna validate-input <draft-or-authored-or-edits.json> [--format json|human] [--no-wrap]',
     '  Checks a draft, full authored input or source-open edits JSON, names each missing or invalid',
     '  field with a hint, and reports non-blocking structural craft advisories when valid.',
   ],
   create: [
-    'kdna create --draft <draft.json> --output <new-asset.kdna> --allow-create',
-    '  Same as compile then create in one step.',
-    'kdna create <authored.json> --output <new-asset.kdna> --allow-create',
+    'kdna create --draft <draft.json> --output <new-asset.kdna> --allow-create [--format json|human] [--no-checksums]',
+    '  Same as compile then create in one step, embedding checksums.json by default.',
+    'kdna create <authored.json> --output <new-asset.kdna> --allow-create [--format json|human] [--no-checksums]',
     '  Input: {manifest,payload,members:[{name,type:"file",mode,bytes_base64}]}; never replaces a file.',
   ],
   'source-open': [
@@ -140,7 +141,7 @@ const COMMAND_HELP = {
     '  container, preserving manifest, payload and attachment members; never replaces an existing file.',
   ],
   diff: [
-    'kdna diff <left.kdna> <right.kdna> [--format json|human] [--verbose]',
+    'kdna diff <left.kdna> <right.kdna> [--format json|human] [--verbose] [--no-wrap]',
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  [--left-password-env <var> | --left-password-prompt | --left-password-fd <fd> | --left-password-file <path>]',
     '  [--right-password-env <var> | --right-password-prompt | --right-password-fd <fd> | --right-password-file <path>]',
@@ -158,12 +159,12 @@ const COMMAND_HELP = {
     '  overwrites an existing file.',
   ],
   inspect: [
-    'kdna inspect <asset.kdna> [--metadata] [--json] [--format json|human]',
+    'kdna inspect <asset.kdna> [--metadata] [--json] [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  --metadata reads only the unencrypted outer kdna.json manifest (useful before unlocking a protected asset).',
   ],
   validate: [
-    'kdna validate <asset.kdna> [--json] [--system] [--format json|human]',
+    'kdna validate <asset.kdna> [--json] [--system] [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  --system adds warnings-only system-integrity checks: support cycles, a pair that is',
     '  both supported and in conflict, a withdrawn judgment with an active downstream, and',
@@ -172,16 +173,17 @@ const COMMAND_HELP = {
   ],
   read: [
     'kdna read <asset.kdna> --allow-read [--mode catalog|whole_asset|exact_selection] [--budget <bytes>]',
-    '  [--asset-id <id> --asset-version <version>] [--judgment-id <id[,id...]>] [--view body|full|raw]',
-    '  [--view-accept <model-view-contract>] [--compact] [--format json|human]',
+    '  [--asset-id <id> --asset-version <version>] [--judgment-id <id[,id...]>] [--section <id>]',
+    '  [--view body|full|raw] [--view-accept <model-view-contract>] [--compact] [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  --mode defaults to catalog; --budget defaults to 1000000 bytes for catalog and exact_selection,',
     '  or 4000000 bytes for whole_asset.',
     '  --judgment-id may repeat or carry a comma-separated list: with exact_selection and no --session the',
     '  asset id/version default to the admitted asset (also for a single id) and several ids are sent as one',
-    '  catalog-ordered selection.',
-    '  --compact (body view only) strips repeated IR wrapper bloat and the full catalog while preserving',
-    '  mandatory safety and reasoning closure (boundaries, misuse, shared declarations, relationships, reasons).',
+    '  catalog-ordered selection. --section <id> selects all judgments in a kdna.reading-sections/1 section.',
+    '  --compact (body view JSON only; conflicts with --format human) strips repeated IR wrapper bloat and the',
+    '  full catalog while preserving mandatory safety and reasoning closure (boundaries, misuse, shared declarations,',
+    '  relationships, reasons).',
     '  --budget counts the complete final JCS read envelope (metadata, receipt, content and',
     '  the budget fields themselves), not the printed body, the full model view, model',
     '  input bytes or model tokens; --view raw or a rejection reports the envelope',
@@ -203,11 +205,23 @@ const COMMAND_HELP = {
     '  omits the asset index/handles. Use catalog then exact_selection for each judgment,',
     '  or one session request with multiple judgment_ids, when the task needs the bodies.',
     '  --view full shows what is inline and deferred.',
+    'kdna read --assets <a.kdna,b.kdna> --allow-read [--mode catalog | --session] [--format json|human] [--compact]',
+    '  Reads multiple explicitly listed .kdna files in a single process (no directory scanning).',
     'kdna read <asset.kdna> --session --allow-read [--view body|full|raw] [--view-accept <model-view-contract>]',
-    '  [--format json|human] [--password-env <var> | --password-fd <fd> | --password-file <path>]',
+    '  [--format json|human] [--no-wrap] [--password-env <var> | --password-fd <fd> | --password-file <path>]',
     '  One public ReadRequest JSON object per input line; one public result per output line.',
     '  Reuse a returned handle, or name a compact handle_id from the reduced body, for',
     '  expand within this session.',
+  ],
+  doctor: [
+    'kdna doctor [--format json|human] [--json] [--no-wrap]',
+    '  Checks Node.js version, installed CLI/Core/Read tuple, contract binding, model-view availability,',
+    '  and local skill installation health offline without network calls.',
+  ],
+  explain: [
+    'kdna explain [<code> | --list] [--format json|human] [--json] [--no-wrap]',
+    '  Explains a public CLI, Read, or Core error code (category, exit code, summary, and next step),',
+    '  or lists all documented codes with --list.',
   ],
   plan: ['plan/load are unavailable until public Plan admission and execution exist.'],
   load: ['plan/load are unavailable until public Plan admission and execution exist.'],
@@ -227,6 +241,8 @@ const help = [
   ...COMMAND_HELP.inspect,
   ...COMMAND_HELP.validate,
   ...COMMAND_HELP.read,
+  ...COMMAND_HELP.doctor,
+  ...COMMAND_HELP.explain,
   'kdna [<command>] --help | -h',
   'kdna --version | -v',
   'plan/load are unavailable until public Plan admission and execution exist.',
@@ -434,12 +450,36 @@ function affectedByChange(originalPayload, editedPayload) {
   };
 }
 
+function detectHumanRequested(argv) {
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--format' && argv[i + 1] === 'human') return true;
+  }
+  return false;
+}
+
 function parse(argv) {
   const [command, ...rest] = argv;
-  if (!commands.has(command)) return { error: 'KDNA_COMMAND_UNAVAILABLE' };
+  const humanRequested = detectHumanRequested(rest);
+  const noWrapRequested = rest.includes('--no-wrap');
+  const fail = (error, diagnostic) => ({ error, command, diagnostic, humanRequested, noWrapRequested });
+  const badArg = (flag, value, reason, hint) => fail('KDNA_ARGUMENT_INVALID', {
+    ...(flag !== undefined && flag !== null ? { flag } : {}),
+    ...(value !== undefined ? { value } : {}),
+    reason,
+    ...(hint ? { hint } : {}),
+  });
+  const conflict = (flags, reason, hint) => fail('KDNA_ARGUMENT_CONFLICT', { flags, reason, ...(hint ? { hint } : {}) });
+
+  if (!commands.has(command)) {
+    return fail('KDNA_COMMAND_UNAVAILABLE', {
+      command: command ?? null,
+      reason: 'unknown_or_retired_command',
+      hint: 'Run `kdna --help` to see all available commands.',
+    });
+  }
   const options = Object.create(null);
   const valued = new Set([
-    '--mode', '--lang', '--asset-id', '--asset-version', '--judgment-id', '--budget',
+    '--mode', '--lang', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--budget',
     '--output', '--expected-a', '--edits', '--view', '--view-accept', '--draft',
     '--password-fd', '--password-file', '--password-env',
     '--left-password-fd', '--left-password-file', '--left-password-env',
@@ -449,79 +489,178 @@ function parse(argv) {
   const booleanFlags = new Set([
     '--allow-create', '--allow-read', '--allow-source', '--json', '--session',
     '--system', '--compact', '--example', '--verbose', '--metadata',
+    '--no-wrap', '--no-checksums', '--list',
     '--password-prompt', '--left-password-prompt', '--right-password-prompt',
   ]);
   let file, second;
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
     if (booleanFlags.has(arg)) {
-      if (options[arg] !== undefined) return { error: 'KDNA_ARGUMENT_INVALID' };
+      if (options[arg] !== undefined) return badArg(arg, undefined, 'duplicate_flag', `Pass ${arg} at most once.`);
       options[arg] = true;
     } else if (valued.has(arg)) {
-      // --judgment-id may repeat (and may carry a comma-separated list); the
-      // values are kept together so every other option stays single-valued.
-      const repeatable = arg === '--judgment-id' && options[arg] !== undefined;
-      if ((options[arg] !== undefined && !repeatable) || i + 1 >= rest.length || rest[i + 1].startsWith('--')) return { error: 'KDNA_ARGUMENT_INVALID' };
+      // --judgment-id and --assets may repeat (and may carry comma-separated lists);
+      // every other option stays single-valued.
+      const repeatable = (arg === '--judgment-id' || arg === '--assets') && options[arg] !== undefined;
+      if (options[arg] !== undefined && !repeatable) {
+        return badArg(arg, rest[i + 1], 'duplicate_flag', `Pass ${arg} at most once.`);
+      }
+      if (i + 1 >= rest.length || rest[i + 1].startsWith('--')) {
+        return badArg(arg, rest[i + 1], 'missing_flag_value', `${arg} requires a value immediately after it.`);
+      }
       options[arg] = repeatable ? options[arg] + ',' + rest[++i] : rest[++i];
-    } else if (arg.startsWith('-') || (file !== undefined && !(command === 'diff' && second === undefined))) return { error: 'KDNA_ARGUMENT_INVALID' };
-    else if (file === undefined) file = arg;
-    else second = arg;
+    } else if (arg.startsWith('-')) {
+      return badArg(arg, undefined, 'unknown_flag', `Flag "${arg}" is not recognized. Run \`kdna ${command} --help\`.`);
+    } else if (file !== undefined && !(command === 'diff' && second === undefined)) {
+      return badArg(null, arg, 'unexpected_positional_argument', `Command "${command}" does not accept extra positional argument "${arg}".`);
+    } else if (file === undefined) {
+      file = arg;
+    } else {
+      second = arg;
+    }
   }
   const draftCreate = command === 'create' && options['--draft'] !== undefined;
-  if (!file && !['plan', 'load', 'init'].includes(command) && !draftCreate) return { error: 'KDNA_ARGUMENT_INVALID' };
-  if (file && (command === 'init' || draftCreate)) return { error: 'KDNA_ARGUMENT_INVALID' };
-  if ((command === 'diff') !== (second !== undefined)) return { error: 'KDNA_ARGUMENT_INVALID' };
+  const multiAssetRead = command === 'read' && options['--assets'] !== undefined;
+  if (command === 'doctor') {
+    if (file !== undefined) return badArg(null, file, 'unexpected_positional_argument', '`kdna doctor` takes no positional arguments.');
+  } else if (command === 'explain') {
+    if (file !== undefined && options['--list'] === true) {
+      return conflict(['--list', file], 'cannot_combine_code_and_list', 'Pass either an error code or --list, not both.');
+    }
+    if (file === undefined && options['--list'] !== true) {
+      return badArg(null, undefined, 'missing_error_code', 'Pass an error code (e.g. `kdna explain READ_BUDGET_INSUFFICIENT`) or `--list`.');
+    }
+  } else {
+    if (multiAssetRead && file !== undefined) {
+      return conflict(['--assets', file], 'cannot_combine_positional_file_and_assets', 'Use either a single positional <asset.kdna> or --assets <a.kdna,b.kdna>, not both.');
+    }
+    if (!file && !['plan', 'load', 'init'].includes(command) && !draftCreate && !multiAssetRead) {
+      return badArg(null, undefined, 'missing_required_file', `Command "${command}" requires a target file path. Run \`kdna ${command} --help\`.`);
+    }
+    if (file && command === 'init') {
+      return badArg(null, file, 'unexpected_positional_argument', '`kdna init` takes no positional input file; use --output <draft.json> to save.');
+    }
+    if (file && draftCreate) {
+      return conflict(['--draft', file], 'cannot_combine_draft_and_authored_file', 'Pass either `--draft <draft.json>` or a positional `<authored.json>`, not both.');
+    }
+    if (command === 'diff' && second === undefined) {
+      return badArg(null, undefined, 'missing_second_file', '`kdna diff` requires two asset paths: `kdna diff <left.kdna> <right.kdna>`.');
+    }
+  }
   const sharedPw = ['--password-fd', '--password-file', '--password-env', '--password-prompt'];
   const leftPw = ['--left-password-fd', '--left-password-file', '--left-password-env', '--left-password-prompt'];
   const rightPw = ['--right-password-fd', '--right-password-file', '--right-password-env', '--right-password-prompt'];
   const allowed = command === 'init' ? ['--output', '--mode', '--lang', '--example', '--json']
-    : command === 'compile' ? ['--output', '--json']
-    : command === 'validate-input' ? ['--format', '--json']
-    : command === 'create' ? ['--output', '--allow-create', '--json', '--draft']
-    : command === 'protect' || command === 'unprotect' ? ['--output', '--format', '--json', ...sharedPw]
-    : command === 'diff' ? ['--format', '--verbose', '--json', ...sharedPw, ...leftPw, ...rightPw]
+    : command === 'compile' ? ['--output', '--format', '--no-wrap', '--json']
+    : command === 'validate-input' ? ['--format', '--no-wrap', '--json']
+    : command === 'create' ? ['--output', '--allow-create', '--json', '--draft', '--format', '--no-wrap', '--no-checksums']
+    : command === 'protect' || command === 'unprotect' ? ['--output', '--format', '--no-wrap', '--json', ...sharedPw]
+    : command === 'diff' ? ['--format', '--verbose', '--no-wrap', '--json', ...sharedPw, ...leftPw, ...rightPw]
     : command === 'review' ? ['--allow-read', '--format', '--output', '--json', ...sharedPw]
     : command === 'source-open' ? ['--expected-a', '--output', '--allow-source', '--json']
     : command === 'source-pack' ? ['--expected-a', '--edits', '--output', '--allow-source', '--json']
     : command === 'convert' ? ['--expected-a', '--output', '--allow-source', '--json']
-    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--budget', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', ...sharedPw]
-    : command === 'validate' ? ['--json', '--system', '--format', ...sharedPw]
-    : ['--json', '--format', '--metadata', ...sharedPw];
-  if (Object.keys(options).some(k => !allowed.includes(k))) return { error: 'KDNA_ARGUMENT_INVALID' };
-  if ((command === 'create' || command === 'protect' || command === 'unprotect') && (!options['--output'] || !options['--output'].endsWith('.kdna'))) return { error: 'KDNA_ARGUMENT_INVALID' };
+    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--budget', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', ...sharedPw]
+    : command === 'validate' ? ['--json', '--system', '--format', '--no-wrap', ...sharedPw]
+    : command === 'doctor' ? ['--json', '--format', '--no-wrap']
+    : command === 'explain' ? ['--list', '--json', '--format', '--no-wrap']
+    : ['--json', '--format', '--no-wrap', '--metadata', ...sharedPw];
+  const disallowedFlag = Object.keys(options).find(k => !allowed.includes(k));
+  if (disallowedFlag) {
+    const tailoredHint = (command === 'validate' || command === 'inspect') && disallowedFlag === '--allow-read'
+      ? `\`kdna ${command}\` verifies structure without reading judgment bodies and does not accept --allow-read; remove --allow-read.`
+      : `Allowed flags for \`kdna ${command}\`: ${allowed.join(', ')}.`;
+    return badArg(disallowedFlag, options[disallowedFlag] === true ? undefined : options[disallowedFlag], 'flag_not_allowed_for_command', tailoredHint);
+  }
+  if ((command === 'create' || command === 'protect' || command === 'unprotect') && (!options['--output'] || !options['--output'].endsWith('.kdna'))) {
+    return badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command}\` requires --output <path.kdna> ending in ".kdna".`);
+  }
   const countFlags = flags => flags.filter(k => options[k] !== undefined).length;
   const sharedPwCount = countFlags(sharedPw);
   const leftPwCount = countFlags(leftPw);
   const rightPwCount = countFlags(rightPw);
-  if (sharedPwCount > 1 || leftPwCount > 1 || rightPwCount > 1) return { error: 'KDNA_ARGUMENT_INVALID' };
-  if (sharedPwCount > 0 && (leftPwCount > 0 || rightPwCount > 0)) return { error: 'KDNA_ARGUMENT_INVALID' };
+  if (sharedPwCount > 1 || leftPwCount > 1 || rightPwCount > 1) {
+    return conflict(Object.keys(options).filter(k => k.includes('password')), 'multiple_password_sources', 'Provide at most one passphrase source per side.');
+  }
+  if (sharedPwCount > 0 && (leftPwCount > 0 || rightPwCount > 0)) {
+    return conflict(Object.keys(options).filter(k => k.includes('password')), 'mixed_shared_and_sided_password_sources', 'Use either shared --password-* OR side-specific --left-password-* / --right-password-*, not both.');
+  }
   for (const fdKey of ['--password-fd', '--left-password-fd', '--right-password-fd']) {
-    if (options[fdKey] !== undefined && !/^(?:[3-9]|[1-9][0-9]+)$/.test(options[fdKey])) return { error: 'KDNA_ARGUMENT_INVALID' };
+    if (options[fdKey] !== undefined && !/^(?:[3-9]|[1-9][0-9]+)$/.test(options[fdKey])) {
+      return badArg(fdKey, options[fdKey], 'invalid_fd', `${fdKey} must be an integer file descriptor >= 3.`);
+    }
   }
   for (const envKey of ['--password-env', '--left-password-env', '--right-password-env']) {
-    if (options[envKey] !== undefined && options[envKey].trim() === '') return { error: 'KDNA_ARGUMENT_INVALID' };
+    if (options[envKey] !== undefined && options[envKey].trim() === '') {
+      return badArg(envKey, options[envKey], 'empty_env_var_name', `${envKey} must name a non-empty environment variable.`);
+    }
   }
-  if ((command === 'protect' || command === 'unprotect') && sharedPwCount === 0) return { error: 'KDNA_PASSWORD_SOURCE_REQUIRED' };
-  if (command === 'inspect' && options['--metadata'] === true && sharedPwCount > 0) return { error: 'KDNA_ARGUMENT_INVALID' };
+  if ((command === 'protect' || command === 'unprotect') && sharedPwCount === 0) return fail('KDNA_PASSWORD_SOURCE_REQUIRED', { reason: 'missing_password_source' });
+  if (command === 'inspect' && options['--metadata'] === true && sharedPwCount > 0) {
+    return conflict(['--metadata', ...sharedPw.filter(k => options[k] !== undefined)], 'metadata_conflicts_with_password', '`--metadata` reads only the unencrypted outer manifest and takes no password source.');
+  }
   const allowedFormats = command === 'review' ? ['markdown', 'human', 'json'] : ['json', 'human'];
-  if (options['--format'] !== undefined && !allowedFormats.includes(options['--format'])) return { error: 'KDNA_ARGUMENT_INVALID' };
+  if (options['--format'] !== undefined && !allowedFormats.includes(options['--format'])) {
+    return badArg('--format', options['--format'], 'invalid_format', `Allowed --format values for \`kdna ${command}\`: ${allowedFormats.join(', ')}.`);
+  }
+  if (options['--compact'] === true && options['--format'] === 'human') {
+    return conflict(['--compact', '--format human'], 'compact_conflicts_with_human_format', 'Use `--compact` for lean JSON output, OR `--format human` for human-readable text; do not combine both.');
+  }
   if (command === 'review' && options['--output'] !== undefined) {
     const outPath = options['--output'];
     const isJsonExt = outPath.endsWith('.json');
     const isTextExt = outPath.endsWith('.md') || outPath.endsWith('.txt');
-    if (!isJsonExt && !isTextExt) return { error: 'KDNA_ARGUMENT_INVALID' };
-    if (isJsonExt && options['--format'] !== undefined && options['--format'] !== 'json') return { error: 'KDNA_ARGUMENT_INVALID' };
-    if (isTextExt && (options['--json'] === true || options['--format'] === 'json')) return { error: 'KDNA_ARGUMENT_INVALID' };
+    if (!isJsonExt && !isTextExt) {
+      return badArg('--output', outPath, 'invalid_output_extension', '`kdna review --output` requires a .md, .txt, or .json filename.');
+    }
+    if (isJsonExt && options['--format'] !== undefined && options['--format'] !== 'json') {
+      return badArg('--format', options['--format'], 'output_format_mismatch', 'Use --format json (or omit --format) when saving review output to a .json file.');
+    }
+    if (isTextExt && (options['--json'] === true || options['--format'] === 'json')) {
+      return badArg('--output', outPath, 'output_format_mismatch', 'Use a .json output filename when requesting JSON format.');
+    }
   }
-  if (options['--compact'] && options['--view'] !== undefined && options['--view'] !== 'body') return { error: 'KDNA_ARGUMENT_INVALID' };
-  if ((command === 'init' || command === 'compile' || command === 'source-open') && options['--output'] !== undefined && !options['--output'].endsWith('.json')) return { error: 'KDNA_ARGUMENT_INVALID' };
-  if ((command.startsWith('source-') || command === 'convert') && !/^sha256:[0-9a-f]{64}$/.test(options['--expected-a'] || '')) return { error: 'KDNA_ARGUMENT_INVALID' };
-  if (command === 'source-pack' && !options['--edits']) return { error: 'KDNA_ARGUMENT_INVALID' };
-  if ((command === 'source-pack' || command === 'convert') && (!options['--output'] || !options['--output'].endsWith('.kdna'))) return { error: 'KDNA_ARGUMENT_INVALID' };
+  if (options['--compact'] && options['--view'] !== undefined && options['--view'] !== 'body') {
+    return badArg('--compact', options['--view'], 'compact_requires_body_view', '`--compact` only applies to `--view body`.');
+  }
+  if ((command === 'init' || command === 'compile' || command === 'source-open') && options['--output'] !== undefined && !options['--output'].endsWith('.json')) {
+    return badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command} --output\` requires a path ending in ".json".`);
+  }
+  if ((command.startsWith('source-') || command === 'convert') && !/^sha256:[0-9a-f]{64}$/.test(options['--expected-a'] || '')) {
+    return badArg('--expected-a', options['--expected-a'], 'invalid_expected_a', '--expected-a must be a lowercase sha256:<64-hex-chars> digest.');
+  }
+  if (command === 'source-pack' && !options['--edits']) {
+    return badArg('--edits', undefined, 'missing_required_flag', '`kdna source-pack` requires `--edits <edits.json>`.');
+  }
+  if ((command === 'source-pack' || command === 'convert') && (!options['--output'] || !options['--output'].endsWith('.kdna'))) {
+    return badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command}\` requires --output <path.kdna> ending in ".kdna".`);
+  }
+  if (options['--section'] !== undefined) {
+    if (options['--section'].trim() === '') {
+      return badArg('--section', options['--section'], 'empty_section_id', '--section must be a non-empty section id, number, or title.');
+    }
+    if (options['--judgment-id'] !== undefined) {
+      return conflict(['--section', '--judgment-id'], 'cannot_combine_section_and_judgment_id', 'Select either by --section or by --judgment-id, not both.');
+    }
+    if (options['--assets'] !== undefined) {
+      return conflict(['--section', '--assets'], 'cannot_combine_section_and_assets', '--section applies to a single asset; use --session with --assets.');
+    }
+    if (options['--mode'] !== undefined && options['--mode'] !== 'exact_selection') {
+      return conflict(['--section', `--mode ${options['--mode']}`], 'section_requires_exact_selection', 'Omit --mode or pass --mode exact_selection when using --section.');
+    }
+  }
   // A session carries one ReadRequest per line, so a CLI-level request option may
   // not accompany it. --view names the output surface, not the request, so it may.
   // --password-prompt is refused with --session because --session owns stdin.
-  if (options['--session'] && (options['--password-prompt'] === true || Object.keys(options).some(k => !['--view', '--view-accept', '--format', '--password-fd', '--password-file', '--password-env'].includes(k) && valued.has(k)))) return { error: 'KDNA_ARGUMENT_INVALID' };
+  if (options['--session']) {
+    if (options['--password-prompt'] === true) {
+      return conflict(['--session', '--password-prompt'], 'session_owns_stdin', 'Use --password-env, --password-file, or --password-fd with --session.');
+    }
+    const disallowedInSession = Object.keys(options).find(k => !['--view', '--view-accept', '--format', '--assets', '--password-fd', '--password-file', '--password-env'].includes(k) && valued.has(k));
+    if (disallowedInSession) {
+      return badArg(disallowedInSession, options[disallowedInSession], 'flag_not_allowed_with_session', `${disallowedInSession} cannot be combined with --session; send per-request fields on stdin instead.`);
+    }
+  }
   return { command, file, second, options };
 }
 
@@ -756,20 +895,159 @@ function sourcePackGuidance(edits, rejected) {
   return guidance.length ? guidance : null;
 }
 
+function collectDoctorReport() {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const pkg = require('../package.json');
+  const nodeVersion = process.version;
+  const nodeMajor = Number((/^v(\d+)/.exec(nodeVersion) || [])[1] || 0);
+  const nodeOk = nodeMajor >= 22;
+
+  const inspectPackage = (name, expectedVersion) => {
+    try {
+      const p = require(`${name}/package.json`);
+      const version = p.version ?? null;
+      return {
+        name,
+        version,
+        expected_version: expectedVersion ?? null,
+        ok: expectedVersion ? version === expectedVersion : Boolean(version),
+      };
+    } catch {
+      return { name, version: null, expected_version: expectedVersion ?? null, ok: false };
+    }
+  };
+
+  const corePkg = inspectPackage('@aikdna/kdna-core', binding.accepted_core?.version);
+  const readPkg = inspectPackage('@aikdna/kdna-read', binding.accepted_read?.version);
+  const modelView = loadModelView();
+  const modelViewContract = modelView?.MODEL_VIEW_CONTRACT ?? null;
+  const modelViewOk = modelViewContract === REQUIRED_MODEL_VIEW;
+
+  // Read-only local skill drift check (never emits absolute host paths).
+  const skillWarnings = [];
+  let skillsStatus = 'not_installed';
+  const skillRoot = process.env.KDNA_SKILLS_DIR || path.join(os.homedir(), '.agents', 'skills');
+  const loaderDir = path.join(skillRoot, 'kdna-loader');
+  const creatorDir = path.join(skillRoot, 'kdna-creator');
+  const legacyOrphans = [
+    ['kdna-loader', 'scripts/verify-cli-installation.mjs'],
+    ['kdna-loader', 'references/current-cli-binding.json'],
+    ['kdna-creator', 'scripts/verify-studio-installation.mjs'],
+    ['kdna-creator', 'references/current-studio-binding.json'],
+  ];
+  if (fs.existsSync(loaderDir) || fs.existsSync(creatorDir)) {
+    skillsStatus = 'ok';
+    for (const [skill, rel] of legacyOrphans) {
+      if (fs.existsSync(path.join(skillRoot, skill, rel))) {
+        skillsStatus = 'drift_detected';
+        skillWarnings.push(`Legacy orphaned skill file detected: ${skill}/${rel} (re-run the official kdna-skills installer with --upgrade).`);
+      }
+    }
+  }
+
+  const issues = [];
+  if (!nodeOk) issues.push(`Node.js ${nodeVersion} is below required >=22.`);
+  if (!corePkg.ok) issues.push(`@aikdna/kdna-core is ${corePkg.version ?? 'missing'} (binding expects ${corePkg.expected_version}).`);
+  if (!readPkg.ok) issues.push(`@aikdna/kdna-read is ${readPkg.version ?? 'missing'} (binding expects ${readPkg.expected_version}).`);
+  if (!modelViewOk) issues.push(`model-view contract is ${modelViewContract ?? 'missing'} (CLI requires ${REQUIRED_MODEL_VIEW}).`);
+
+  const ok = issues.length === 0;
+  return {
+    format: 'kdna.doctor/1',
+    status: ok ? 'ok' : 'degraded',
+    node: { version: nodeVersion, required: pkg.engines?.node ?? '>=22', ok: nodeOk },
+    packages: {
+      cli: { name: pkg.name, version: pkg.version, ok: true },
+      core: corePkg,
+      read: readPkg,
+    },
+    contract: {
+      tuple: binding.tuple,
+      model_view: modelViewContract,
+      required_model_view: REQUIRED_MODEL_VIEW,
+      model_view_ok: modelViewOk,
+    },
+    skills: {
+      status: skillsStatus,
+      warnings: skillWarnings,
+    },
+    issues,
+    upgrade_command: 'npm install -g @aikdna/kdna-cli',
+    action_authorized: false,
+  };
+}
+
+function buildExplainResult(codeArg, listAll) {
+  const allCodes = Object.keys(ERROR_CODES).sort();
+  if (listAll) {
+    return {
+      format: 'kdna.explain/1',
+      status: 'ok',
+      count: allCodes.length,
+      codes: allCodes.map(code => ({ code, ...ERROR_CODES[code] })),
+      action_authorized: false,
+    };
+  }
+  const normalized = String(codeArg || '').trim().toUpperCase();
+  if (Object.hasOwn(ERROR_CODES, normalized)) {
+    return {
+      format: 'kdna.explain/1',
+      status: 'ok',
+      code: normalized,
+      ...ERROR_CODES[normalized],
+      action_authorized: false,
+    };
+  }
+  const tokens = normalized.split(/[^A-Z0-9]+/).filter(Boolean);
+  const suggestions = allCodes.filter(c => tokens.some(t => t.length >= 3 && c.includes(t))).slice(0, 6);
+  return {
+    format: 'kdna.explain/1',
+    status: 'unknown_code',
+    code: normalized || String(codeArg ?? ''),
+    suggestions,
+    action_authorized: false,
+  };
+}
+
 async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawStdin = process.stdin) {
   const emit = value => write(JSON.stringify(value) + '\n');
-  const unavailable = async (code, diagnostic) => {
+  const unavailable = async (code, diagnostic, opts = {}) => {
     const result = { status: 'unavailable', code, action_authorized: false };
     if (diagnostic) result.diagnostic = diagnostic;
-    await emit(result);
+    if (opts.human) {
+      await write(renderRejectionHuman(opts.commandName || 'kdna', result, { noWrap: opts.noWrap }));
+    } else {
+      await emit(result);
+    }
     return 2;
   };
   if (!argv.length || argv.length === 1 && ['--help', '-h'].includes(argv[0])) { await write(help); return 0; }
   if (argv.length === 1 && ['--version', '-v'].includes(argv[0])) { await write(require('../package.json').version + '\n'); return 0; }
   if (commands.has(argv[0]) && argv.slice(1).some(arg => arg === '--help' || arg === '-h')) { await write(helpForCommand(argv[0])); return 0; }
   const parsed = parse(argv);
-  if (parsed.error) return unavailable(parsed.error);
+  if (parsed.error) {
+    return unavailable(parsed.error, parsed.diagnostic ?? null, {
+      human: parsed.humanRequested,
+      commandName: parsed.command,
+      noWrap: parsed.noWrapRequested,
+    });
+  }
   const { command, file, second, options } = parsed;
+  const noWrap = options['--no-wrap'] === true;
+  if (command === 'doctor') {
+    const report = collectDoctorReport();
+    if (options['--format'] === 'human') await write(renderDoctorHuman(report, { noWrap }));
+    else await emit(report);
+    return report.status === 'ok' ? 0 : 1;
+  }
+  if (command === 'explain') {
+    const info = buildExplainResult(file, options['--list'] === true);
+    if (options['--format'] === 'human') await write(renderExplainHuman(info, { noWrap }));
+    else await emit(info);
+    return info.status === 'ok' ? 0 : 1;
+  }
   if (command === 'plan' || command === 'load') {
     await emit({ status: 'unavailable', code: command === 'plan' ? 'KDNA_PLAN_ADMISSION_UNAVAILABLE' : 'KDNA_PLAN_EXECUTION_UNAVAILABLE', action_authorized: false, creation_accepted: false });
     return 2;
@@ -978,17 +1256,35 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return 0;
   }
   if (command === 'compile') {
+    const compileHuman = options['--format'] === 'human';
     const loaded = await readJson(file);
     if (loaded.error) return loaded.error;
     let authored;
     try { authored = compileDraft(loaded.value); }
     catch (error) {
       if (error?.message !== 'KDNA_DRAFT_INVALID') throw error;
-      await emit({ status: 'rejected', code: 'KDNA_DRAFT_INVALID', diagnostics: error.diagnostics ?? [], action_authorized: false, creation_accepted: false });
+      const rej = { status: 'rejected', code: 'KDNA_DRAFT_INVALID', diagnostics: error.diagnostics ?? [], action_authorized: false, creation_accepted: false };
+      if (compileHuman) await write(renderRejectionHuman('compile', rej, { noWrap }));
+      else await emit(rej);
       return 1;
     }
-    if (options['--output'] !== undefined) return saveJson(options['--output'], authored);
-    await write(JSON.stringify(authored, null, 2) + '\n');
+    if (options['--output'] !== undefined) {
+      const bytes = Buffer.from(JSON.stringify(authored, null, 2) + '\n');
+      try { await saveNewAsset(options['--output'], bytes, assertActive); }
+      catch (error) {
+        assertActive();
+        const failObj = { status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false };
+        if (compileHuman) await write(renderRejectionHuman('compile', failObj, { noWrap }));
+        else await emit(failObj);
+        return 1;
+      }
+      const savedObj = { status: 'saved', output: { file: options['--output'], bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }, judgment_count: authored.payload?.judgments?.length ?? 0, action_authorized: false, creation_accepted: false };
+      if (compileHuman) await write(renderCompileHuman(savedObj, { noWrap }));
+      else await emit(savedObj);
+      return 0;
+    }
+    if (compileHuman) await write(renderCompileHuman(authored, { noWrap }));
+    else await write(JSON.stringify(authored, null, 2) + '\n');
     return 0;
   }
   if (command === 'validate-input') {
@@ -1001,8 +1297,13 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return checked.status === 'valid' ? 0 : 1;
   }
   if (command === 'create') {
+    const createHuman = options['--format'] === 'human';
+    const emitCreate = async obj => {
+      if (createHuman) await write(renderCreateHuman(obj, { noWrap }));
+      else await emit(obj);
+    };
     if (!options['--allow-create']) {
-      await emit({ status: 'rejected', code: 'KDNA_CREATE_PERMISSION_REQUIRED', action_authorized: false, creation_accepted: false });
+      await emitCreate({ status: 'rejected', code: 'KDNA_CREATE_PERMISSION_REQUIRED', action_authorized: false, creation_accepted: false });
       return 1;
     }
     let input;
@@ -1013,38 +1314,65 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       // cannot become an asset by accident; compile alone tolerates it.
       const checked = validateInput(loaded.value);
       if (checked.status !== 'valid') {
-        await emit({ status: 'rejected', code: 'KDNA_DRAFT_INVALID', diagnostics: checked.diagnostics, action_authorized: false, creation_accepted: false });
+        await emitCreate({ status: 'rejected', code: 'KDNA_DRAFT_INVALID', diagnostics: checked.diagnostics, action_authorized: false, creation_accepted: false });
         return 1;
       }
       try { input = compileDraft(loaded.value); }
       catch (error) {
         if (error?.message !== 'KDNA_DRAFT_INVALID') throw error;
-        await emit({ status: 'rejected', code: 'KDNA_DRAFT_INVALID', diagnostics: error.diagnostics ?? [], action_authorized: false, creation_accepted: false });
+        await emitCreate({ status: 'rejected', code: 'KDNA_DRAFT_INVALID', diagnostics: error.diagnostics ?? [], action_authorized: false, creation_accepted: false });
         return 1;
       }
     } else {
       try { input = await readAuthoredInput(file); }
-      catch (error) { return unavailable('KDNA_AUTHORED_INPUT_INVALID', error?.diagnostic ?? null); }
+      catch (error) { return unavailable('KDNA_AUTHORED_INPUT_INVALID', error?.diagnostic ?? null, { human: createHuman, commandName: 'create', noWrap }); }
     }
     const { admitNativeCreationRequest, createNativeCreationAuthority, createSectionAssetNode } = getCreationNode();
     const request = admitNativeCreationRequest({ request_id: 'cli:' + randomUUID(), tuple: binding.tuple, operation: 'create_public_asset', timeout_ms: 60000 });
-    if (request.status !== 'admitted_request') { await emit(request); return 1; }
+    if (request.status !== 'admitted_request') { await emitCreate(request); return 1; }
     const authority = createNativeCreationAuthority(() => true);
     assertActive();
-    const produced = await createSectionAssetNode(input, request.request, authority);
+    let produced = await createSectionAssetNode(input, request.request, authority);
     if (produced.status !== 'produced') {
       const guidance = authoringGuidance(input, produced);
       // Field-level hints are a presentation aid beside the Core diagnostic,
       // never a replacement for it.
       let inputDiagnostics = null;
       try { const checked = validateInput(input); if (checked.status === 'invalid') inputDiagnostics = checked.diagnostics; } catch { inputDiagnostics = null; }
-      await emit({ ...produced, ...(guidance ? { guidance } : {}), ...(inputDiagnostics ? { input_diagnostics: inputDiagnostics } : {}) });
+      await emitCreate({ ...produced, ...(guidance ? { guidance } : {}), ...(inputDiagnostics ? { input_diagnostics: inputDiagnostics } : {}) });
       return 1;
+    }
+    let checksumsInfo = null;
+    if (options['--no-checksums'] !== true) {
+      const refreshed = await refreshContainerChecksums(produced.bytes, assertActive);
+      assertActive();
+      if (refreshed.status !== 'produced') {
+        await emitCreate({ status: 'rejected', code: 'KDNA_SOURCE_CHECKSUMS_REFRESH_FAILED', stage: refreshed.stage, core: refreshed.core ?? null, action_authorized: false, creation_accepted: false });
+        return 1;
+      }
+      const updatedEvidence = produced.evidence ? {
+        ...produced.evidence,
+        output: {
+          ...(produced.evidence.output ?? {}),
+          ...refreshed.output_digests,
+        },
+      } : produced.evidence;
+      produced = { ...produced, bytes: refreshed.bytes, evidence: updatedEvidence };
+      checksumsInfo = { status: 'generated', entry: CHECKSUMS_ENTRY, signed: false, self_check: 'accepted' };
     }
     let saved;
     try { saved = await saveNewAsset(options['--output'], produced.bytes, assertActive); }
-    catch (error) { await emit({ status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false }); return 1; }
-    await emit({ status: 'saved', output: { file: options['--output'], bytes: produced.bytes.length, sha256: createHash('sha256').update(produced.bytes).digest('hex'), cleanup: saved.cleanup }, evidence: produced.evidence, states: independentStates(), action_authorized: false, creation_accepted: false, adoption: 'not_observed' });
+    catch (error) { await emitCreate({ status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false }); return 1; }
+    await emitCreate({
+      status: 'saved',
+      output: { file: options['--output'], bytes: produced.bytes.length, sha256: createHash('sha256').update(produced.bytes).digest('hex'), cleanup: saved.cleanup },
+      ...(checksumsInfo ? { checksums: checksumsInfo } : {}),
+      evidence: produced.evidence,
+      states: independentStates(),
+      action_authorized: false,
+      creation_accepted: false,
+      adoption: 'not_observed',
+    });
     return 0;
   }
   const {
@@ -1130,25 +1458,25 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   }
   const viewOf = admission => admission.protectedAdmission ? admission.protectedAdmission.view : inspectWholeSectionSnapshot(admission.snapshot);
   const humanOutput = options['--format'] === 'human';
-  const emitResult = async (result, render) => humanOutput ? write(render(result) + '\n') : emit(result);
+  const emitResult = async (result, render) => humanOutput ? write(render(result, { noWrap }) + '\n') : emit(result);
   if (command === 'protect') {
     let bytes, password;
     try { password = await passwordBytes('shared', { confirm: true }); }
-    catch (error) { await emitResult(passwordRefusal(error), r => renderRejectionHuman('protect', r)); return 1; }
+    catch (error) { await emitResult(passwordRefusal(error), r => renderRejectionHuman('protect', r, { noWrap })); return 1; }
     try { bytes = await readAssetBytes(file, assertActive); }
-    catch { assertActive(); return unavailable('KDNA_ASSET_INPUT_INVALID'); }
+    catch { assertActive(); return unavailable('KDNA_ASSET_INPUT_INVALID', { value: file, reason: 'unreadable_or_not_regular_file' }, { human: humanOutput, commandName: 'protect', noWrap }); }
     assertActive();
     const result = await protectAsset(bytes, password, { now });
     assertActive();
     if (result.status !== 'produced') {
-      await emitResult({ status: 'rejected', code: result.code ?? 'KDNA_PROTECT_FAILED', stage: 'protect', action_authorized: false, creation_accepted: false }, r => renderRejectionHuman('protect', r));
+      await emitResult({ status: 'rejected', code: result.code ?? 'KDNA_PROTECT_FAILED', stage: 'protect', action_authorized: false, creation_accepted: false }, r => renderRejectionHuman('protect', r, { noWrap }));
       return 1;
     }
     let saved;
-    try { saved = await saveNewAsset(options['--output'], result.bytes, assertActive); }
+    try { saved = await saveNewAsset(options['--output'], result.bytes, assertActive, { mode: 0o600 }); }
     catch (error) {
       assertActive();
-      await emitResult({ status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false }, r => renderRejectionHuman('protect', r));
+      await emitResult({ status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false }, r => renderRejectionHuman('protect', r, { noWrap }));
       return 1;
     }
     assertActive();
@@ -1169,21 +1497,21 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   if (command === 'unprotect') {
     let bytes, password;
     try { password = await passwordBytes('shared'); }
-    catch (error) { await emitResult(passwordRefusal(error), r => renderRejectionHuman('unprotect', r)); return 1; }
+    catch (error) { await emitResult(passwordRefusal(error), r => renderRejectionHuman('unprotect', r, { noWrap })); return 1; }
     try { bytes = await readAssetBytes(file, assertActive); }
-    catch { assertActive(); return unavailable('KDNA_ASSET_INPUT_INVALID'); }
+    catch { assertActive(); return unavailable('KDNA_ASSET_INPUT_INVALID', { value: file, reason: 'unreadable_or_not_regular_file' }, { human: humanOutput, commandName: 'unprotect', noWrap }); }
     assertActive();
     const result = await unprotectAsset(bytes, password, { now });
     assertActive();
     if (result.status !== 'produced') {
-      await emitResult({ status: 'rejected', code: result.code ?? 'KDNA_UNPROTECT_FAILED', stage: 'unprotect', action_authorized: false, creation_accepted: false }, r => renderRejectionHuman('unprotect', r));
+      await emitResult({ status: 'rejected', code: result.code ?? 'KDNA_UNPROTECT_FAILED', stage: 'unprotect', action_authorized: false, creation_accepted: false }, r => renderRejectionHuman('unprotect', r, { noWrap }));
       return 1;
     }
     let saved;
     try { saved = await saveNewAsset(options['--output'], result.bytes, assertActive); }
     catch (error) {
       assertActive();
-      await emitResult({ status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false }, r => renderRejectionHuman('unprotect', r));
+      await emitResult({ status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false }, r => renderRejectionHuman('unprotect', r, { noWrap }));
       return 1;
     }
     assertActive();
@@ -1203,14 +1531,14 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   if (command === 'diff') {
     const { diffViews, renderDiffHuman } = getDiff();
     const left = await whole(file, 'whole_asset', 'left');
-    if (left.status !== 'accepted') { await emitResult(left, result => renderRejectionHuman('diff', result)); return 1; }
+    if (left.status !== 'accepted') { await emitResult(left, result => renderRejectionHuman('diff', result, { noWrap })); return 1; }
     const right = await whole(second, 'whole_asset', 'right');
-    if (right.status !== 'accepted') { await emitResult(right, result => renderRejectionHuman('diff', result)); return 1; }
+    if (right.status !== 'accepted') { await emitResult(right, result => renderRejectionHuman('diff', result, { noWrap })); return 1; }
     const leftView = viewOf(left), rightView = viewOf(right);
-    if (!leftView || !rightView) { await emitResult({ status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' }, result => renderRejectionHuman('diff', result)); return 1; }
+    if (!leftView || !rightView) { await emitResult({ status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' }, result => renderRejectionHuman('diff', result, { noWrap })); return 1; }
     const result = diffViews(leftView, rightView);
     const verbose = options['--verbose'] === true;
-    await emitResult(result, r => renderDiffHuman(r, { verbose }));
+    await emitResult(result, r => renderDiffHuman(r, { verbose, noWrap }));
     return 0;
   }
   if (command === 'review') {
@@ -1239,7 +1567,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       if (reviewFormat === 'json') {
         await emit({ status: 'saved', format: doc.format, output: { file: options['--output'], bytes: Buffer.byteLength(rendered, 'utf8') }, judgment_count: doc.judgment_count, action_authorized: false });
       } else {
-        await write(`Saved author review sheet (${doc.judgment_count} judgments) to ${options['--output']}\n`);
+        await write(`Saved author review sheet (${pluralJudgments(doc.judgment_count)}) to ${options['--output']}\n`);
       }
       return 0;
     }
@@ -1252,13 +1580,13 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     try { bytes = await readAssetBytes(file, assertActive); }
     catch {
       assertActive();
-      await emitResult({ status: 'rejected', code: 'KDNA_ASSET_INPUT_INVALID', action_authorized: false }, result => renderRejectionHuman('inspect', result));
+      await emitResult({ status: 'rejected', code: 'KDNA_ASSET_INPUT_INVALID', action_authorized: false }, result => renderRejectionHuman('inspect', result, { noWrap }));
       return 1;
     }
     assertActive();
     const summary = readUnencryptedManifestSummary(bytes);
     if (!summary) {
-      await emitResult({ status: 'rejected', code: 'KDNA_ASSET_INPUT_INVALID', reason: 'not a readable KDNA container manifest', action_authorized: false }, result => renderRejectionHuman('inspect', result));
+      await emitResult({ status: 'rejected', code: 'KDNA_ASSET_INPUT_INVALID', reason: 'not a readable KDNA container manifest', action_authorized: false }, result => renderRejectionHuman('inspect', result, { noWrap }));
       return 1;
     }
     const result = {
@@ -1276,9 +1604,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   }
   if (command === 'inspect' || command === 'validate') {
     const admission = await whole();
-    if (admission.status !== 'accepted') { await emitResult(admission, result => renderRejectionHuman(command, result)); return 1; }
+    if (admission.status !== 'accepted') { await emitResult(admission, result => renderRejectionHuman(command, result, { noWrap })); return 1; }
     const view = viewOf(admission);
-    if (!view) { await emitResult({ status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' }, result => renderRejectionHuman(command, result)); return 1; }
+    if (!view) { await emitResult({ status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' }, result => renderRejectionHuman(command, result, { noWrap })); return 1; }
     const result = { status: 'accepted', format_valid: true, states: { ...independentStates(), core: 'valid', interpretation: 'complete' }, diagnostics: [] };
     if (command === 'inspect' && admission.protectedAdmission) {
       Object.assign(result, { tuple: view.tuple, asset: view.asset, digests: view.digests, ir_digest: view.ir_digest, judgment_count: view.ir.catalog.length, runtime_entry_names: view.runtime_entry_names,
@@ -1302,25 +1630,24 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   }
   const authority = createRetainedSectionReadAuthority(() => allow);
   const viewOption = options['--view'];
-  if (viewOption !== undefined && !['body', 'full', 'raw'].includes(viewOption)) return unavailable('KDNA_ARGUMENT_INVALID');
+  if (viewOption !== undefined && !['body', 'full', 'raw'].includes(viewOption)) {
+    return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--view', value: viewOption, reason: 'invalid_view', hint: 'Allowed --view values: body, full, raw.' }, { human: humanOutput, commandName: 'read', noWrap });
+  }
   const modelView = loadModelView();
   const view = viewOption ?? 'body';
   // Raw is the library envelope itself, not a model view: the acceptance pin has
   // nothing to accept there, so the combination is refused instead of ignored.
-  if (viewOption === 'raw' && options['--view-accept'] !== undefined) return unavailable('KDNA_ARGUMENT_INVALID');
+  if (viewOption === 'raw' && options['--view-accept'] !== undefined) {
+    return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--view-accept', value: options['--view-accept'], reason: 'view_accept_not_allowed_with_raw', hint: 'Drop --view-accept when using --view raw.' }, { human: humanOutput, commandName: 'read', noWrap });
+  }
   // Without the capability the default path prints exactly what this CLI printed
   // before the flag existed; an explicit body request that cannot be honoured is
   // refused rather than quietly answered with the full surface.
-  if (viewOption === 'body' && !modelView) return unavailable('KDNA_MODEL_VIEW_UNAVAILABLE');
+  if (viewOption === 'body' && !modelView) return unavailable('KDNA_MODEL_VIEW_UNAVAILABLE', null, { human: humanOutput, commandName: 'read', noWrap });
   const viewAccept = options['--view-accept'] ?? REQUIRED_MODEL_VIEW;
   // An explicit acceptance without an installed projection has nothing to accept.
-  if (options['--view-accept'] !== undefined && !modelView) return unavailable('KDNA_MODEL_VIEW_UNAVAILABLE');
+  if (options['--view-accept'] !== undefined && !modelView) return unavailable('KDNA_MODEL_VIEW_UNAVAILABLE', null, { human: humanOutput, commandName: 'read', noWrap });
   let projectionFailure = null;
-  // The full surface is the raw answer without the reduction machinery; the body
-  // surface is the author body; raw prints the library envelope unchanged for
-  // adapters that project themselves. Every projection surface is asked of the
-  // installed projection and carries the accepted contract; a refusal is emitted
-  // verbatim instead of silently degrading to another surface.
   const projected = result => {
     if (view === 'raw') return result;
     if (!modelView) return result;
@@ -1333,15 +1660,316 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       return refusal;
     }
   };
+
+  function buildReadRenderContext(rawResult, viewObj) {
+    const ctx = {};
+    const rawContent = rawResult?.envelope?.content;
+    const overview = rawContent?.catalog_overview && typeof rawContent.catalog_overview === 'object' ? rawContent.catalog_overview : null;
+    if (overview) {
+      if (typeof overview.display_name === 'string' && overview.display_name) ctx.displayName = overview.display_name;
+      else if (typeof overview.title === 'string' && overview.title) ctx.displayName = overview.title;
+      if (typeof overview.highest_question === 'string' && overview.highest_question) ctx.highestQuestion = overview.highest_question;
+      if (Array.isArray(overview.sections) && overview.sections.length) ctx.sections = extractReadingSections(overview.sections);
+      if (overview.deferred_counts && typeof overview.deferred_counts === 'object') ctx.deferredCounts = overview.deferred_counts;
+    }
+    const assetIndex = Array.isArray(rawContent?.asset_index)
+      ? rawContent.asset_index
+      : (Array.isArray(viewObj?.asset_index) ? viewObj.asset_index : (Array.isArray(viewObj?.ir?.asset_index) ? viewObj.ir.asset_index : null));
+    const expansionHandles = Array.isArray(rawContent?.expansion_handles) ? rawContent.expansion_handles : null;
+    if (assetIndex) ctx.assetIndex = assetIndex;
+    if (expansionHandles) ctx.expansionHandles = expansionHandles;
+
+    const nodes = Array.isArray(viewObj?.ir?.nodes) ? viewObj.ir.nodes : [];
+    const declNode = nodes.find(n => n?.role === 'asset_declaration' && n.value && typeof n.value === 'object');
+    const decl = declNode?.value ?? null;
+    if (decl) {
+      if (!ctx.displayName && typeof decl.title === 'string' && decl.title) ctx.displayName = decl.title;
+      const hq = decl.declarations?.highest_question?.value;
+      if (!ctx.highestQuestion && typeof hq === 'string' && hq) ctx.highestQuestion = hq;
+      if (!ctx.sections) {
+        const secs = extractReadingSections(decl.extensions);
+        if (secs.length) ctx.sections = secs;
+      }
+    }
+    if (!ctx.displayName && Array.isArray(assetIndex)) {
+      const assetEntry = assetIndex.find(e => e?.target?.kind === 'asset' && typeof e.display_name === 'string' && e.display_name);
+      if (assetEntry) ctx.displayName = assetEntry.display_name;
+    }
+    // Compute deferred example summary from raw asset_index / expansion_handles so
+    // human/compact reads always surface expandable examples even before Read adds deferred_summary.
+    const deliveredExamples = new Set();
+    const rawPool = [...(Array.isArray(rawContent?.declarations) ? rawContent.declarations : []), ...(Array.isArray(rawContent?.closure) ? rawContent.closure : [])];
+    for (const n of rawPool) {
+      if (n?.role === 'example' && typeof n?.value?.id === 'string') deliveredExamples.add(n.value.id);
+    }
+    const defSum = summarizeDeferredFromIndex(assetIndex, expansionHandles, deliveredExamples);
+    if (defSum) ctx.deferredSummary = defSum;
+    return ctx;
+  }
+
+  let activeRenderContext = null;
+  let projectedOutputBudgetLimit = null;
+  let projectedBudgetExceeded = false;
+
   // --compact trims the repeated asset-level material from the body view; a
   // refusal or another view is shown exactly as it is. --format human renders
   // the same facts as text.
-  const present = async result => {
-    if (humanOutput) { await write(renderReadHuman(result) + '\n'); return; }
+  const present = async (result, rawResult = null, viewObj = retainedView) => {
+    const ctx = buildReadRenderContext(rawResult, viewObj);
+    activeRenderContext = ctx;
+    if (humanOutput) {
+      const rendered = renderReadHuman(result, { noWrap, context: ctx }) + '\n';
+      if (projectedOutputBudgetLimit !== null && ['ready', 'catalog_only'].includes(result?.status ?? result?.envelope?.status)) {
+        const outBytes = Buffer.byteLength(rendered, 'utf8');
+        if (outBytes > projectedOutputBudgetLimit) {
+          projectedBudgetExceeded = true;
+          const rej = {
+            status: 'rejected',
+            code: 'READ_BUDGET_INSUFFICIENT',
+            budget: { basis: 'projected_output', required_bytes: String(outBytes), limit_bytes: projectedOutputBudgetLimit },
+            message: `Projected human output requires ${outBytes} bytes, exceeding --budget ${projectedOutputBudgetLimit}.`,
+            next: `Retry with --budget above ${outBytes} bytes.`,
+            action_authorized: false,
+          };
+          await write(renderReadHuman(rej, { noWrap }) + '\n');
+          return;
+        }
+      }
+      await write(rendered);
+      return;
+    }
     let shown = result;
-    if (options['--compact'] === true && view === 'body' && result?.view === 'body') { try { shown = compactReadResult(result); } catch { shown = result; } }
-    await emit(shown);
+    if (options['--compact'] === true && view === 'body' && result?.view === 'body') {
+      try { shown = compactReadResult(result, { context: ctx }); } catch { shown = result; }
+    }
+    const serialized = JSON.stringify(shown) + '\n';
+    if (projectedOutputBudgetLimit !== null && options['--compact'] === true && ['ready', 'catalog_only'].includes(shown?.status)) {
+      const outBytes = Buffer.byteLength(serialized, 'utf8');
+      if (outBytes > projectedOutputBudgetLimit) {
+        projectedBudgetExceeded = true;
+        await emit({
+          status: 'rejected',
+          code: 'READ_BUDGET_INSUFFICIENT',
+          budget: { basis: 'projected_output', required_bytes: String(outBytes), limit_bytes: projectedOutputBudgetLimit },
+          message: `Projected compact output requires ${outBytes} bytes, exceeding --budget ${projectedOutputBudgetLimit}.`,
+          next: `Retry with --budget above ${outBytes} bytes.`,
+          action_authorized: false,
+        });
+        return;
+      }
+    }
+    await write(serialized);
   };
+
+  // ---- Multi-asset `--assets a.kdna,b.kdna` (explicit operator paths only, zero directory scanning) ----
+  if (options['--assets'] !== undefined) {
+    const assetFiles = options['--assets'].split(',').map(p => p.trim());
+    if (assetFiles.length === 0 || assetFiles.some(p => p === '')) {
+      return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--assets', value: options['--assets'], reason: 'empty_asset_path', hint: 'Provide comma-separated or repeated regular .kdna file paths.' }, { human: humanOutput, commandName: 'read', noWrap });
+    }
+    // Load helper for one explicit file path (strictly regular file via whole()).
+    const loadAssetSlot = async (assetPath) => {
+      const adm = await whole(assetPath, 'whole_asset');
+      if (adm.status !== 'accepted') return { file: assetPath, error: adm };
+      const slot = {
+        file: assetPath,
+        snapshot: adm.protectedAdmission ? null : adm.snapshot,
+        protectedAdmission: adm.protectedAdmission ?? null,
+        view: adm.protectedAdmission ? adm.protectedAdmission.view : inspectWholeSectionSnapshot(adm.snapshot),
+        handles: options['--session'] && modelView && typeof modelView.collectExpansionHandles === 'function' ? new Map() : null,
+      };
+      if (!slot.view) return { file: assetPath, error: { status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' } };
+      return slot;
+    };
+
+    const runSlotRead = async (slot, req) => {
+      const admitted = admitRetainedSectionRequest(req);
+      if (admitted.status !== 'admitted_request') return { code: 1, result: admitted, raw: null };
+      let rawResult;
+      if (slot.protectedAdmission) {
+        rawResult = await readProtected(slot.protectedAdmission, { mode: req.mode, budget_bytes: req.budget_bytes, selection: req.selection, handle: req.handle });
+      } else {
+        const preparation = await prepareRetainedSectionRead(slot.snapshot, admitted.request, authority);
+        if (preparation.status !== 'prepared') return { code: 1, result: preparation, raw: null };
+        let deliveredRaw = null;
+        const slotHost = createTrustedHostReadProvider({
+          observe({ request: r, preparation: prep }) {
+            const observedAt = now();
+            return {
+              host_id: 'kdna-cli:local', host_epoch: 'process:' + process.pid, decision_id: 'decision:' + r.request_id,
+              operation_id: prep.intent.operation_id, request_id: r.request_id, request_digest: prep.request_digest,
+              origin: prep.origin, intent_digest: prep.intent_digest, asset: prep.asset, tuple: prep.tuple,
+              scope: slot.view.ir ? slot.view.ir.nodes.map(node => node.id) : [...new Set([...prep.intent.projection_node_ids, ...prep.intent.descriptor_node_ids])],
+              issued_at: observedAt, expires_at: observedAt + 60000,
+              decision: allow ? 'allow' : 'deny', policy_id: 'kdna-cli:explicit-local-read-consent', current_ms: observedAt,
+            };
+          },
+          async deliver(r) { deliveredRaw = r; return true; },
+        });
+        rawResult = await readRetainedSection(preparation.prepared, slotHost);
+        if (deliveredRaw) rawResult = deliveredRaw;
+      }
+      if (slot.handles) modelView.collectExpansionHandles(rawResult, slot.handles);
+      projectionFailure = null;
+      const proj = projected(rawResult);
+      const ok = !projectionFailure && rawResult.channel === 'read_envelope' && ['ready', 'catalog_only'].includes(rawResult.envelope.status);
+      return { code: projectionFailure ? 2 : (ok ? 0 : 1), result: proj, raw: rawResult };
+    };
+
+    const buildBatchCatalog = async (slots, budgetBytes) => {
+      const items = [];
+      let anyFailed = false;
+      for (const slot of slots) {
+        if (slot.error) {
+          anyFailed = true;
+          items.push({ file: slot.file, ...slot.error });
+          continue;
+        }
+        const res = await runSlotRead(slot, { request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: budgetBytes, mode: 'catalog', selection: null, handle: null });
+        if (res.code !== 0) {
+          anyFailed = true;
+          items.push({ file: slot.file, status: 'rejected', ...res.result });
+          continue;
+        }
+        const ctx = buildReadRenderContext(res.raw, slot.view);
+        const content = res.result?.content ?? res.result?.envelope?.content ?? {};
+        const assetMeta = {
+          ...(slot.view.asset ?? {}),
+          ...(ctx.displayName ? { display_name: ctx.displayName } : {}),
+        };
+        items.push({
+          file: slot.file,
+          status: res.result?.status ?? res.result?.envelope?.status ?? 'catalog_only',
+          asset: assetMeta,
+          ...(ctx.highestQuestion ? { highest_question: ctx.highestQuestion } : {}),
+          ...(ctx.sections?.length ? { sections: ctx.sections } : {}),
+          catalog: Array.isArray(content.catalog) ? content.catalog.map(e => ({ judgment_id: e.judgment_id, focus: e.focus ?? null })) : [],
+          ...(ctx.deferredSummary ? { deferred_summary: ctx.deferredSummary } : {}),
+        });
+      }
+      return {
+        code: anyFailed ? 1 : 0,
+        payload: {
+          multi_asset: 'kdna.read.multi-catalog/1',
+          status: anyFailed ? 'partial' : 'ready',
+          asset_count: items.length,
+          assets: items,
+          action_authorized: false,
+        },
+      };
+    };
+
+    if (options['--session']) {
+      const slots = [];
+      const byAssetId = new Map();
+      for (const p of assetFiles) {
+        const slot = await loadAssetSlot(p);
+        slots.push(slot);
+        if (!slot.error && slot.view?.asset?.asset_id) byAssetId.set(slot.view.asset.asset_id, slot);
+      }
+      let code = 0;
+      try {
+        for await (const lineBytes of requestLines(stdin)) {
+          let req;
+          try { req = parseJsonBytes(lineBytes); }
+          catch { return await unavailable('KDNA_SESSION_JSON_INVALID', { reason: 'malformed_json_line' }, { human: humanOutput, commandName: 'read', noWrap }); }
+          if (!req || typeof req !== 'object' || Array.isArray(req)) {
+            await emitResult({ status: 'rejected', code: 'READ_INPUT_INVALID', reason: 'session line must be a JSON object', action_authorized: false }, renderReadHuman);
+            code = Math.max(code, 1);
+            continue;
+          }
+          // Expand by handle_id across whichever allowlisted slot issued it.
+          if (req.handle_id !== undefined) {
+            if (req.mode !== 'expand' || (req.handle !== undefined && req.handle !== null)) {
+              return await unavailable('KDNA_ARGUMENT_INVALID', { flag: 'handle_id', reason: 'invalid_expand_request' }, { human: humanOutput, commandName: 'read', noWrap });
+            }
+            const resolve = modelView && typeof modelView.resolveExpansionHandle === 'function' ? modelView.resolveExpansionHandle : null;
+            let matchedSlot = null, resolution = null;
+            for (const slot of slots) {
+              if (!slot.handles || !resolve) continue;
+              const candidate = resolve(slot.handles, req.handle_id, {
+                current_ms: now(),
+                snapshot_id: slot.view?.snapshot_id,
+                asset_id: slot.view?.asset?.asset_id,
+                asset_version: slot.view?.asset?.asset_version,
+              });
+              if (candidate.status === 'ready') { matchedSlot = slot; resolution = candidate; break; }
+            }
+            if (!matchedSlot || !resolution) {
+              await emitResult({ status: 'unavailable', code: 'READ_HANDLE_UNKNOWN', message: 'the id does not name an expansion handle this session was issued', action_authorized: false }, renderReadHuman);
+              code = Math.max(code, 2);
+              continue;
+            }
+            const cleanReq = { ...req, handle: resolution.handle };
+            delete cleanReq.handle_id;
+            delete cleanReq.asset_id;
+            const res = await runSlotRead(matchedSlot, cleanReq);
+            await present(res.result, res.raw, matchedSlot.view);
+            code = Math.max(code, res.code);
+            continue;
+          }
+          const targetAssetId = typeof req.asset_id === 'string' ? req.asset_id : (typeof req.selection?.asset_id === 'string' ? req.selection.asset_id : null);
+          if (!targetAssetId) {
+            if (req.mode === 'catalog') {
+              const batch = await buildBatchCatalog(slots, Number.isSafeInteger(req.budget_bytes) ? req.budget_bytes : 1000000);
+              if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap }) + '\n');
+              else await emit(batch.payload);
+              code = Math.max(code, batch.code);
+              continue;
+            }
+            await emitResult({
+              status: 'rejected',
+              code: 'KDNA_MULTI_ASSET_TARGET_REQUIRED',
+              available_asset_ids: [...byAssetId.keys()],
+              action_authorized: false,
+            }, renderReadHuman);
+            code = Math.max(code, 1);
+            continue;
+          }
+          const slot = byAssetId.get(targetAssetId);
+          if (!slot) {
+            await emitResult({
+              status: 'rejected',
+              code: 'KDNA_ASSET_ID_UNKNOWN',
+              requested_asset_id: targetAssetId,
+              available_asset_ids: [...byAssetId.keys()],
+              action_authorized: false,
+            }, renderReadHuman);
+            code = Math.max(code, 1);
+            continue;
+          }
+          const cleanReq = { ...req };
+          delete cleanReq.asset_id;
+          if (cleanReq.selection && typeof cleanReq.selection === 'object' && !cleanReq.selection.asset_version && slot.view?.asset?.asset_version) {
+            cleanReq.selection = { ...cleanReq.selection, asset_version: slot.view.asset.asset_version };
+          }
+          const res = await runSlotRead(slot, cleanReq);
+          await present(res.result, res.raw, slot.view);
+          code = Math.max(code, res.code);
+        }
+      } catch (error) {
+        if (error?.message === 'KDNA_SESSION_INPUT_TOO_LARGE') return unavailable(error.message, null, { human: humanOutput, commandName: 'read', noWrap });
+        throw error;
+      }
+      return code;
+    }
+
+    const multiMode = options['--mode'] ?? 'catalog';
+    if (multiMode !== 'catalog') {
+      return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--mode', value: multiMode, reason: 'multi_asset_oneshot_supports_catalog_only', hint: 'Use `--mode catalog` for one-shot multi-asset reads, or `--session` for multi-asset selection/expansion.' }, { human: humanOutput, commandName: 'read', noWrap });
+    }
+    const multiBudgetText = options['--budget'] ?? '1000000';
+    if (!/^(0|[1-9][0-9]*)$/.test(multiBudgetText) || !Number.isSafeInteger(Number(multiBudgetText))) {
+      return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--budget', value: multiBudgetText, reason: 'invalid_budget', hint: '--budget must be a non-negative integer byte count.' }, { human: humanOutput, commandName: 'read', noWrap });
+    }
+    const slots = [];
+    for (const p of assetFiles) slots.push(await loadAssetSlot(p));
+    const batch = await buildBatchCatalog(slots, Number(multiBudgetText));
+    if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap }) + '\n');
+    else await emit(batch.payload);
+    return batch.code;
+  }
+
   const sessionHandles = options['--session'] && modelView && typeof modelView.collectExpansionHandles === 'function' ? new Map() : null;
   const host = createTrustedHostReadProvider({
     observe({ request, preparation }) {
@@ -1352,7 +1980,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         scope: retainedView.ir ? retainedView.ir.nodes.map(node => node.id) : [...new Set([...preparation.intent.projection_node_ids, ...preparation.intent.descriptor_node_ids])], issued_at: observedAt, expires_at: observedAt + 60000,
         decision: allow ? 'allow' : 'deny', policy_id: 'kdna-cli:explicit-local-read-consent', current_ms: observedAt };
     },
-    async deliver(result) { await present(projected(result)); delivered = true; return true; },
+    async deliver(result) { await present(projected(result), result, retainedView); delivered = true; return true; },
   });
   // Loads and retains the admitted snapshot once; null means it is available,
   // anything else is the exit code of an already-emitted refusal.
@@ -1370,11 +1998,16 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     if (!retainedView) { await emitResult({ status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' }, renderReadHuman); return 1; }
     return null;
   }
-  async function read(request) {
+  async function read(request, { outputBudgetLimit = null } = {}) {
+    projectedOutputBudgetLimit = outputBudgetLimit;
+    projectedBudgetExceeded = false;
     // Explicit CLI consent and native request admission precede asset reads.
     const admitted = admitRetainedSectionRequest(request);
     if (admitted.status !== 'admitted_request') { await emitResult(admitted, renderReadHuman); return 1; }
-    const loadFailure = await ensureRetained(!options['--session'] && request.mode === 'catalog' && view === 'body' ? 'catalog' : 'whole_asset');
+    // Load whole_asset when catalog needs human/compact enrichment (title, highest_question, reading-sections);
+    // plain JSON catalog keeps the fast catalog-only section path.
+    const wantCatalogOnly = !options['--session'] && request.mode === 'catalog' && view === 'body' && !humanOutput && options['--compact'] !== true;
+    const loadFailure = await ensureRetained(wantCatalogOnly ? 'catalog' : 'whole_asset');
     if (loadFailure !== null) return loadFailure;
     let result;
     delivered = false;
@@ -1383,19 +2016,20 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       // The password-protected route: Core decrypted and admitted the payload at
       // load time; this request is bound to that one operation.
       result = await readProtected(retainedProtected, { mode: request.mode, budget_bytes: request.budget_bytes, selection: request.selection, handle: request.handle });
-      await present(projected(result));
+      await present(projected(result), result, retainedView);
       delivered = true;
     } else {
       const preparation = await prepareRetainedSectionRead(retainedSnapshot, admitted.request, authority);
       if (preparation.status !== 'prepared') { await emitResult(preparation, renderReadHuman); return 1; }
       result = await readRetainedSection(preparation.prepared, host);
     }
-    if (!delivered) await present(result);
-    if (!options['--session']) {
+    if (!delivered) await present(result, result, retainedView);
+    if (!options['--session'] && !projectedBudgetExceeded) {
       const note = budgetNote(result);
       if (note) process.stderr.write(note + '\n');
     }
     if (projectionFailure) return 2;
+    if (projectedBudgetExceeded) return 1;
     // The delivered answer's handles are kept for this session so a later
     // expand request can name one by its compact id.
     if (sessionHandles) modelView.collectExpansionHandles(result, sessionHandles);
@@ -1407,13 +2041,15 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       for await (const bytes of requestLines(stdin)) {
         let request;
         try { request = parseJsonBytes(bytes); }
-        catch { return await unavailable('KDNA_SESSION_JSON_INVALID'); }
+        catch { return await unavailable('KDNA_SESSION_JSON_INVALID', { reason: 'malformed_json_line' }, { human: humanOutput, commandName: 'read', noWrap }); }
         if (request && typeof request === 'object' && request.handle_id !== undefined) {
           // A compact id from a reduced body entry resolves to the exact handle
           // this session was issued. The resolution refuses what it cannot prove
           // and grants nothing: the resolved handle still passes the complete
           // read admission below.
-          if (request.mode !== 'expand' || (request.handle !== undefined && request.handle !== null)) return await unavailable('KDNA_ARGUMENT_INVALID');
+          if (request.mode !== 'expand' || (request.handle !== undefined && request.handle !== null)) {
+            return await unavailable('KDNA_ARGUMENT_INVALID', { flag: 'handle_id', reason: 'handle_id_requires_expand_without_handle' }, { human: humanOutput, commandName: 'read', noWrap });
+          }
           const resolve = modelView && typeof modelView.resolveExpansionHandle === 'function' ? modelView.resolveExpansionHandle : null;
           const resolution = resolve && sessionHandles
             ? resolve(sessionHandles, request.handle_id, {
@@ -1430,24 +2066,90 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         code = Math.max(code, await read(request));
       }
     } catch (error) {
-      if (error?.message === 'KDNA_SESSION_INPUT_TOO_LARGE') return unavailable(error.message);
+      if (error?.message === 'KDNA_SESSION_INPUT_TOO_LARGE') return unavailable(error.message, null, { human: humanOutput, commandName: 'read', noWrap });
       throw error;
     }
     return code;
   }
-  const mode = options['--mode'] ?? 'catalog';
+  const mode = options['--mode'] ?? (options['--section'] !== undefined ? 'exact_selection' : 'catalog');
   const budgetText = options['--budget'] ?? (mode === 'whole_asset' ? '4000000' : '1000000');
-  if (!/^(0|[1-9][0-9]*)$/.test(budgetText) || !Number.isSafeInteger(Number(budgetText))) return unavailable('KDNA_ARGUMENT_INVALID');
-  if (mode === 'expand') return unavailable('KDNA_READ_SESSION_REQUIRED');
-  const selectionValues = ['--asset-id', '--asset-version', '--judgment-id'].map(k => options[k]);
-  if (['whole_asset', 'catalog'].includes(mode) && selectionValues.some(v => v !== undefined)) return unavailable('KDNA_ARGUMENT_INVALID');
+  if (!/^(0|[1-9][0-9]*)$/.test(budgetText) || !Number.isSafeInteger(Number(budgetText))) {
+    return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--budget', value: budgetText, reason: 'invalid_budget', hint: '--budget must be a non-negative integer byte count.' }, { human: humanOutput, commandName: 'read', noWrap });
+  }
+  const userBudget = Number(budgetText);
+  // For projected human/compact body reads, fetch from Core under a strict DoS raw ceiling
+  // while bounding the actual projected output to the caller's budget, so large multi-judgment
+  // assets do not hit raw JCS envelope ceilings when projected text is far smaller.
+  const useProjectedBudget = (humanOutput || options['--compact'] === true) && view === 'body' && userBudget > 0;
+  const effectiveRawBudget = useProjectedBudget ? Math.max(userBudget, RAW_PROJECTED_CEILING) : userBudget;
+  const readBudgetOpts = useProjectedBudget ? { outputBudgetLimit: userBudget } : {};
+
+  if (mode === 'expand') return unavailable('KDNA_READ_SESSION_REQUIRED', { flag: '--mode', value: 'expand', reason: 'expand_requires_session' }, { human: humanOutput, commandName: 'read', noWrap });
+  const selectionFlags = ['--asset-id', '--asset-version', '--judgment-id'];
+  const badSelFlag = ['whole_asset', 'catalog'].includes(mode) ? selectionFlags.find(k => options[k] !== undefined) : null;
+  if (badSelFlag) {
+    return unavailable('KDNA_ARGUMENT_INVALID', { flag: badSelFlag, value: options[badSelFlag], reason: 'selection_flag_not_allowed_for_mode', hint: `${badSelFlag} only applies to --mode exact_selection.` }, { human: humanOutput, commandName: 'read', noWrap });
+  }
+
+  // Stateless `--section <id>` resolves `kdna.reading-sections/1` into a catalog-ordered exact_selection.
+  if (options['--section'] !== undefined) {
+    const failure = await ensureRetained('whole_asset');
+    if (failure !== null) return failure;
+    const declNode = (retainedView?.ir?.nodes ?? []).find(n => n?.role === 'asset_declaration' && n.value);
+    const sections = extractReadingSections(declNode?.value?.extensions);
+    if (!sections.length) {
+      await emitResult({
+        status: 'rejected',
+        code: 'KDNA_SECTION_UNAVAILABLE',
+        reason: 'this asset declares no kdna.reading-sections/1 reading sections',
+        action_authorized: false,
+      }, renderReadHuman);
+      return 1;
+    }
+    const targetSec = options['--section'].trim();
+    const matched = sections.find(s => s.id === targetSec)
+      ?? sections.find(s => s.number === targetSec)
+      ?? sections.find(s => s.title === targetSec);
+    if (!matched) {
+      await emitResult({
+        status: 'rejected',
+        code: 'KDNA_SECTION_UNKNOWN',
+        requested_section: targetSec,
+        available_sections: sections.map(s => ({ id: s.id, number: s.number, title: s.title, judgment_count: s.judgment_ids.length })),
+        action_authorized: false,
+      }, renderReadHuman);
+      return 1;
+    }
+    const known = retainedView.ir.catalog.map(entry => entry.judgment_id);
+    const ordered = known.filter(id => matched.judgment_ids.includes(id));
+    return read({
+      request_id: 'cli:' + randomUUID(),
+      tuple: binding.tuple,
+      budget_bytes: effectiveRawBudget,
+      mode: 'exact_selection',
+      selection: {
+        asset_id: options['--asset-id'] ?? retainedView.asset.asset_id,
+        asset_version: options['--asset-version'] ?? retainedView.asset.asset_version,
+        judgment_ids: ordered,
+      },
+      handle: null,
+    }, readBudgetOpts);
+  }
+
   // Several judgment ids without --session: the catalog order is read from the
   // admitted asset itself, so the one exact_selection request this builds is
   // the same request a two-line session would have sent.
   const judgmentIds = options['--judgment-id'] === undefined ? undefined : options['--judgment-id'].split(',');
-  if (judgmentIds && (judgmentIds.some(id => id === '') || new Set(judgmentIds).size !== judgmentIds.length)) return unavailable('KDNA_ARGUMENT_INVALID');
+  if (judgmentIds && judgmentIds.some(id => id === '')) {
+    return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--judgment-id', value: options['--judgment-id'], reason: 'empty_judgment_id', hint: 'Provide one or more non-empty judgment IDs from `kdna read <file> --mode catalog --allow-read`.' }, { human: humanOutput, commandName: 'read', noWrap });
+  }
+  if (judgmentIds && new Set(judgmentIds).size !== judgmentIds.length) {
+    return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--judgment-id', value: options['--judgment-id'], reason: 'duplicate_judgment_id', hint: 'List each judgment ID at most once.' }, { human: humanOutput, commandName: 'read', noWrap });
+  }
   if (judgmentIds && judgmentIds.length > 1) {
-    if (mode !== 'exact_selection') return unavailable('KDNA_ARGUMENT_INVALID');
+    if (mode !== 'exact_selection') {
+      return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--mode', value: mode, reason: 'multiple_judgment_ids_require_exact_selection', hint: 'Pass --mode exact_selection when specifying --judgment-id.' }, { human: humanOutput, commandName: 'read', noWrap });
+    }
     const failure = await ensureRetained();
     if (failure !== null) return failure;
     const known = retainedView.ir.catalog.map(entry => entry.judgment_id);
@@ -1457,7 +2159,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       return 1;
     }
     const ordered = known.filter(id => judgmentIds.includes(id));
-    return read({ request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: Number(budgetText), mode, selection: { asset_id: options['--asset-id'] ?? retainedView.asset.asset_id, asset_version: options['--asset-version'] ?? retainedView.asset.asset_version, judgment_ids: ordered }, handle: null });
+    return read({ request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: effectiveRawBudget, mode, selection: { asset_id: options['--asset-id'] ?? retainedView.asset.asset_id, asset_version: options['--asset-version'] ?? retainedView.asset.asset_version, judgment_ids: ordered }, handle: null }, readBudgetOpts);
   }
   // One id with the asset id/version left out: they default to the admitted asset, as for several ids.
   const singleDefault = mode === 'exact_selection' && judgmentIds && judgmentIds.length === 1 && (options['--asset-id'] === undefined || options['--asset-version'] === undefined);
@@ -1467,6 +2169,6 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     if (options['--asset-id'] === undefined) options['--asset-id'] = retainedView.asset.asset_id;
     if (options['--asset-version'] === undefined) options['--asset-version'] = retainedView.asset.asset_version;
   }
-  return read({ request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: Number(budgetText), mode, selection: ['whole_asset', 'catalog'].includes(mode) ? null : { asset_id: options['--asset-id'], asset_version: options['--asset-version'], judgment_ids: options['--judgment-id'] === undefined ? undefined : [options['--judgment-id']] }, handle: null });
+  return read({ request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: effectiveRawBudget, mode, selection: ['whole_asset', 'catalog'].includes(mode) ? null : { asset_id: options['--asset-id'], asset_version: options['--asset-version'], judgment_ids: options['--judgment-id'] === undefined ? undefined : [options['--judgment-id']] }, handle: null }, readBudgetOpts);
 }
 module.exports = { run };

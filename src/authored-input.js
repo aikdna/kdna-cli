@@ -184,12 +184,13 @@ async function readAuthoredInput(file) {
   return { manifest: authored.manifest, payload: authored.payload, members };
 }
 
-async function saveNewAsset(file, bytes, assertActive = () => {}) {
+async function saveNewAsset(file, bytes, assertActive = () => {}, options = {}) {
+  const mode = Number.isInteger(options?.mode) ? options.mode : 0o644;
   const temporary = path.join(path.dirname(file), '.kdna-save-' + randomUUID());
   let handle, owned = false, published = false;
   try {
     assertActive();
-    handle = await fs.open(temporary, 'wx', 0o600); owned = true;
+    handle = await fs.open(temporary, 'wx', mode); owned = true;
     await handle.writeFile(bytes); await handle.sync(); await handle.close(); handle = null;
     assertActive();
     // link() commits the complete file atomically and never replaces a target.
@@ -199,7 +200,7 @@ async function saveNewAsset(file, bytes, assertActive = () => {}) {
       // On Windows volumes where hard links are unsupported/denied (FAT32/exFAT -> EINVAL, restricted shares -> EACCES/EPERM),
       // fall back to exclusive O_CREAT|O_EXCL write ('wx') so existing targets are still never replaced.
       if (process.platform === 'win32' && ['EPERM', 'ENOTSUP', 'ENOSYS', 'EXDEV', 'EINVAL', 'EACCES'].includes(linkError?.code)) {
-        const direct = await fs.open(file, 'wx', 0o600);
+        const direct = await fs.open(file, 'wx', mode);
         try {
           await direct.writeFile(bytes);
           await direct.sync();

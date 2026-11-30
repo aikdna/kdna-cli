@@ -14,7 +14,9 @@
     "source-pack",
     "inspect",
     "validate",
-    "read"
+    "read",
+    "doctor",
+    "explain"
   ],
   "unavailable": [
     "plan",
@@ -46,8 +48,11 @@
   "source_scope": "Public Source only; protected editing uses a separate Host route. Source observation and saving establish no author confirmation or action permission.",
   "read_options": [
     "--judgment-id (repeatable or comma-separated)",
+    "--section",
+    "--assets (explicit file paths only; repeatable or comma-separated)",
     "--compact",
     "--format",
+    "--no-wrap",
     "--password-env",
     "--password-prompt",
     "--password-fd",

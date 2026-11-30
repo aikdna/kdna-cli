@@ -60,9 +60,15 @@ test("source-pack regenerates an unsigned checksums.json and fails closed on sig
   const base = path.join(dir, "base.kdna");
   const released = path.join(dir, "released.kdna");
   assert.equal(run(["init", "--example", "--mode", "interview", "--output", draft]).status, 0);
-  assert.equal(run(["create", "--draft", draft, "--output", base, "--allow-create"]).status, 0);
-  fs.copyFileSync(base, released);
-  await embedChecksums(released);
+  // Pin a deterministic timestamp so `create` (with default checksums.json) and
+  // `create --no-checksums` produce identical underlying content bytes.
+  const pinnedDraft = JSON.parse(fs.readFileSync(draft, "utf8"));
+  pinnedDraft.timestamp = "2026-11-30T00:00:00Z";
+  fs.writeFileSync(draft, JSON.stringify(pinnedDraft, null, 2));
+  // Default `create --draft` emits unsigned checksums.json (`verified_document_2`);
+  // `--no-checksums` produces the plain container without checksums.json.
+  assert.equal(run(["create", "--draft", draft, "--output", released, "--allow-create"]).status, 0);
+  assert.equal(run(["create", "--draft", draft, "--output", base, "--allow-create", "--no-checksums"]).status, 0);
 
   const releasedBytes = fs.readFileSync(released);
   assert.equal(containerHasEntry(releasedBytes, "checksums.json"), true);

@@ -40,9 +40,11 @@ function nodesOf(view) { return Array.isArray(view?.ir?.nodes) ? view.ir.nodes :
 const CONDITION_ROLES = new Set(['condition', 'exception', 'boundary', 'misuse']);
 const RELATION_ROLES = new Set(['relationship']);
 // Core emits `result`, `result_contract`, and `method_component` IR mirror nodes owned by a judgment
-// whose full content is already embedded inside `judgment.value`; exclude judgment-owned mirror nodes
-// from `declarations` so every judgment edit is reported once under `judgments` instead of triplicated.
-const JUDGMENT_MIRROR_ROLES = new Set(['result', 'result_contract', 'method_component']);
+// whose full content is already embedded inside `judgment.value`, and also emits judgment-owned
+// `boundary`, `exception`, and `misuse` nodes plus exception-owned replacement `boundary` nodes
+// that duplicate the embedded bodies inside judgments/exceptions. Exclude these mirror nodes so
+// every judgment or exception edit is reported once instead of duplicated 2-3x.
+const JUDGMENT_MIRROR_ROLES = new Set(['result', 'result_contract', 'method_component', 'boundary', 'exception', 'misuse']);
 
 // Group nodes by role family, keyed by "<role>|<target id>" (node ids are content hashes, so they
 // cannot identify "the same item" across versions; the target id is the stable authored identity).
@@ -63,6 +65,7 @@ function indexNodes(view) {
     if (RELATION_ROLES.has(node.role)) continue;
     const ownerJudgment = node.owner_judgment_id ?? (node.owner?.kind === 'judgment' ? node.owner.id : null);
     if (JUDGMENT_MIRROR_ROLES.has(node.role) && ownerJudgment && judgments.has(String(ownerJudgment))) continue;
+    if (node.role === 'boundary' && node.owner?.kind === 'exception') continue;
     if (CONDITION_ROLES.has(node.role)) conditions.set(node.role + '|' + target, node.value);
     else declarations.set(node.role + '|' + target, node.value);
   }
@@ -75,9 +78,9 @@ function nodeNames(view) {
   return names;
 }
 
-// Relations: ir.relationships rows (authored relationship values) plus ir.references (edges between nodes).
-function indexRelations(view) {
-  const names = nodeNames(view), map = new Map();
+// Authored semantic relationships (`ir.relationships`) kept strictly separate from internal IR edges.
+function indexRelationships(view) {
+  const map = new Map();
   const relationships = Array.isArray(view?.ir?.relationships) ? view.ir.relationships : [];
   for (const row of relationships) {
     const value = isObject(row) && isObject(row.value) ? row.value : row;
@@ -86,6 +89,12 @@ function indexRelations(view) {
     const key = 'relationship|' + (value?.kind?.term ?? value?.kind ?? '') + '|' + (participants || value?.id || canonicalJson(value));
     map.set(key, value);
   }
+  return map;
+}
+
+// Mechanical internal IR node-to-node references (`ir.references`), surfaced only in JSON / `--verbose`.
+function indexInternalReferences(view) {
+  const names = nodeNames(view), map = new Map();
   const references = Array.isArray(view?.ir?.references) ? view.ir.references : [];
   for (const ref of references) {
     if (!isObject(ref)) continue;
@@ -137,17 +146,22 @@ function computeAffectedByChange(leftView, rightView, judgmentsDiff, leftJudgmen
     for (const row of rels) {
       const value = isObject(row) && isObject(row.value) ? row.value : row;
       const kind = value?.kind?.term ?? value?.kind;
-      if (!['support', 'qualify', 'conflict'].includes(kind)) continue;
+      if (!['support', 'qualify', 'conflict', 'complement'].includes(kind)) continue;
       const parts = (value?.participants ?? [])
         .map(p => ({ role: p?.role?.term ?? null, ref: typeof p?.judgment_ref === 'string' ? p.judgment_ref : null }))
         .filter(p => p.ref !== null);
       if (kind === 'support' || kind === 'qualify') {
         const src = parts.find(p => p.role === 'supporter' || p.role === 'qualifier');
         const dst = parts.find(p => p.role === 'claim' || p.role === 'qualified');
-        if (src && dst) out.push({ from: src.ref, to: dst.ref, kind, relation_id: value?.id ?? null });
-      } else if (kind === 'conflict' && parts.length === 2) {
-        out.push({ from: parts[0].ref, to: parts[1].ref, kind: 'conflict', relation_id: value?.id ?? null });
-        out.push({ from: parts[1].ref, to: parts[0].ref, kind: 'conflict', relation_id: value?.id ?? null });
+        if (src && dst) {
+          // Outgoing (supporter/qualifier changed -> claim/qualified affected)
+          out.push({ from: src.ref, to: dst.ref, kind, direction: 'outgoing', relation_id: value?.id ?? null });
+          // Incoming (claim/qualified changed -> supporter/qualifier needs consistency review)
+          out.push({ from: dst.ref, to: src.ref, kind, direction: 'incoming', relation_id: value?.id ?? null });
+        }
+      } else if ((kind === 'conflict' || kind === 'complement') && parts.length === 2) {
+        out.push({ from: parts[0].ref, to: parts[1].ref, kind, direction: 'peer', relation_id: value?.id ?? null });
+        out.push({ from: parts[1].ref, to: parts[0].ref, kind, direction: 'peer', relation_id: value?.id ?? null });
       }
     }
     return out;
@@ -156,9 +170,9 @@ function computeAffectedByChange(leftView, rightView, judgmentsDiff, leftJudgmen
   const seenEdges = new Set();
   for (const edge of [...collectEdges(rightView), ...collectEdges(leftView)]) {
     if (!touched.has(edge.from) || touched.has(edge.to)) continue;
-    // Only report downstream judgments that still exist on the right side (if right has any judgments)
+    // Only report related judgments that still exist on the right side (if right has any judgments)
     if (rightJudgments.size > 0 && !rightJudgments.has(edge.to)) continue;
-    const edgeKey = `${edge.to}|${edge.from}|${edge.kind}|${edge.relation_id ?? ''}`;
+    const edgeKey = `${edge.to}|${edge.from}|${edge.kind}|${edge.direction}|${edge.relation_id ?? ''}`;
     if (seenEdges.has(edgeKey)) continue;
     seenEdges.add(edgeKey);
     if (!affectedMap.has(edge.to)) {
@@ -168,6 +182,7 @@ function computeAffectedByChange(leftView, rightView, judgmentsDiff, leftJudgmen
     affectedMap.get(edge.to).affected_by.push({
       judgment_id: edge.from,
       kind: edge.kind,
+      direction: edge.direction,
       ...(edge.relation_id ? { relation_id: edge.relation_id } : {}),
     });
   }
@@ -175,7 +190,7 @@ function computeAffectedByChange(leftView, rightView, judgmentsDiff, leftJudgmen
     .sort((a, b) => cmp(a.judgment_id, b.judgment_id))
     .map(entry => ({
       ...entry,
-      affected_by: entry.affected_by.sort((a, b) => cmp(a.judgment_id + ':' + a.kind, b.judgment_id + ':' + b.kind)),
+      affected_by: entry.affected_by.sort((a, b) => cmp(a.judgment_id + ':' + a.kind + ':' + a.direction, b.judgment_id + ':' + b.kind + ':' + b.direction)),
     }));
 }
 
@@ -185,7 +200,8 @@ function computeAffectedByChange(leftView, rightView, judgmentsDiff, leftJudgmen
  * @param {object} rightView result of inspectWholeSectionSnapshot (the "after" asset)
  * @returns {object} kdna.diff/1 JSON. `identical` is a semantic statement (identity, tuple, manifest
  *   declaration, judgments, conditions, relations and other declarations all equal); byte/content
- *   digest differences are reported separately under `digests`.
+ *   digest differences are reported separately under `digests`, and internal IR reference edges
+ *   are reported separately under `internal_references`.
  */
 function diffViews(leftView, rightView) {
   const L = indexNodes(leftView), R = indexNodes(rightView);
@@ -197,7 +213,8 @@ function diffViews(leftView, rightView) {
   const labelJudgment = (id, value) => ({ id, focus: value?.focus ?? null });
   const judgments = compareMaps(L.judgments, R.judgments, labelJudgment);
   const conditions = compareMaps(L.conditions, R.conditions, (id, value) => ({ id, summary: value?.statement ?? value?.id ?? null }));
-  const relations = compareMaps(indexRelations(leftView), indexRelations(rightView), (id, value) => ({ id, value }));
+  const relations = compareMaps(indexRelationships(leftView), indexRelationships(rightView), (id, value) => ({ id, value }));
+  const internalReferences = compareMaps(indexInternalReferences(leftView), indexInternalReferences(rightView), (id, value) => ({ id, value }));
   const declarations = compareMaps(L.declarations, R.declarations, (id, value) => ({ id, summary: value?.name ?? value?.statement ?? value?.id ?? null }));
   const affectedByChange = computeAffectedByChange(leftView, rightView, judgments, L.judgments, R.judgments);
   const left = summarize(leftView), right = summarize(rightView);
@@ -216,13 +233,14 @@ function diffViews(leftView, rightView) {
     judgments,
     conditions,
     relations,
+    internal_references: internalReferences,
     declarations,
     affected_by_change: affectedByChange,
   };
 }
 
-function wrap(text, width, indent) {
-  return wrapHuman(text, indent, width);
+function wrap(text, width, indent, noWrap = false) {
+  return wrapHuman(text, indent, width, { noWrap });
 }
 
 const HUMAN_FULL_LIMIT = 1200;
@@ -278,11 +296,48 @@ function sliceAroundDiff(leftText, rightText, context = DIFF_CONTEXT_WINDOW) {
   return [windowOf(L), windowOf(R)];
 }
 
+function highlightInlineSpans(leftText, rightText) {
+  const L = [...leftText], R = [...rightText];
+  const minLen = Math.min(L.length, R.length);
+  let prefix = 0;
+  while (prefix < minLen && L[prefix] === R[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < minLen - prefix && L[L.length - 1 - suffix] === R[R.length - 1 - suffix]) suffix++;
+  // Only highlight inline spans when there is meaningful unchanged context around the edit.
+  if (prefix + suffix < 8) return [leftText, rightText];
+  // Avoid slicing an ASCII word in half when snapping prefix/suffix boundaries.
+  while (prefix > 0 && /[A-Za-z0-9_]/.test(L[prefix - 1]) && (/[A-Za-z0-9_]/.test(L[prefix] || '') || /[A-Za-z0-9_]/.test(R[prefix] || ''))) {
+    prefix--;
+  }
+  while (suffix > 0 && /[A-Za-z0-9_]/.test(L[L.length - suffix]) && (/[A-Za-z0-9_]/.test(L[L.length - suffix - 1] || '') || /[A-Za-z0-9_]/.test(R[R.length - suffix - 1] || ''))) {
+    suffix--;
+  }
+  // Do not split a tiny trailing punctuation suffix (e.g. "!" or ".") off a changed tail token.
+  if (suffix > 0 && suffix <= 2 && /^[^\w\u4e00-\u9fff]+$/u.test(L.slice(L.length - suffix).join(''))) {
+    suffix = 0;
+  }
+  if (prefix + suffix < 6) return [leftText, rightText];
+  const lHead = L.slice(0, prefix).join('');
+  const lMid = L.slice(prefix, L.length - suffix).join('');
+  const lTail = suffix > 0 ? L.slice(L.length - suffix).join('') : '';
+  const rHead = R.slice(0, prefix).join('');
+  const rMid = R.slice(prefix, R.length - suffix).join('');
+  const rTail = suffix > 0 ? R.slice(R.length - suffix).join('') : '';
+  return [
+    lHead + (lMid ? `[-${lMid}-]` : '[-∅-]') + lTail,
+    rHead + (rMid ? `[+${rMid}+]` : '[+∅+]') + rTail,
+  ];
+}
+
 function formatChangePair(leftVal, rightVal, { verbose = false } = {}) {
   if (verbose) return [showFull(leftVal), showFull(rightVal)];
   const L = humanizeValue(leftVal);
   const R = humanizeValue(rightVal);
   if (L.text.length <= HUMAN_FULL_LIMIT && R.text.length <= HUMAN_FULL_LIMIT) {
+    if (L.kind === 'string' && R.kind === 'string' && L.text !== R.text) {
+      const [lHi, rHi] = highlightInlineSpans(L.text, R.text);
+      return [JSON.stringify(lHi), JSON.stringify(rHi)];
+    }
     return [
       L.kind === 'string' ? JSON.stringify(L.text) : L.text,
       R.kind === 'string' ? JSON.stringify(R.text) : R.text,
@@ -290,10 +345,11 @@ function formatChangePair(leftVal, rightVal, { verbose = false } = {}) {
   }
   if (L.kind === R.kind && (L.kind === 'string' || L.kind === 'json')) {
     const [lWin, rWin] = sliceAroundDiff(L.text, R.text);
-    return [
-      L.kind === 'string' ? JSON.stringify(lWin) : lWin,
-      R.kind === 'string' ? JSON.stringify(rWin) : rWin,
-    ];
+    if (L.kind === 'string') {
+      const [lHi, rHi] = highlightInlineSpans(lWin, rWin);
+      return [JSON.stringify(lHi), JSON.stringify(rHi)];
+    }
+    return [lWin, rWin];
   }
   const renderOne = item => {
     if (item.kind === 'string') return JSON.stringify(item.text);
@@ -358,6 +414,7 @@ function deduplicateHumanJudgmentFields(fields) {
  */
 function renderDiffHuman(diff, options = {}) {
   const verbose = Boolean(options && options.verbose === true);
+  const noWrap = Boolean(options && options.noWrap === true);
   try {
     if (!isObject(diff) || diff.format !== FORMAT) return 'Not a kdna.diff/1 result.\n' + JSON.stringify(diff, null, 2) + '\n';
     const out = [];
@@ -372,8 +429,8 @@ function renderDiffHuman(diff, options = {}) {
       for (const change of changes) {
         out.push('  ~ ' + change.field);
         const [leftText, rightText] = formatChangePair(change.left, change.right, { verbose });
-        out.push(wrap('- ' + leftText, 100, '      '));
-        out.push(wrap('+ ' + rightText, 100, '      '));
+        out.push(wrap('- ' + leftText, 100, '      ', noWrap));
+        out.push(wrap('+ ' + rightText, 100, '      ', noWrap));
       }
       out.push('');
     }
@@ -387,24 +444,16 @@ function renderDiffHuman(diff, options = {}) {
       if (!added.length && !removed.length && !changed.length) continue;
       out.push(`${title} (+${added.length} -${removed.length} ~${changed.length}, ${s.unchanged_count ?? 0} unchanged)`);
       if (key === 'relations' && !verbose) {
-        const isRef = entry => typeof entry?.id === 'string' && entry.id.startsWith('reference|');
-        const authoredRemoved = removed.filter(e => !isRef(e));
-        const authoredAdded = added.filter(e => !isRef(e));
-        const authoredChanged = changed.filter(e => !isRef(e));
-        const hiddenRefCount = (removed.length - authoredRemoved.length) + (added.length - authoredAdded.length) + (changed.length - authoredChanged.length);
-        for (const entry of authoredRemoved) out.push(wrap('- ' + formatRelationHuman(entry), 100, '  '));
-        for (const entry of authoredAdded) out.push(wrap('+ ' + formatRelationHuman(entry), 100, '  '));
-        for (const entry of authoredChanged) {
+        for (const entry of removed) out.push(wrap('- ' + formatRelationHuman(entry), 100, '  ', noWrap));
+        for (const entry of added) out.push(wrap('+ ' + formatRelationHuman(entry), 100, '  ', noWrap));
+        for (const entry of changed) {
           out.push('  ~ ' + entry.id);
           for (const field of (entry.fields ?? [])) {
             out.push('      ' + field.path);
             const [leftText, rightText] = formatChangePair(field.left, field.right, { verbose });
-            out.push(wrap('- ' + leftText, 100, '        '));
-            out.push(wrap('+ ' + rightText, 100, '        '));
+            out.push(wrap('- ' + leftText, 100, '        ', noWrap));
+            out.push(wrap('+ ' + rightText, 100, '        ', noWrap));
           }
-        }
-        if (hiddenRefCount > 0) {
-          out.push(`  (${hiddenRefCount} internal IR reference edge change${hiddenRefCount === 1 ? '' : 's'} hidden; pass --verbose to show)`);
         }
         out.push('');
         continue;
@@ -428,8 +477,8 @@ function renderDiffHuman(diff, options = {}) {
         for (const field of visibleFields) {
           out.push('      ' + field.path);
           const [leftText, rightText] = formatChangePair(field.left, field.right, { verbose });
-          out.push(wrap('- ' + leftText, 100, '        '));
-          out.push(wrap('+ ' + rightText, 100, '        '));
+          out.push(wrap('- ' + leftText, 100, '        ', noWrap));
+          out.push(wrap('+ ' + rightText, 100, '        ', noWrap));
         }
         if (hiddenInternal > 0) {
           out.push(`      (+${hiddenInternal} internal ID/wiring field change${hiddenInternal === 1 ? '' : 's'} hidden; pass --verbose to inspect)`);
@@ -437,12 +486,40 @@ function renderDiffHuman(diff, options = {}) {
       }
       out.push('');
       if (key === 'judgments' && Array.isArray(diff.affected_by_change) && diff.affected_by_change.length > 0) {
-        out.push(`Affected related judgments (${diff.affected_by_change.length} downstream to review)`);
+        const count = diff.affected_by_change.length;
+        out.push(`Affected related judgments (${count} semantic neighbor${count === 1 ? '' : 's'} to review)`);
         for (const item of diff.affected_by_change) {
-          const causes = (item.affected_by ?? []).map(c => `${c.kind} from ${c.judgment_id}`).join(', ');
+          const causes = (item.affected_by ?? []).map(c => {
+            if (c.direction === 'incoming') return `${c.kind} on ${c.judgment_id}`;
+            if (c.direction === 'peer') return `${c.kind} with ${c.judgment_id}`;
+            return `${c.kind} from ${c.judgment_id}`;
+          }).join(', ');
           const label = `${item.judgment_id}${item.focus ? ' — ' + item.focus : ''} (${causes})`;
-          out.push(wrap('! ' + label, 100, '  '));
+          out.push(wrap('! ' + label, 100, '  ', noWrap));
         }
+        out.push('');
+      }
+    }
+    const internalRefs = diff.internal_references;
+    if (internalRefs) {
+      const refAdded = internalRefs.added ?? [], refRemoved = internalRefs.removed ?? [], refChanged = internalRefs.changed ?? [];
+      const refChangeCount = refAdded.length + refRemoved.length + refChanged.length;
+      if (verbose && refChangeCount > 0) {
+        out.push(`Internal references (+${refAdded.length} -${refRemoved.length} ~${refChanged.length}, ${internalRefs.unchanged_count ?? 0} unchanged)`);
+        for (const entry of refRemoved) out.push('  - ' + entry.id);
+        for (const entry of refAdded) out.push('  + ' + entry.id);
+        for (const entry of refChanged) {
+          out.push('  ~ ' + entry.id);
+          for (const field of (entry.fields ?? [])) {
+            out.push('      ' + field.path);
+            const [leftText, rightText] = formatChangePair(field.left, field.right, { verbose });
+            out.push(wrap('- ' + leftText, 100, '        ', noWrap));
+            out.push(wrap('+ ' + rightText, 100, '        ', noWrap));
+          }
+        }
+        out.push('');
+      } else if (!verbose && refChangeCount > 0) {
+        out.push(`(${refChangeCount} internal IR reference edge change${refChangeCount === 1 ? '' : 's'} hidden; pass --verbose to show)`);
         out.push('');
       }
     }

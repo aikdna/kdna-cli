@@ -26,7 +26,7 @@ test.before(async () => {
   scratch = fs.mkdtempSync(path.join(os.tmpdir(), "kdna-view-full-golden-"));
   asset = path.join(scratch, "golden-asset.kdna");
   const out = sink();
-  const code = await run(["create", path.join(target, FIXTURE), "--output", asset, "--allow-create"], out);
+  const code = await run(["create", path.join(target, FIXTURE), "--output", asset, "--allow-create", "--no-checksums"], out);
   assert.equal(code, 0, out.lines.join(""));
   const saved = JSON.parse(out.lines.join(""));
   assert.equal(saved.output.sha256, golden.provenance.asset.sha256, "the fixture must create the exact golden asset bytes");

@@ -157,6 +157,31 @@
 - The package includes the updated Read/Source/authorization guides and the
   Native delivery guide; earlier published coordinates remain in place.
 
+## 0.42.0 (2026-10-14)
+
+- Carry `--view raw` on `kdna read` to print the library read envelope unchanged
+  (including reduction machinery and expansion handles) for adapters that apply
+  their own projection, refusing `--view-accept` on `--view raw`.
+
+## 0.41.0 (2026-10-14)
+
+- Wire the paired `@aikdna/kdna-core@0.37.6` and `@aikdna/kdna-read@0.13.0`
+  release line with `kdna.read.model-view/0.2.0` body projection, `--view`,
+  `--view-accept`, `--view full` golden verification, compact `handle_id`
+  expansion in `--session`, and matched authoring entry-shape documentation.
+
+## 0.40.1 (2026-10-14)
+
+- Deliver create-failure method-role guidance siblings from the installed Core
+  method-role table, document honest authoring encodings, and update packaged
+  example version coordinates.
+
+## 0.40.0 (2026-10-13)
+
+- Publish the initial stable native `0.6.0` section CLI coordinate (`create`,
+  `inspect`, `validate`, `read`, `source-open`, `source-pack`) bound to exact
+  `@aikdna/kdna-core` and `@aikdna/kdna-read` companion archives.
+
 ## 0.36.1 (2026-08-04)
 
 - Correct the package README to acknowledge the workspace attachment surface

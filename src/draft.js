@@ -42,12 +42,17 @@
 const { randomUUID } = require('node:crypto');
 
 const FORMAT = 'kdna.draft/1';
+const MIN_LOADER_VERSION_FLOOR = '0.37.11';
 const SLUG = /^[a-z0-9][a-z0-9._-]*$/;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 const INIT_MODES = new Set(['minimal', 'interview', 'works', 'research']);
 const INIT_LANGS = new Set(['en', 'zh']);
 const ASSET_TYPES = new Set(['domain', 'cluster', 'tool', 'sample', 'fixture', 'bundle']);
 const ACTOR_KINDS = new Set(['person', 'organization', 'collective', 'anonymous', 'asset_native', 'agent']);
+const BOUNDARY_EFFECTS = new Set(['exclude', 'limit', 'out_of_domain']);
+const REASON_ROLES = new Set(['support', 'counter', 'qualification', 'calibration']);
+const PROVENANCE_MODES = new Set(['works', 'research', 'interview', 'personal']);
+const HISTORY_COVERAGES = new Set(['complete', 'partial']);
 const ANSWER_KINDS = new Set([
   'determination', 'classification', 'evaluation', 'status', 'diagnosis',
   'estimate', 'prediction', 'applicability', 'ranking', 'selection',
@@ -790,14 +795,95 @@ function validateStringList(out, field, value, itemLabel) {
   });
 }
 
+function hasBoundaryValue(value) {
+  if (isText(value)) return !todo(value);
+  if (isObj(value)) return isText(value.statement) && !todo(value.statement);
+  if (Array.isArray(value)) return value.length > 0 && value.some(item => hasBoundaryValue(item));
+  return false;
+}
+
+function validateDraftBoundaries(out, field, value, need, removeHint) {
+  if (value === undefined || value === null) return;
+  if (typeof value === 'string') {
+    if (!isText(value)) out.push(diag(field, 'invalid_value', `${field} must be non-empty text, {statement, effect?}, an array of those, or null.`, removeHint));
+    else if (todo(value)) out.push(diag(field, 'placeholder_not_replaced', `${field} still holds the scaffold TODO placeholder.`, removeHint));
+    return;
+  }
+  const validateOne = (entry, entryField) => {
+    if (typeof entry === 'string') {
+      if (!isText(entry)) out.push(diag(entryField, 'invalid_value', `${entryField} must be non-empty text or {statement, effect?}.`, removeHint));
+      else if (todo(entry)) out.push(diag(entryField, 'placeholder_not_replaced', `${entryField} still holds a TODO placeholder.`, removeHint));
+      return;
+    }
+    if (!isObj(entry)) {
+      out.push(diag(entryField, 'invalid_value', `${entryField} must be a non-empty string or {statement, effect?}.`, 'Use {statement:"...", effect:"limit"|"exclude"|"out_of_domain"}.'));
+      return;
+    }
+    need(`${entryField}.statement`, entry.statement, 'the boundary statement');
+    if (entry.effect !== undefined && (typeof entry.effect !== 'string' || !BOUNDARY_EFFECTS.has(entry.effect))) {
+      out.push(diag(`${entryField}.effect`, 'invalid_value', `${entryField}.effect must be one of: ${[...BOUNDARY_EFFECTS].join(', ')}.`, 'Use "limit", "exclude", or "out_of_domain".'));
+    }
+    const allowedBKeys = ['statement', 'effect'];
+    for (const k of Object.keys(entry)) {
+      if (!allowedBKeys.includes(k)) out.push(diag(`${entryField}.${k}`, 'unknown_field', `Unknown boundary field "${k}".`, `Allowed: ${allowedBKeys.join(', ')}.`));
+    }
+  };
+  if (isObj(value)) {
+    validateOne(value, field);
+    return;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      out.push(diag(field, 'invalid_value', `${field} must be a non-empty array when given as an array.`, removeHint));
+      return;
+    }
+    value.forEach((entry, idx) => validateOne(entry, `${field}[${idx}]`));
+    return;
+  }
+  out.push(diag(field, 'invalid_value', `${field} must be text, {statement, effect?}, an array of those, or null.`, removeHint));
+}
+
+function validateActorRefOrObject(out, field, value, actorIds, need) {
+  if (value === undefined) return;
+  if (typeof value === 'string') {
+    if (!isText(value)) out.push(diag(field, 'invalid_value', `${field} must be an actor id string or {id?, name, kind?, statement?}.`, 'Reference an id from actors[] or provide {name, kind?}.'));
+    else if (todo(value)) out.push(diag(field, 'placeholder_not_replaced', `${field} still holds a TODO placeholder.`, 'Reference an actor id or set {name, kind?}.'));
+    else {
+      const bare = value.startsWith('actor:') ? value.slice(6) : value;
+      if (actorIds.size > 0 && !actorIds.has(value) && !actorIds.has(bare)) {
+        out.push(diag(field, 'unknown_reference', `${field} "${value}" does not match any id in actors[].`, `Use one of: ${[...actorIds].join(', ')}, or pass {name, kind?}.`));
+      }
+    }
+  } else if (isObj(value)) {
+    need(`${field}.name`, value.name, `the ${field} name`);
+    if (value.id !== undefined) {
+      if (!isText(value.id)) out.push(diag(`${field}.id`, 'invalid_value', `${field}.id must be a non-empty string.`, 'Use e.g. "author" or omit id.'));
+      else if (todo(value.id)) out.push(diag(`${field}.id`, 'placeholder_not_replaced', `${field}.id still holds a TODO placeholder.`, 'Replace it or omit id.'));
+    }
+    if (value.kind !== undefined && (typeof value.kind !== 'string' || !ACTOR_KINDS.has(value.kind))) {
+      out.push(diag(`${field}.kind`, 'invalid_value', `${field}.kind must be one of: ${[...ACTOR_KINDS].join(', ')}.`, 'Use e.g. "person" or "organization".'));
+    }
+    if (value.statement !== undefined) {
+      if (!isText(value.statement)) out.push(diag(`${field}.statement`, 'invalid_value', `${field}.statement must be a non-empty string.`, 'Write an attribution statement or omit statement.'));
+      else if (todo(value.statement)) out.push(diag(`${field}.statement`, 'placeholder_not_replaced', `${field}.statement still holds a TODO placeholder.`, 'Replace it or omit statement.'));
+    }
+    const allowedKeys = ['id', 'name', 'kind', 'statement'];
+    for (const k of Object.keys(value)) {
+      if (!allowedKeys.includes(k)) out.push(diag(`${field}.${k}`, 'unknown_field', `Unknown ${field} field "${k}".`, `Allowed: ${allowedKeys.join(', ')}.`));
+    }
+  } else {
+    out.push(diag(field, 'invalid_value', `${field} must be an actor id string or {id?, name, kind?, statement?}.`, 'Reference an id from actors[] or provide {name, kind?}.'));
+  }
+}
+
 function validateDraftExceptions(out, field, list, boundariesField, boundariesValue, need) {
   if (list === undefined) return;
   if (!Array.isArray(list)) {
     out.push(diag(field, 'invalid_value', `${field} must be an array of exception objects.`, 'Use [{when:"...", then:"waive"}] or [{when:"...", then:"replace_boundary", replace_boundary:"..."}].'));
     return;
   }
-  if (list.length > 0 && (!isText(boundariesValue) || todo(boundariesValue))) {
-    out.push(diag(boundariesField, 'missing_field', `${field} requires a non-empty ${boundariesField} string for those exceptions to qualify.`, `Add a ${boundariesField} statement on this ${boundariesField === 'boundaries' ? 'asset' : 'judgment'}.`));
+  if (list.length > 0 && !hasBoundaryValue(boundariesValue)) {
+    out.push(diag(boundariesField, 'missing_field', `${field} requires a non-empty ${boundariesField} declaration for those exceptions to qualify.`, `Add a ${boundariesField} statement on this ${boundariesField === 'boundaries' ? 'asset' : 'judgment'}.`));
   }
   const allowedExcKeys = ['when', 'statement', 'then', 'replace_boundary'];
   list.forEach((exc, eIdx) => {
@@ -872,13 +958,81 @@ function validateDraft(draft) {
         for (const k of Object.keys(a.license)) if (!allowedLicenseKeys.has(k)) out.push(diag(`asset.license.${k}`, 'unknown_field', `Unknown asset.license field "${k}".`, 'Allowed: identifier, uri.'));
       }
     }
-    const allowedAssetKeys = new Set(['id', 'type', 'title', 'summary', 'language', 'version', 'description', 'keywords', 'license']);
+    if (a.provenance_mode !== undefined) {
+      if (typeof a.provenance_mode !== 'string' || !PROVENANCE_MODES.has(a.provenance_mode)) {
+        out.push(diag('asset.provenance_mode', 'invalid_value', `asset.provenance_mode must be one of: ${[...PROVENANCE_MODES].join(', ')}.`, 'Use "works", "research", "interview", or "personal".'));
+      }
+    }
+    if (a.lineage !== undefined) {
+      if (!Array.isArray(a.lineage)) {
+        out.push(diag('asset.lineage', 'invalid_value', 'asset.lineage must be an array of {source_asset_id, source_version, relationship}.', 'Provide [] or [{source_asset_id:"asset:...", source_version:"1.0.0", relationship:"revised_from"}].'));
+      } else {
+        const allowedLineageKeys = new Set(['source_asset_id', 'source_version', 'relationship']);
+        a.lineage.forEach((lin, lIdx) => {
+          const lp = `asset.lineage[${lIdx}]`;
+          if (!isObj(lin)) { out.push(diag(lp, 'invalid_value', `${lp} must be an object.`, 'Use {source_asset_id, source_version, relationship}.')); return; }
+          need(`${lp}.source_asset_id`, lin.source_asset_id, 'the prior source_asset_id', '"asset:prior"');
+          need(`${lp}.source_version`, lin.source_version, 'the prior source_version', '"1.0.0"');
+          if (typeof lin.relationship === 'string') {
+            need(`${lp}.relationship`, lin.relationship, 'a lineage relationship term', '"revised_from"');
+          } else if (isObj(lin.relationship)) {
+            need(`${lp}.relationship.term`, lin.relationship.term, 'a lineage relationship term', '"revised_from"');
+          } else {
+            out.push(diag(`${lp}.relationship`, 'invalid_value', `${lp}.relationship must be a non-empty term string or {term}.`, 'Use e.g. "revised_from" or {term:"revised_from"}.'));
+          }
+          for (const k of Object.keys(lin)) if (!allowedLineageKeys.has(k)) out.push(diag(`${lp}.${k}`, 'unknown_field', `Unknown lineage field "${k}".`, 'Allowed: source_asset_id, source_version, relationship.'));
+        });
+      }
+    }
+    if (a.history !== undefined) {
+      if (!isObj(a.history)) {
+        out.push(diag('asset.history', 'invalid_value', 'asset.history must be {coverage?, statement?, entries?}.', 'Provide history metadata or omit asset.history.'));
+      } else {
+        if (a.history.coverage !== undefined && (typeof a.history.coverage !== 'string' || !HISTORY_COVERAGES.has(a.history.coverage))) {
+          out.push(diag('asset.history.coverage', 'invalid_value', 'asset.history.coverage must be "complete" or "partial".', 'Set coverage to "complete" or "partial".'));
+        }
+        if (a.history.statement !== undefined) {
+          if (!isText(a.history.statement)) out.push(diag('asset.history.statement', 'invalid_value', 'asset.history.statement must be a non-empty string.', 'Write a history summary statement or omit it.'));
+          else if (todo(a.history.statement)) out.push(diag('asset.history.statement', 'placeholder_not_replaced', 'asset.history.statement still holds a TODO placeholder.', 'Replace it with a history summary.'));
+        }
+        if (a.history.entries !== undefined) {
+          if (!Array.isArray(a.history.entries)) {
+            out.push(diag('asset.history.entries', 'invalid_value', 'asset.history.entries must be an array of revision entries.', 'Use [{version:"1.0.0", summary:"..."}].'));
+          } else {
+            const allowedEntryKeys = new Set(['id', 'version', 'judgment_version', 'at', 'summary', 'affected_refs', 'actor_refs', 'previous']);
+            a.history.entries.forEach((entry, eIdx) => {
+              const ep = `asset.history.entries[${eIdx}]`;
+              if (!isObj(entry)) { out.push(diag(ep, 'invalid_value', `${ep} must be an object.`, 'Use {version, summary}.')); return; }
+              need(`${ep}.version`, entry.version, 'the revision version', '"1.0.0"');
+              need(`${ep}.summary`, entry.summary, 'a summary of what changed');
+              if (entry.id !== undefined && !isText(entry.id)) out.push(diag(`${ep}.id`, 'invalid_value', `${ep}.id must be a non-empty string.`, 'Provide a revision id or omit id.'));
+              if (entry.judgment_version !== undefined && !isText(entry.judgment_version)) out.push(diag(`${ep}.judgment_version`, 'invalid_value', `${ep}.judgment_version must be a non-empty version string.`, 'Provide a version string or omit judgment_version.'));
+              if (entry.at !== undefined && !(typeof entry.at === 'string' && ISO.test(entry.at))) out.push(diag(`${ep}.at`, 'invalid_value', `${ep}.at must be an ISO-8601 UTC timestamp.`, 'Use e.g. "2026-01-01T00:00:00Z".'));
+              if (entry.affected_refs !== undefined) {
+                if (!Array.isArray(entry.affected_refs) || !entry.affected_refs.length || entry.affected_refs.some(r => !(isText(r) || (isObj(r) && isText(r.kind) && isText(r.id))))) {
+                  out.push(diag(`${ep}.affected_refs`, 'invalid_value', `${ep}.affected_refs must be a non-empty array of judgment ids or {kind, id} refs.`, 'Provide judgment ids or omit affected_refs to default to the asset.'));
+                }
+              }
+              if (entry.actor_refs !== undefined && (!Array.isArray(entry.actor_refs) || entry.actor_refs.some(r => !isText(r)))) {
+                out.push(diag(`${ep}.actor_refs`, 'invalid_value', `${ep}.actor_refs must be an array of actor id strings.`, 'Provide actor ids or omit actor_refs.'));
+              }
+              if (entry.previous !== undefined && !(isText(entry.previous) || (isObj(entry.previous) && entry.previous.kind === 'revision' && isText(entry.previous.id)))) {
+                out.push(diag(`${ep}.previous`, 'invalid_value', `${ep}.previous must be a prior revision id string or {kind:"revision", id}.`, 'Use a prior revision id or omit previous.'));
+              }
+              for (const k of Object.keys(entry)) if (!allowedEntryKeys.has(k)) out.push(diag(`${ep}.${k}`, 'unknown_field', `Unknown history entry field "${k}".`, `Allowed: ${[...allowedEntryKeys].join(', ')}.`));
+            });
+          }
+        }
+        const allowedHistoryKeys = new Set(['coverage', 'statement', 'entries']);
+        for (const k of Object.keys(a.history)) if (!allowedHistoryKeys.has(k)) out.push(diag(`asset.history.${k}`, 'unknown_field', `Unknown asset.history field "${k}".`, 'Allowed: coverage, statement, entries.'));
+      }
+    }
+    const allowedAssetKeys = new Set(['id', 'type', 'title', 'summary', 'language', 'version', 'description', 'keywords', 'license', 'lineage', 'history', 'provenance_mode']);
     for (const k of Object.keys(a)) if (!allowedAssetKeys.has(k)) out.push(diag(`asset.${k}`, 'unknown_field', `Unknown asset field "${k}".`, `Allowed: ${[...allowedAssetKeys].join(', ')}.`));
   }
   need('scope', draft.scope, 'a scope sentence');
   need('highest_question', draft.highest_question, 'the question this asset answers');
-  if (draft.boundaries !== undefined && draft.boundaries !== null && !isText(draft.boundaries)) out.push(diag('boundaries', 'invalid_value', 'boundaries must be text or null.', 'Write the limits as one sentence, or set null.'));
-  else if (todo(draft.boundaries)) out.push(diag('boundaries', 'placeholder_not_replaced', 'boundaries still holds the scaffold TODO placeholder.', 'Replace it with the limits, or set null.'));
+  validateDraftBoundaries(out, 'boundaries', draft.boundaries, need, 'Write the limits as one sentence, {statement, effect?}, an array of those, or set null.');
   validateDraftExceptions(out, 'exceptions', draft.exceptions, 'boundaries', draft.boundaries, need);
   validateStringList(out, 'misuse', draft.misuse, 'foreseeable misuse warning');
   validateStringList(out, 'worldview', draft.worldview, 'shared worldview premise');
@@ -893,37 +1047,8 @@ function validateDraft(draft) {
     }
     if (isText(x.id)) { if (actorIds.has(x.id)) out.push(diag(`actors[${i}].id`, 'duplicate_id', `Duplicate actor id "${x.id}".`, 'Actor ids must be unique.')); actorIds.add(x.id); }
   });
-  if (draft.creator !== undefined) {
-    if (typeof draft.creator === 'string') {
-      if (!isText(draft.creator)) out.push(diag('creator', 'invalid_value', 'creator must be an actor id string or {id?, name, kind?, statement?}.', 'Reference an id from actors[] or provide {name, kind?}.'));
-      else if (todo(draft.creator)) out.push(diag('creator', 'placeholder_not_replaced', 'creator still holds a TODO placeholder.', 'Reference an actor id or set {name, kind?}.'));
-      else {
-        const bare = draft.creator.startsWith('actor:') ? draft.creator.slice(6) : draft.creator;
-        if (actorIds.size > 0 && !actorIds.has(draft.creator) && !actorIds.has(bare)) {
-          out.push(diag('creator', 'unknown_reference', `creator "${draft.creator}" does not match any id in actors[].`, `Use one of: ${[...actorIds].join(', ')}, or pass {name, kind?}.`));
-        }
-      }
-    } else if (isObj(draft.creator)) {
-      need('creator.name', draft.creator.name, 'the creator name');
-      if (draft.creator.id !== undefined) {
-        if (!isText(draft.creator.id)) out.push(diag('creator.id', 'invalid_value', 'creator.id must be a non-empty string.', 'Use e.g. "author" or omit id.'));
-        else if (todo(draft.creator.id)) out.push(diag('creator.id', 'placeholder_not_replaced', 'creator.id still holds a TODO placeholder.', 'Replace it or omit id.'));
-      }
-      if (draft.creator.kind !== undefined && (typeof draft.creator.kind !== 'string' || !ACTOR_KINDS.has(draft.creator.kind))) {
-        out.push(diag('creator.kind', 'invalid_value', `creator.kind must be one of: ${[...ACTOR_KINDS].join(', ')}.`, 'Use e.g. "person" or "organization".'));
-      }
-      if (draft.creator.statement !== undefined) {
-        if (!isText(draft.creator.statement)) out.push(diag('creator.statement', 'invalid_value', 'creator.statement must be a non-empty string.', 'Write an attribution statement or omit statement.'));
-        else if (todo(draft.creator.statement)) out.push(diag('creator.statement', 'placeholder_not_replaced', 'creator.statement still holds a TODO placeholder.', 'Replace it or omit statement.'));
-      }
-      const allowedCreatorKeys = ['id', 'name', 'kind', 'statement'];
-      for (const k of Object.keys(draft.creator)) {
-        if (!allowedCreatorKeys.includes(k)) out.push(diag(`creator.${k}`, 'unknown_field', `Unknown creator field "${k}".`, `Allowed: ${allowedCreatorKeys.join(', ')}.`));
-      }
-    } else {
-      out.push(diag('creator', 'invalid_value', 'creator must be an actor id string or {id?, name, kind?, statement?}.', 'Reference an id from actors[] or provide {name, kind?}.'));
-    }
-  }
+  validateActorRefOrObject(out, 'creator', draft.creator, actorIds, need);
+  validateActorRefOrObject(out, 'rights_holder', draft.rights_holder, actorIds, need);
   const sourceIds = new Set();
   if (draft.sources !== undefined) {
     if (!Array.isArray(draft.sources)) {
@@ -995,8 +1120,7 @@ function validateDraft(draft) {
         }
       }
       need(`${p}.applies_when`, j.applies_when, 'when this judgment applies');
-      if (j.boundaries !== undefined && j.boundaries !== null && !isText(j.boundaries)) out.push(diag(`${p}.boundaries`, 'invalid_value', 'boundaries must be text or null.', 'Write one sentence, or remove the field.'));
-      else if (todo(j.boundaries)) out.push(diag(`${p}.boundaries`, 'placeholder_not_replaced', 'boundaries still holds the scaffold TODO placeholder.', 'Replace it, or remove the field.'));
+      validateDraftBoundaries(out, `${p}.boundaries`, j.boundaries, need, 'Write one sentence, {statement, effect?}, an array of those, or remove the field.');
       validateDraftExceptions(out, `${p}.exceptions`, j.exceptions, `${p}.boundaries`, j.boundaries, need);
       validateStringList(out, `${p}.misuse`, j.misuse, 'foreseeable misuse warning');
       if (j.answer_kind !== undefined) {
@@ -1068,8 +1192,28 @@ function validateDraft(draft) {
         }
       }
       if (j.reasons !== undefined) {
-        if (!Array.isArray(j.reasons) || j.reasons.some(r => !isText(r))) out.push(diag(`${p}.reasons`, 'invalid_value', `${p}.reasons must be an array of non-empty strings.`, 'Provide ["authored rationale"] or omit reasons.'));
-        else j.reasons.forEach((r, rIdx) => { if (todo(r)) out.push(diag(`${p}.reasons[${rIdx}]`, 'placeholder_not_replaced', `${p}.reasons[${rIdx}] still holds a TODO placeholder.`, 'Replace it with an authored rationale or omit reasons.')); });
+        if (!Array.isArray(j.reasons)) {
+          out.push(diag(`${p}.reasons`, 'invalid_value', `${p}.reasons must be an array of non-empty strings or {statement, role?} objects.`, 'Provide ["authored rationale"] or [{statement:"...", role:"support"|"counter"|"qualification"|"calibration"}] or omit reasons.'));
+        } else {
+          const allowedReasonKeys = ['statement', 'role'];
+          j.reasons.forEach((r, rIdx) => {
+            const rp = `${p}.reasons[${rIdx}]`;
+            if (typeof r === 'string') {
+              if (!isText(r)) out.push(diag(rp, 'invalid_value', `${rp} must be a non-empty string or {statement, role?}.`, 'Provide an authored rationale or omit reasons.'));
+              else if (todo(r)) out.push(diag(rp, 'placeholder_not_replaced', `${rp} still holds a TODO placeholder.`, 'Replace it with an authored rationale or omit reasons.'));
+            } else if (isObj(r)) {
+              need(`${rp}.statement`, r.statement, 'the rationale statement');
+              if (r.role !== undefined && (typeof r.role !== 'string' || !REASON_ROLES.has(r.role))) {
+                out.push(diag(`${rp}.role`, 'invalid_value', `${rp}.role must be one of: ${[...REASON_ROLES].join(', ')}.`, 'Use "support", "counter", "qualification", or "calibration".'));
+              }
+              for (const k of Object.keys(r)) {
+                if (!allowedReasonKeys.includes(k)) out.push(diag(`${rp}.${k}`, 'unknown_field', `Unknown reason field "${k}".`, `Allowed: ${allowedReasonKeys.join(', ')}.`));
+              }
+            } else {
+              out.push(diag(rp, 'invalid_value', `${rp} must be a non-empty string or {statement, role?}.`, 'Provide a rationale string or {statement, role?}.'));
+            }
+          });
+        }
       }
       if (j.source_refs !== undefined) {
         if (!Array.isArray(j.source_refs) || j.source_refs.some(sr => !isText(sr))) {
@@ -1186,7 +1330,7 @@ function validateDraft(draft) {
   }
   if (draft.timestamp !== undefined && !(typeof draft.timestamp === 'string' && ISO.test(draft.timestamp))) out.push(diag('timestamp', 'invalid_value', 'timestamp must be an ISO-8601 UTC string.', 'Use e.g. "2026-01-01T00:00:00Z".'));
   const knownList = [
-    'format', 'asset', 'scope', 'actors', 'creator', 'highest_question', 'boundaries',
+    'format', 'asset', 'scope', 'actors', 'creator', 'rights_holder', 'highest_question', 'boundaries',
     'exceptions', 'misuse', 'worldview', 'value_order', 'sources', 'sections',
     'relationships', 'judgments', 'timestamp',
   ];
@@ -1197,9 +1341,29 @@ function validateDraft(draft) {
 
 const provided = text => (isText(text) && !todo(text) ? { state: 'provided', value: text } : { state: 'none', value: null });
 // A boundary declaration is a list of complete Boundary objects, not text.
-const boundary = (text, id, declaredBy, appliesTo, exceptionRefs = []) => (isText(text) && !todo(text)
-  ? { state: 'provided', value: [{ id, effect: 'limit', statement: text, declared_by: declaredBy, applies_to: appliesTo, exception_refs: exceptionRefs }] }
-  : { state: 'none', value: null });
+function boundary(input, id, declaredBy, appliesTo, exceptionRefs = []) {
+  if (input === undefined || input === null) return { state: 'none', value: null };
+  const rawList = Array.isArray(input) ? input : [input];
+  const entries = [];
+  rawList.forEach((item, idx) => {
+    const stmt = typeof item === 'string' ? item : (isObj(item) ? item.statement : null);
+    if (!isText(stmt) || todo(stmt)) return;
+    const eff = isObj(item) && isText(item.effect) ? item.effect : 'limit';
+    entries.push({
+      id: idx === 0 ? id : `${id}:${idx + 1}`,
+      effect: eff,
+      statement: stmt,
+      declared_by: declaredBy,
+      applies_to: appliesTo,
+      exception_refs: idx === 0 ? exceptionRefs : [],
+    });
+  });
+  return entries.length ? { state: 'provided', value: entries } : { state: 'none', value: null };
+}
+function deriveMinLoaderVersion() {
+  // Draft compilation emits Core 0.37.11 canonical ASCII method_roles and optional name fields.
+  return MIN_LOADER_VERSION_FLOOR;
+}
 const nowZ = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 
 function compileExceptionList({
@@ -1336,24 +1500,29 @@ function compileDraft(draft) {
   const actors = draft.actors.map(x => ({ id: `actor:${x.id}`, kind: x.kind || 'person', name: x.name }));
   const actorIds = actors.map(x => x.id);
 
-  // Resolve creator & attribution statement (ensuring creator actor exists in payload.actors)
-  let creatorActor = actors[0];
-  let creatorCustomStatement = null;
-  if (typeof draft.creator === 'string') {
-    const bare = draft.creator.startsWith('actor:') ? draft.creator.slice(6) : draft.creator;
-    creatorActor = actors.find(x => x.id === draft.creator || x.id === `actor:${bare}`) ?? actors[0];
-  } else if (isObj(draft.creator)) {
-    const rawId = isText(draft.creator.id) ? draft.creator.id : 'creator';
-    const fullId = rawId.startsWith('actor:') ? rawId : `actor:${rawId}`;
-    const existing = actors.find(x => x.id === fullId);
-    if (existing) {
-      creatorActor = { id: existing.id, kind: draft.creator.kind || existing.kind, name: draft.creator.name || existing.name };
-    } else {
-      creatorActor = { id: fullId, kind: draft.creator.kind || 'person', name: draft.creator.name };
-      actors.push(creatorActor);
+  const resolveAttributedActor = (spec, fallbackId) => {
+    let actor = null;
+    let customStatement = null;
+    if (typeof spec === 'string') {
+      const bare = spec.startsWith('actor:') ? spec.slice(6) : spec;
+      actor = actors.find(x => x.id === spec || x.id === `actor:${bare}`) ?? actors[0];
+    } else if (isObj(spec)) {
+      const rawId = isText(spec.id) ? spec.id : fallbackId;
+      const fullId = rawId.startsWith('actor:') ? rawId : `actor:${rawId}`;
+      const existing = actors.find(x => x.id === fullId);
+      if (existing) {
+        actor = { id: existing.id, kind: spec.kind || existing.kind, name: spec.name || existing.name };
+      } else {
+        actor = { id: fullId, kind: spec.kind || 'person', name: spec.name };
+        actors.push(actor);
+      }
+      if (isText(spec.statement)) customStatement = spec.statement;
     }
-    if (isText(draft.creator.statement)) creatorCustomStatement = draft.creator.statement;
-  }
+    return { actor, customStatement };
+  };
+  const resolvedCreator = resolveAttributedActor(draft.creator, 'creator');
+  const creatorActor = resolvedCreator.actor ?? actors[0];
+  const creatorCustomStatement = resolvedCreator.customStatement;
   const hasSources = Array.isArray(draft.sources) && draft.sources.length > 0;
   const creatorStatement = creatorCustomStatement ?? (hasSources
     ? (isChineseAsset
@@ -1362,6 +1531,16 @@ function compileDraft(draft) {
     : (isChineseAsset
         ? `${creatorActor.name}创建并提出本判断资产中的主张与边界。`
         : `${creatorActor.name} authored the judgments and boundaries declared in this asset.`));
+  const attributionEntries = [{ role: 'creator', actor_ids: [creatorActor.id], statement: creatorStatement }];
+  if (draft.rights_holder !== undefined) {
+    const resolvedRh = resolveAttributedActor(draft.rights_holder, 'rights-holder');
+    if (resolvedRh.actor) {
+      const rhStatement = resolvedRh.customStatement ?? (isChineseAsset
+        ? `${resolvedRh.actor.name}为本判断资产声明的权利归属主体。`
+        : `${resolvedRh.actor.name} is declared as the rights holder for this judgment asset.`);
+      attributionEntries.push({ role: 'rights_holder', actor_ids: [resolvedRh.actor.id], statement: rhStatement });
+    }
+  }
 
   const conditions = [];
   const reasons = [];
@@ -1394,13 +1573,15 @@ function compileDraft(draft) {
       : null;
     const reasonRefs = [];
     if (Array.isArray(j.reasons)) {
-      j.reasons.forEach((rText, idx) => {
+      j.reasons.forEach((rItem, idx) => {
+        const rText = typeof rItem === 'string' ? rItem : (isObj(rItem) ? rItem.statement : null);
         if (!isText(rText)) return;
+        const rRole = isObj(rItem) && isText(rItem.role) ? rItem.role : 'support';
         const rid = `reason:${j.id}:${idx + 1}`;
         reasonRefs.push(rid);
         reasons.push({
           id: rid,
-          role: 'support',
+          role: rRole,
           judgment_ref: j.id,
           statement: rText,
           component_refs: components.length ? [components[0].id] : [],
@@ -1420,11 +1601,12 @@ function compileDraft(draft) {
     }
     if (isObj(j.example)) {
       const ex = j.example;
+      const inputPrefix = isChineseAsset ? '输入：' : 'Input: ';
       examples.push({
         id: `example:${j.id}`,
         title: ex.summary,
         kind: 'illustrative',
-        context: isText(ex.input) ? `${ex.context}\nInput: ${ex.input}` : ex.context,
+        context: isText(ex.input) ? `${ex.context}\n${inputPrefix}${ex.input}` : ex.context,
         input_refs: [],
         adopted_judgments: [{ kind: 'local', judgment_id: j.id }],
         application: ex.application,
@@ -1614,6 +1796,45 @@ function compileDraft(draft) {
     : 'mixed';
 
   const version = draft.asset.version;
+  const compiledLineage = Array.isArray(draft.asset.lineage)
+    ? draft.asset.lineage.map(lin => ({
+        source_asset_id: lin.source_asset_id,
+        source_version: lin.source_version,
+        relationship: typeof lin.relationship === 'string'
+          ? { term: lin.relationship }
+          : {
+              term: lin.relationship.term,
+              ...(isText(lin.relationship.vocabulary) ? { vocabulary: lin.relationship.vocabulary } : {}),
+            },
+      }))
+    : [];
+  const normalizeActorRef = ref => (ref.startsWith('actor:') ? ref : `actor:${ref}`);
+  const compiledHistory = isObj(draft.asset.history)
+    ? {
+        coverage: draft.asset.history.coverage || 'complete',
+        statement: isText(draft.asset.history.statement)
+          ? draft.asset.history.statement
+          : (Array.isArray(draft.asset.history.entries) && draft.asset.history.entries.length > 0
+              ? (isChineseAsset ? '修订记录。' : 'Revision history.')
+              : (isChineseAsset ? '初始版本。' : 'Initial draft.')),
+        entries: (Array.isArray(draft.asset.history.entries) ? draft.asset.history.entries : []).map((entry, idx) => ({
+          id: isText(entry.id) ? entry.id : `rev:${idx + 1}`,
+          version: entry.version,
+          judgment_version: isText(entry.judgment_version) ? entry.judgment_version : entry.version,
+          at: isText(entry.at) ? entry.at : when,
+          summary: entry.summary,
+          affected_refs: Array.isArray(entry.affected_refs) && entry.affected_refs.length > 0
+            ? entry.affected_refs.map(ref => (typeof ref === 'string' ? { kind: 'judgment', id: ref } : ref))
+            : [{ kind: 'asset', id: assetUid }],
+          actor_refs: Array.isArray(entry.actor_refs)
+            ? entry.actor_refs.map(normalizeActorRef)
+            : [creatorActor.id],
+          ...(entry.previous !== undefined
+            ? { previous: typeof entry.previous === 'string' ? { kind: 'revision', id: entry.previous } : entry.previous }
+            : {}),
+        })),
+      }
+    : { coverage: 'complete', statement: isChineseAsset ? '初始版本。' : 'Initial draft.', entries: [] };
   const manifest = {
     asset_id: `asset:${slug}`,
     asset_uid: assetUid,
@@ -1624,13 +1845,13 @@ function compileDraft(draft) {
     ...(Array.isArray(draft.asset.keywords) ? { keywords: [...draft.asset.keywords] } : {}),
     languages: [draft.asset.language],
     creator: { id: creatorActor.id, name: creatorActor.name, kind: creatorActor.kind },
-    lineage: [],
-    history: { coverage: 'complete', statement: isChineseAsset ? '初始版本。' : 'Initial draft.', entries: [] },
+    lineage: compiledLineage,
+    history: compiledHistory,
     version,
     judgment_version: version,
     created_at: when,
     updated_at: when,
-    compatibility: { min_loader_version: '0.36.0', profile: 'kdna.payload.judgment', profile_version: '0.5.1' },
+    compatibility: { min_loader_version: deriveMinLoaderVersion(draft), profile: 'kdna.payload.judgment', profile_version: '0.5.1' },
     runtime: { mandatory_entries: [] },
     ...(isObj(draft.asset.license) ? { license: { identifier: draft.asset.license.identifier, ...(isText(draft.asset.license.uri) ? { uri: draft.asset.license.uri } : {}) } } : {}),
   };
@@ -1643,7 +1864,7 @@ function compileDraft(draft) {
       actors,
       attributions: {
         state: 'provided',
-        value: [{ role: 'creator', actor_ids: [creatorActor.id], statement: creatorStatement }],
+        value: attributionEntries,
       },
       scope: { statement: draft.scope },
       declarations: { highest_question: provided(draft.highest_question), boundaries: boundary(draft.boundaries, assetBoundaryId, actorIds[0], { kind: 'asset' }, assetExc.exceptionRefs) },
@@ -1804,6 +2025,61 @@ function focusDisplayWidth(text) {
   return w;
 }
 
+const COUNT_WORDS = Object.freeze({
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+  eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17,
+  eighteen: 18, nineteen: 19, twenty: 20, thirty: 30, forty: 40, fifty: 50, hundred: 100,
+});
+
+function isVersionAbove100(version) {
+  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(version || '').trim());
+  if (!m) return false;
+  const major = Number(m[1]), minor = Number(m[2]), patch = Number(m[3]);
+  return major > 1 || (major === 1 && (minor > 0 || patch > 0));
+}
+
+function inferAssetIdCount(assetId) {
+  const raw = String(assetId || '').replace(/^asset:/, '').toLowerCase();
+  const tokens = raw.split(/[^a-z0-9]+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (Object.hasOwn(COUNT_WORDS, t)) {
+      // Handle compound words like twenty-five
+      const next = tokens[i + 1];
+      if ((t === 'twenty' || t === 'thirty' || t === 'forty' || t === 'fifty') && next && Object.hasOwn(COUNT_WORDS, next) && COUNT_WORDS[next] < 10) {
+        return { count: COUNT_WORDS[t] + COUNT_WORDS[next], token: `${t}-${next}` };
+      }
+      return { count: COUNT_WORDS[t], token: t };
+    }
+    if (/^\d+$/.test(t)) {
+      const next = tokens[i + 1] || '';
+      if (/^(judgment|judgments|rule|rules|principle|principles|law|laws|thesis|theses|aphorism|aphorisms|lesson|lessons|tenet|tenets)$/.test(next)) {
+        const n = Number(t);
+        if (n >= 1 && n <= 1000) return { count: n, token: `${t}-${next}` };
+      }
+    }
+  }
+  return null;
+}
+
+function pushVersionAndIdDriftAdvisories(advisories, { assetId, version, lineage, judgmentCount, isDraft }) {
+  if (isVersionAbove100(version) && (!Array.isArray(lineage) || lineage.length === 0)) {
+    advisories.push({
+      code: 'missing_lineage_on_revision',
+      path: isDraft ? 'asset.lineage' : '/manifest/lineage',
+      message: `version ${version} is above 1.0.0 but lineage is empty; record prior asset lineage so readers and diff tools can trace version ancestry.`,
+    });
+  }
+  const inferred = inferAssetIdCount(assetId);
+  if (inferred && judgmentCount > 0 && inferred.count !== judgmentCount) {
+    advisories.push({
+      code: 'asset_id_judgment_count_drift',
+      path: isDraft ? 'asset.id' : '/manifest/asset_id',
+      message: `asset_id "${assetId}" suggests ${inferred.count} item(s) ("${inferred.token}") but the asset contains ${judgmentCount} judgment(s); align the slug or document the scope change in history.`,
+    });
+  }
+}
+
 // Structural, MP4-compliant craft advisories. Never computes a numerical score,
 // never evaluates substantive truth/ideology, and never alters validity.
 function computeAdvisories(input, isDraft) {
@@ -1811,12 +2087,20 @@ function computeAdvisories(input, isDraft) {
   if (!isObj(input)) return advisories;
   if (isDraft) {
     const judgments = Array.isArray(input.judgments) ? input.judgments : [];
-    const hasGlobalGuard = isText(input.boundaries);
+    const hasGlobalGuard = hasBoundaryValue(input.boundaries);
     const hasSources = Array.isArray(input.sources) && input.sources.length > 0;
+    const isWorksProvenance = input.asset?.provenance_mode === 'works';
     const assetTitleNorm = isText(input.asset?.title) ? normalizeFocusText(input.asset.title) : '';
     const focusMap = new Map();
     let omittedMethodCount = 0;
     const isSmallTasteDraft = judgments.length <= 5 && judgments.every(j => isObj(j) && (j.answer_kind === 'preference' || j.method === 'feeling' || j.method?.term === 'feeling'));
+    pushVersionAndIdDriftAdvisories(advisories, {
+      assetId: input.asset?.id,
+      version: input.asset?.version,
+      lineage: input.asset?.lineage,
+      judgmentCount: judgments.length,
+      isDraft: true,
+    });
     judgments.forEach((j, i) => {
       if (!isObj(j)) return;
       const p = `judgments[${i}]`;
@@ -1838,7 +2122,7 @@ function computeAdvisories(input, isDraft) {
           }
         }
       }
-      const hasJudgmentBoundary = isText(j.boundaries);
+      const hasJudgmentBoundary = hasBoundaryValue(j.boundaries);
       const hasJudgmentException = Array.isArray(j.exceptions) && j.exceptions.length > 0;
       if (!hasJudgmentBoundary && !hasGlobalGuard) {
         advisories.push({ code: 'unbounded_judgment', path: `${p}.boundaries`, message: 'neither this judgment nor the asset declares boundaries; consider stating where this judgment stops applying so Agents do not over-apply it.' });
@@ -1849,7 +2133,7 @@ function computeAdvisories(input, isDraft) {
       if (isText(j.applies_when) && isCatchAllScope(j.applies_when)) {
         advisories.push({ code: 'overbroad_scope', path: `${p}.applies_when`, message: 'applies_when is very short or catch-all; name concrete task conditions so Agents can filter irrelevant judgments.' });
       }
-      if (hasSources) {
+      if (hasSources && !isWorksProvenance) {
         const mTerm = typeof j.method === 'string' ? j.method : j.method?.term;
         if (mTerm === 'feeling') {
           advisories.push({ code: 'research_provenance_mismatch', path: `${p}.method`, message: 'asset cites research sources[] while this judgment uses method "feeling"; use evidence_analysis or another reasoning method when grounding claims in sources.' });
@@ -1880,6 +2164,13 @@ function computeAdvisories(input, isDraft) {
   }
   const payload = isObj(input.payload) ? input.payload : {};
   const judgments = Array.isArray(payload.judgments) ? payload.judgments : [];
+  pushVersionAndIdDriftAdvisories(advisories, {
+    assetId: input.manifest?.asset_id,
+    version: input.manifest?.version,
+    lineage: input.manifest?.lineage,
+    judgmentCount: judgments.length,
+    isDraft: false,
+  });
   const hasGlobalGuard = isProvidedDeclaration(payload.declarations?.boundaries)
     || (Array.isArray(payload.conditions) && payload.conditions.length > 0)
     || (Array.isArray(payload.exceptions) && payload.exceptions.length > 0);

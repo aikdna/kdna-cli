@@ -1,0 +1,670 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { createNativeSectionByteReadAuthority, admitSectionBytesNode } = require('@aikdna/kdna-core/sections-bytes-node');
+const { admitSectionRequest, inspectWholeSectionSnapshot } = require('@aikdna/kdna-core/sections-node');
+
+const binding = require('../public-contract-binding.json');
+const { compileDraft, validateInput } = require('../src/draft.js');
+const { diffViews, renderDiffHuman } = require('../src/diff.js');
+const { wrap, renderReadHuman, compactReadResult, buildReviewDocument, renderReviewMarkdown, ERROR_CODES } = require('../src/human.js');
+const { readStoredContainer } = require('../src/source-input.js');
+const { checkChangelog, checkSemverBaseMonotonicity } = require('../scripts/check-changelog.cjs');
+
+const CLI = path.join(__dirname, '..', 'src', 'cli.js');
+const runCli = (args, opts = {}) => spawnSync(process.execPath, [CLI, ...args], {
+  encoding: 'utf8',
+  maxBuffer: 1 << 26,
+  ...opts,
+});
+
+async function wholeViewOf(filePath) {
+  const req = admitSectionRequest({ request_id: 'test:view', tuple: binding.tuple, budget_bytes: 100000000, mode: 'whole_asset', selection: null, handle: null });
+  const adm = await admitSectionBytesNode(fs.readFileSync(filePath), req, createNativeSectionByteReadAuthority(() => true));
+  assert.equal(adm.status, 'accepted', JSON.stringify(adm));
+  return inspectWholeSectionSnapshot(adm.snapshot);
+}
+
+function makeRichZhDraft(overrides = {}) {
+  const { asset: assetOverrides, ...restOverrides } = overrides;
+  return {
+    format: 'kdna.draft/1',
+    asset: {
+      id: 'craft-zh-suite',
+      type: 'domain',
+      title: '中文判断渲染与验证套件',
+      summary: '用于端到端验证中文换行、边界、例外、章节与多资产读取。',
+      language: 'zh-CN',
+      version: '1.1.0',
+      provenance_mode: 'works',
+      lineage: [{ source_asset_id: 'asset:craft-zh-suite', source_version: '1.0.0', relationship: 'revised_from' }],
+      history: {
+        coverage: 'complete',
+        statement: '记录 1.1.0 结构修订。',
+        entries: [{ version: '1.1.0', summary: '补充章节导航与条件例外。' }],
+      },
+      ...(assetOverrides || {}),
+    },
+    scope: '适用于复杂中文判断资产的读取、审稿与对比测试。',
+    actors: [{ id: 'author', name: '示例作者', kind: 'person' }],
+    creator: 'author',
+    rights_holder: { id: 'studio', name: '示例出版方', kind: 'organization' },
+    highest_question: '如何在多判断资产中完整保留边界、例外与章节结构？',
+    boundaries: [
+      { statement: '不适用于未完成核对的临时草稿。', effect: 'exclude' },
+      { statement: '紧急安全止血期间需按例外条款降级执行。', effect: 'limit' },
+    ],
+    exceptions: [{
+      when: '核心生产系统发生 P0 级不可用故障且常规审批会扩大损失',
+      statement: 'P0 事故窗口期内改用应急替代边界。',
+      then: 'replace_boundary',
+      replace_boundary: '允许最小范围止血并在二十四小时内补齐复盘与变更确认记录。',
+    }],
+    misuse: ['禁止把局部章节读取当作整份资产的完整结论。'],
+    sources: [{ id: 'src:book1', name: '作者既有专著', identity: '示例作者《系统判断方法论》2025年版' }],
+    sections: [
+      { id: 'sec:core', number: '一', title: '核心原则篇', judgments: ['j:01', 'j:02'] },
+      { id: 'sec:guard', number: '二', title: '边界制衡篇', judgments: ['j:03', 'j:04'] },
+    ],
+    relationships: [
+      { id: 'rel:qual', kind: 'qualify', from: 'j:03', to: 'j:01', statement: '止损边界限定主原则不得无条件推进。' },
+      { id: 'rel:sup', kind: 'support', from: 'j:02', to: 'j:01', statement: '前提拆解支撑主原则的可执行性。' },
+      { id: 'rel:comp', kind: 'complement', from: 'j:04', to: 'j:01', statement: '补充复盘视角以防止长期漂移。' },
+    ],
+    judgments: [
+      {
+        id: 'j:01',
+        focus: '复杂任务交付顺序与用户授权边界的协同原则',
+        statement: '先保核心正确性。再谈局部速度与便利。最后在征得明确确认后调整既定关键交付目标，并确保全过程可核查可回溯且不越过安全与责任底线。',
+        applies_when: '规划和执行多步骤交付任务时。',
+        boundaries: { statement: '涉及已承诺关键结果或安全红线时不得擅自变更。', effect: 'limit' },
+        exceptions: [{
+          when: '继续按原计划执行将导致更严重的不可逆故障或资金损失，且必须立刻止血时',
+          statement: '当原计划将造成更大不可逆损失时，暂停原步骤并改用应急替代限制。',
+          then: 'replace_boundary',
+          replace_boundary: '仅执行最小止血动作，完整保留回滚日志并在恢复后立即向责任人汇报“完整事实与影响”。',
+        }],
+        reasons: [
+          { statement: '缺乏授权确认的目标篡改会直接破坏协作信任。', role: 'support' },
+          { statement: '纯粹为了追求流程完美而拖延紧急止血也会带来更高代价。', role: 'qualification' },
+        ],
+        example: {
+          summary: '紧急止血与承诺边界权衡',
+          context: '团队在上线前发现支付回调幂等缺陷。',
+          input: '业务方催促跳过回归直接发版。',
+          application: '坚持先补幂等键，同时记录风险评估。',
+          result: '避免重复扣款事故并获书面确认。',
+        },
+      },
+      {
+        id: 'j:02',
+        focus: '拆解问题前置条件以支撑主判断落地',
+        statement: '在执行前先列出可验证的前置条件与回滚路径。',
+        applies_when: '准备高风险系统变更前。',
+        boundaries: '低风险只读查询无需重型变更单。',
+      },
+      {
+        id: 'j:03',
+        focus: '止损阈值与强制复核制衡刹车',
+        statement: '一旦触发预设止损阈值必须立即停手并切换人工复核。',
+        applies_when: '执行自动化策略或持续投入资源时。',
+        boundaries: '若立刻停手会造成更大不可逆损害，须先计算安全停点再退出。',
+        misuse: ['不得把止损规则曲解为在无证据情况下随意放弃核心承诺。'],
+      },
+      {
+        id: 'j:04',
+        focus: '事后复盘记录与长期策略校准',
+        statement: '每次触发例外条款后都必须补写复盘条目并回写规则库。',
+        applies_when: '例外处置结束后的四十八小时内。',
+        boundaries: '演练沙箱中的模拟故障不计入正式事故指标。',
+      },
+    ],
+    timestamp: '2026-11-30T00:00:00Z',
+    ...restOverrides,
+  };
+}
+
+test('draft authoring: compiles min_loader_version 0.37.11, lineage/history, rights_holder, boundary effects, reason roles, ZH Input:, default checksums.json, and drift advisories', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-craft-draft-'));
+  try {
+    const draft = makeRichZhDraft();
+    const checked = validateInput(draft);
+    assert.equal(checked.status, 'valid', JSON.stringify(checked));
+    // works provenance mode spares original works author from false research_provenance_mismatch
+    assert.ok(!checked.advisories.some(a => a.code === 'research_provenance_mismatch'), JSON.stringify(checked.advisories));
+    // lineage is present on v1.1.0 so missing_lineage_on_revision does NOT fire
+    assert.ok(!checked.advisories.some(a => a.code === 'missing_lineage_on_revision'));
+
+    const compiled = compileDraft(draft);
+    assert.equal(compiled.manifest.compatibility.min_loader_version, '0.37.11');
+    assert.equal(compiled.manifest.lineage.length, 1);
+    assert.equal(compiled.manifest.lineage[0].source_asset_id, 'asset:craft-zh-suite');
+    assert.equal(compiled.manifest.lineage[0].relationship.term, 'revised_from');
+    assert.equal(compiled.manifest.history.entries.length, 1);
+    assert.equal(compiled.manifest.history.entries[0].version, '1.1.0');
+    assert.ok(compiled.payload.attributions.value.some(a => a.role === 'rights_holder'));
+    assert.equal(compiled.payload.declarations.boundaries.value.length, 2);
+    assert.equal(compiled.payload.declarations.boundaries.value[0].effect, 'exclude');
+    assert.equal(compiled.payload.reasons[1].role, 'qualification');
+    // ZH example uses localized `输入：` rather than English `Input: `
+    assert.match(compiled.payload.examples[0].context, /\n输入：业务方催促跳过回归直接发版。/);
+    assert.doesNotMatch(compiled.payload.examples[0].context, /Input:/);
+
+    const draftPath = path.join(dir, 'rich.draft.json');
+    const assetPath = path.join(dir, 'rich.kdna');
+    fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2));
+
+    // create --draft embeds checksums.json by default -> verified_document_2 & E [matched]
+    const created = runCli(['create', '--draft', draftPath, '--output', assetPath, '--allow-create']);
+    assert.equal(created.status, 0, created.stdout + created.stderr);
+    const createdJson = JSON.parse(created.stdout);
+    assert.equal(createdJson.status, 'saved');
+    assert.equal(createdJson.checksums.status, 'generated');
+
+    // Verify kdna.json inside container has min_loader_version 0.37.11
+    const container = readStoredContainer(fs.readFileSync(assetPath));
+    const manifestEntry = container.entries.find(e => e.name === 'kdna.json');
+    assert.ok(manifestEntry);
+    const manifestBytes = manifestEntry.local.subarray(30 + Buffer.byteLength('kdna.json'));
+    const manifestInArchive = JSON.parse(manifestBytes.toString('utf8'));
+    assert.equal(manifestInArchive.compatibility.min_loader_version, '0.37.11');
+    assert.equal(manifestInArchive.lineage.length, 1);
+
+    const inspected = JSON.parse(runCli(['inspect', assetPath, '--json']).stdout);
+    assert.equal(inspected.verification.checksum_integrity.status, 'verified_document_2');
+    assert.equal(inspected.digests.E.comparison.state, 'matched');
+
+    // Advisories: version > 1.0.0 with empty lineage + ID count drift (`*-eight-*` with 4 judgments)
+    const driftDraft = makeRichZhDraft({
+      asset: { id: 'sample-eight-judgments', version: '1.1.0', lineage: [] },
+    });
+    const driftCheck = validateInput(driftDraft);
+    assert.equal(driftCheck.status, 'valid');
+    const driftCodes = new Set(driftCheck.advisories.map(a => a.code));
+    assert.ok(driftCodes.has('missing_lineage_on_revision'), JSON.stringify(driftCheck.advisories));
+    assert.ok(driftCodes.has('asset_id_judgment_count_drift'), JSON.stringify(driftCheck.advisories));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('human rendering & review: CJK wrap, --no-wrap, closure notes & Qualified by:, deferred examples, sections in catalog/read/review, and ZH review craft', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-craft-render-'));
+  try {
+    const draftPath = path.join(dir, 'zh.draft.json');
+    const assetPath = path.join(dir, 'zh.kdna');
+    fs.writeFileSync(draftPath, JSON.stringify(makeRichZhDraft(), null, 2));
+    assert.equal(runCli(['create', '--draft', draftPath, '--output', assetPath, '--allow-create']).status, 0);
+
+    // 1. CJK wrapping: zero split field tags and zero orphan punctuation lines
+    const wrapped = wrap(
+      '这是一段包含字段标签的中文测试文本：触发条件：当且仅当关键核心系统出现重大故障需要立即采取应急措施时，替代限制：仅执行最小化止血并记录“完整审计追踪”。',
+      '    ',
+      60,
+    );
+    assert.doesNotMatch(wrapped, /触发条\n|触发\n条件|替代限\n|替代\n限制/, 'CJK field tags must never split across lines:\n' + wrapped);
+    for (const line of wrapped.split('\n')) {
+      assert.doesNotMatch(line, /^\s*["'”’）)\]}.,;:!?。，！？]+$/, 'No orphan punctuation line:\n' + wrapped);
+    }
+    const unwrapped = wrap('a '.repeat(80), '  ', 40, { noWrap: true });
+    assert.equal(unwrapped.split('\n').length, 1);
+
+    // 2. catalog --format human shows title · v1.1.0 · 4 judgments (asset_id), Highest question, sections, deferred examples
+    const catRun = runCli(['read', assetPath, '--mode', 'catalog', '--allow-read', '--format', 'human']);
+    assert.equal(catRun.status, 0, catRun.stdout + catRun.stderr);
+    assert.match(catRun.stdout, /Asset: 中文判断渲染与验证套件 · v1\.1\.0 · 4 judgments \(asset:craft-zh-suite\)/);
+    assert.match(catRun.stdout, /Highest question: 如何在多判断资产中完整保留边界、例外与章节结构？/);
+    assert.match(catRun.stdout, /\[一\] 核心原则篇/);
+    assert.match(catRun.stdout, /\[二\] 边界制衡篇/);
+    assert.match(catRun.stdout, /Deferred examples \(1\)/);
+
+    // 3. exact_selection --format human: dedicated indented exception lines, Qualified by:, closure reduced note, sections, deferred hint, --no-wrap
+    const selRun = runCli(['read', assetPath, '--mode', 'exact_selection', '--judgment-id', 'j:01', '--allow-read', '--format', 'human']);
+    assert.equal(selRun.status, 0, selRun.stdout + selRun.stderr);
+    assert.match(selRun.stdout, /Section \[一\] 核心原则篇/);
+    assert.match(selRun.stdout, /^\s+触发条件：/m);
+    assert.match(selRun.stdout, /^\s+替代限制：/m);
+    assert.doesNotMatch(selRun.stdout, /触发条\n|替代限\n/);
+    assert.match(selRun.stdout, /Qualified by: j:03/);
+    assert.match(selRun.stdout, /Related judgment \(closure\) j:03/);
+    // On read@0.13.5, closure peer j:03 is reduced -> explicit reduced-boundaries notice MUST appear
+    assert.match(selRun.stdout, /\[Note: closure boundaries\/exceptions reduced/);
+    // Deferred example on j:01 is surfaced with expand hint in --format human
+    assert.match(selRun.stdout, /Deferred examples \(1\): example:j:01/);
+    assert.match(selRun.stdout, /--session with expand mode/);
+
+    const noWrapRun = runCli(['read', assetPath, '--mode', 'exact_selection', '--judgment-id', 'j:01', '--allow-read', '--format', 'human', '--no-wrap']);
+    assert.equal(noWrapRun.status, 0, noWrapRun.stdout);
+    assert.ok(noWrapRun.stdout.split('\n').some(l => l.includes('仅执行最小止血动作，完整保留回滚日志并在恢复后立即向责任人汇报“完整事实与影响”。')));
+
+    // 4. --compact preserves reduced state & handle_id on closure judgments and surfaces canonical deferred_summary
+    const compactSel1Run = runCli(['read', assetPath, '--mode', 'exact_selection', '--judgment-id', 'j:01', '--allow-read', '--compact']);
+    assert.equal(compactSel1Run.status, 0, compactSel1Run.stdout + compactSel1Run.stderr);
+    const compactSel1 = JSON.parse(compactSel1Run.stdout);
+    assert.ok(compactSel1.deferred_summary, 'compact read should surface deferred_summary when examples exist');
+    assert.equal(compactSel1.deferred_summary.total, 1);
+    assert.equal(compactSel1.deferred_summary.counts_by_kind.example, 1);
+    assert.equal(compactSel1.deferred_summary.items[0].id, 'example:j:01');
+    assert.equal(compactSel1.deferred_summary.items[0].kind, 'example');
+    assert.equal(typeof compactSel1.deferred_summary.items[0].handle_id, 'string');
+    const closurePeer = compactSel1.related_judgments?.find(j => j.id === 'j:03');
+    assert.ok(closurePeer, 'j:03 must be in related_judgments');
+    assert.equal(closurePeer.state, 'reduced');
+    assert.equal(typeof closurePeer.handle_id, 'string');
+
+    // Forward-compat check: read@0.13.6 deferred_summary, catalog_overview, & preserved closure boundaries render cleanly
+    const futureBody = {
+      view_contract: 'kdna.read.model-view/0.2.0',
+      view: 'body',
+      status: 'ready',
+      fingerprint: { asset: { asset_id: 'asset:future', asset_version: '1.0.0', display_name: 'Future Asset' }, request_id: 'r:1' },
+      content: {
+        selected: { judgment_ids: ['j:a'] },
+        closure: [
+          { id: 'n1', role: 'judgment', value: { id: 'j:a', focus: 'Main', core_expression: { statement: 'Do A.' } } },
+          {
+            id: 'n2', role: 'judgment', state: 'reduced', handle_id: 'h:2',
+            value: {
+              id: 'j:b', focus: 'Brake', core_expression: { statement: 'Stop when X.' },
+              scope: { statement: 'Always check X.' },
+              boundaries: { state: 'provided', value: [{ id: 'b:2', effect: 'limit', statement: 'Never cross red line X.' }] },
+              misuse: { state: 'provided', value: [{ id: 'm:2', statement: 'Do not bypass X.' }] },
+            },
+          },
+        ],
+        relationships: [{ id: 'r:1', kind: { term: 'qualify' }, participants: [{ role: { term: 'qualifier' }, judgment_ref: 'j:b' }, { role: { term: 'qualified' }, judgment_ref: 'j:a' }], statement: 'B brakes A.' }],
+        deferred_summary: {
+          total: 3,
+          counts_by_kind: { example: 2, revision: 1 },
+          items: [
+            { id: 'example:j:a', kind: 'example', display_name: 'Case 1', owner_judgment_id: 'j:a', handle_id: 'h:ex1' },
+            { id: 'rev:1', kind: 'revision', display_name: 'v1.0.0', handle_id: 'h:rev1' },
+          ],
+        },
+      },
+    };
+    const futureHuman = renderReadHuman(futureBody);
+    assert.match(futureHuman, /Never cross red line X\./);
+    assert.match(futureHuman, /Do not bypass X\./);
+    assert.match(futureHuman, /Qualified by: j:b \(Brake\)/);
+    assert.match(futureHuman, /Deferred examples \(2\): example:j:a \(Case 1\) \[h:ex1\], \+1 more \(\+1 other deferred item\)/);
+    assert.doesNotMatch(futureHuman, /closure boundaries\/exceptions reduced/);
+
+    const futureCatalog = {
+      view_contract: 'kdna.read.model-view/0.2.0',
+      view: 'body',
+      status: 'catalog_only',
+      fingerprint: { asset: { asset_id: 'asset:future-cat', asset_version: '2.0.0' }, request_id: 'r:cat' },
+      content: {
+        catalog: [
+          { judgment_id: 'j:a', focus: 'Main focus' },
+          { judgment_id: 'j:b', focus: 'Brake focus' },
+        ],
+        catalog_overview: {
+          title: 'Future Catalog Title',
+          display_name: 'Future Catalog Display',
+          version: '2.0.0',
+          highest_question: 'How should future catalogs orient readers?',
+          sections: [{ id: 'sec:1', number: 'I', title: 'Foundations', range: 'j:a..j:b', judgment_ids: ['j:a', 'j:b'] }],
+          deferred_counts: { total: 4, examples: 3, revisions: 1 },
+        },
+      },
+    };
+    const futureCatHuman = renderReadHuman(futureCatalog);
+    assert.match(futureCatHuman, /Asset: Future Catalog Display · v2\.0\.0 · 2 judgments \(asset:future-cat\)/);
+    assert.match(futureCatHuman, /Highest question: How should future catalogs orient readers\?/);
+    assert.match(futureCatHuman, /\[I\] Foundations \(j:a\.\.j:b\)/);
+    assert.match(futureCatHuman, /Deferred examples \(3\) \(\+1 revision\)/);
+    const futureCatCompact = compactReadResult(futureCatalog);
+    assert.equal(futureCatCompact.asset.title, 'Future Catalog Display');
+    assert.equal(futureCatCompact.highest_question, 'How should future catalogs orient readers?');
+    assert.equal(futureCatCompact.sections.length, 1);
+    assert.deepEqual(futureCatCompact.deferred_counts, { total: 4, examples: 3, revisions: 1 });
+
+    // 5. kdna review renders exact reading-sections headings, ZH localized tags, indented multiline example, smart ~120-char summary
+    const revOut = runCli(['review', assetPath, '--allow-read']);
+    assert.equal(revOut.status, 0, revOut.stdout + revOut.stderr);
+    const md = revOut.stdout;
+    assert.match(md, /### 一\. 核心原则篇/);
+    assert.match(md, /### 二\. 边界制衡篇/);
+    assert.match(md, /- \[排除\] 不适用于未完成核对的临时草稿。/);
+    assert.match(md, /  - \[支持\] 缺乏授权确认的目标篡改会直接破坏协作信任。/);
+    assert.match(md, /  - \[限定\] 纯粹为了追求流程完美而拖延紧急止血也会带来更高代价。/);
+    assert.doesNotMatch(md, /  - \[support\] |  - \[limit\] /);
+    // Multiline example has clean nested indentation (no flush-left `Input:` or `输入：` breaking list)
+    assert.match(md, /  - \*\*紧急止血与承诺边界权衡\*\* 团队在上线前发现支付回调幂等缺陷。\n    输入：业务方催促跳过回归直接发版。/);
+    assert.doesNotMatch(md, /^Input:/m);
+    assert.doesNotMatch(md, /^输入：/m);
+    // Smart ZH table summary keeps multiple short sentences within ~120 chars instead of stopping at `先保核心正确性。`
+    assert.match(md, /先保核心正确性。再谈局部速度与便利。/);
+
+    // 6. Singular `1 judgment` grammar check
+    const singleDraft = makeRichZhDraft({
+      asset: { id: 'single-en', title: 'Single Judgment', summary: 'One judgment asset.', language: 'en', version: '1.0.0', lineage: [], history: { coverage: 'complete', statement: 'Init', entries: [] } },
+      sections: undefined,
+      relationships: [],
+      judgments: [{ id: 'j:only', focus: 'One single judgment focus question', statement: 'Keep singular grammar clean.', applies_when: 'Testing singular counts.', boundaries: 'Applies to count 1.' }],
+    });
+    const singleDraftPath = path.join(dir, 'single.draft.json');
+    const singleAssetPath = path.join(dir, 'single.kdna');
+    const singleRevPath = path.join(dir, 'SINGLE_REVIEW.md');
+    fs.writeFileSync(singleDraftPath, JSON.stringify(singleDraft, null, 2));
+    assert.equal(runCli(['create', '--draft', singleDraftPath, '--output', singleAssetPath, '--allow-create']).status, 0);
+    const singleRevSave = runCli(['review', singleAssetPath, '--allow-read', '--output', singleRevPath]);
+    assert.equal(singleRevSave.status, 0, singleRevSave.stdout);
+    assert.match(singleRevSave.stdout, /\(1 judgment\)/);
+    assert.doesNotMatch(singleRevSave.stdout, /1 judgments/i);
+    const singleMd = fs.readFileSync(singleRevPath, 'utf8');
+    assert.match(singleMd, /Quick Sign-off Summary \(1 Judgment\)/);
+    assert.doesNotMatch(singleMd, /1 Judgments/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI diagnostics & permissions: actionable errors, KDNA_ARGUMENT_CONFLICT, create/compile --format human, kdna doctor, kdna explain, and 0644/0600 modes', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-craft-cli-'));
+  try {
+    const draftPath = path.join(dir, 'd.json');
+    const compiledPath = path.join(dir, 'authored.json');
+    const assetPath = path.join(dir, 'pub.kdna');
+    const protPath = path.join(dir, 'prot.kdna');
+    const unprotPath = path.join(dir, 'unprot.kdna');
+    const revPath = path.join(dir, 'REVIEW.md');
+    const pwFile = path.join(dir, 'pw.txt');
+    fs.writeFileSync(pwFile, 'cli-passphrase-test\n');
+    assert.equal(runCli(['init', '--example', '--output', draftPath]).status, 0);
+
+    // compile --format human (stdout & --output)
+    const compHuman = runCli(['compile', draftPath, '--format', 'human']);
+    assert.equal(compHuman.status, 0, compHuman.stdout);
+    assert.match(compHuman.stdout, /Compiled authored input:/);
+    assert.match(compHuman.stdout, /min_loader_version: 0\.37\.11/);
+
+    const compSave = runCli(['compile', draftPath, '--output', compiledPath, '--format', 'human']);
+    assert.equal(compSave.status, 0, compSave.stdout);
+    assert.match(compSave.stdout, /Compiled authored input saved:/);
+
+    // create --format human
+    const createHuman = runCli(['create', '--draft', draftPath, '--output', assetPath, '--allow-create', '--format', 'human']);
+    assert.equal(createHuman.status, 0, createHuman.stdout + createHuman.stderr);
+    assert.match(createHuman.stdout, /Asset created:/);
+    assert.match(createHuman.stdout, /Checksums: generated/);
+
+    // File permissions: public artifacts get umask-respecting 0644; protect keeps 0600
+    assert.equal(runCli(['protect', assetPath, '--output', protPath, '--password-file', pwFile]).status, 0);
+    assert.equal(runCli(['unprotect', protPath, '--output', unprotPath, '--password-file', pwFile]).status, 0);
+    assert.equal(runCli(['review', assetPath, '--allow-read', '--output', revPath]).status, 0);
+    if (process.platform !== 'win32') {
+      const um = process.umask();
+      process.umask(um);
+      const expectedPub = 0o644 & ~um;
+      assert.equal(fs.statSync(assetPath).mode & 0o777, expectedPub, 'create output must be umask-respecting 0644');
+      assert.equal(fs.statSync(compiledPath).mode & 0o777, expectedPub, 'compile output must be umask-respecting 0644');
+      assert.equal(fs.statSync(unprotPath).mode & 0o777, expectedPub, 'unprotect output must be umask-respecting 0644');
+      assert.equal(fs.statSync(revPath).mode & 0o777, expectedPub, 'review --output must be umask-respecting 0644');
+      assert.equal(fs.statSync(protPath).mode & 0o777, 0o600, 'protect output must remain 0600');
+    }
+
+    // --compact --format human -> KDNA_ARGUMENT_CONFLICT honoring --format human
+    const conflictRun = runCli(['read', assetPath, '--mode', 'catalog', '--allow-read', '--compact', '--format', 'human']);
+    assert.equal(conflictRun.status, 2);
+    assert.match(conflictRun.stdout, /KDNA_ARGUMENT_CONFLICT/);
+    assert.ok(!conflictRun.stdout.trimStart().startsWith('{'), 'must honor --format human on conflict');
+
+    // validate --system --allow-read names offending --allow-read flag
+    const valBad = runCli(['validate', assetPath, '--system', '--allow-read']);
+    assert.equal(valBad.status, 2);
+    const valBadJson = JSON.parse(valBad.stdout);
+    assert.equal(valBadJson.code, 'KDNA_ARGUMENT_INVALID');
+    assert.equal(valBadJson.diagnostic.flag, '--allow-read');
+    assert.match(valBadJson.diagnostic.hint, /validate/);
+
+    // empty --judgment-id "" with --format human names offending flag/value and renders human text
+    const emptyJid = runCli(['read', assetPath, '--mode', 'exact_selection', '--judgment-id', '', '--allow-read', '--format', 'human']);
+    assert.equal(emptyJid.status, 2);
+    assert.match(emptyJid.stdout, /KDNA_ARGUMENT_INVALID/);
+    assert.match(emptyJid.stdout, /--judgment-id/);
+    assert.ok(!emptyJid.stdout.trimStart().startsWith('{'));
+
+    // ERROR_CODES covers Core admission/version/schema codes
+    for (const coreCode of ['LOADER_VERSION_UNSUPPORTED', 'COMPATIBILITY_LOADER_VERSION_UNSUPPORTED', 'READ_CORE_INVALID', 'SECTION_TYPED_SHAPE']) {
+      assert.ok(ERROR_CODES[coreCode], `ERROR_CODES must document ${coreCode}`);
+    }
+
+    // kdna doctor (JSON & human, plus skill drift detection via KDNA_SKILLS_DIR)
+    const fakeSkills = path.join(dir, 'skills');
+    fs.mkdirSync(path.join(fakeSkills, 'kdna-loader', 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(fakeSkills, 'kdna-loader', 'scripts', 'verify-cli-installation.mjs'), '// legacy');
+    const docJsonRun = runCli(['doctor'], { env: { ...process.env, KDNA_SKILLS_DIR: fakeSkills } });
+    assert.equal(docJsonRun.status, 0, docJsonRun.stdout);
+    const doc = JSON.parse(docJsonRun.stdout);
+    assert.equal(doc.status, 'ok');
+    assert.equal(doc.packages.core.ok, true);
+    assert.equal(doc.packages.read.ok, true);
+    assert.equal(doc.contract.model_view_ok, true);
+    assert.equal(doc.skills.status, 'drift_detected');
+    const docHumanRun = runCli(['doctor', '--format', 'human'], { env: { ...process.env, KDNA_SKILLS_DIR: fakeSkills } });
+    assert.equal(docHumanRun.status, 0);
+    assert.match(docHumanRun.stdout, /KDNA doctor: ok/);
+    assert.match(docHumanRun.stdout, /@aikdna\/kdna-core:/);
+    assert.match(docHumanRun.stdout, /Upgrade command:/);
+
+    // kdna explain <code> and --list
+    const expOne = runCli(['explain', 'LOADER_VERSION_UNSUPPORTED', '--format', 'human']);
+    assert.equal(expOne.status, 0);
+    assert.match(expOne.stdout, /Code: LOADER_VERSION_UNSUPPORTED/);
+    assert.match(expOne.stdout, /min_loader_version/);
+    const expList = JSON.parse(runCli(['explain', '--list']).stdout);
+    assert.equal(expList.status, 'ok');
+    assert.ok(expList.count >= 40);
+    const expUnknown = runCli(['explain', 'READ_BUDGET_BOGUS']);
+    assert.equal(expUnknown.status, 1);
+    const expUnknownJson = JSON.parse(expUnknown.stdout);
+    assert.equal(expUnknownJson.status, 'unknown_code');
+    assert.ok(expUnknownJson.suggestions.includes('READ_BUDGET_INSUFFICIENT'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('semantic diff: separates relationships from internal_references, dedupes exception edits, completes affected_by_change, and highlights inline spans', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-craft-diff-'));
+  try {
+    const leftDraft = makeRichZhDraft();
+    const rightDraft = makeRichZhDraft({ asset: { version: '1.2.0' } });
+    // Edit 1 judgment statement, 1 judgment exception replacement boundary, and add 1 reason on j:01
+    // (adding a reason creates an internal IR reference edge while authored relationships stay unchanged)
+    rightDraft.judgments[0].statement = '先保核心正确性。再谈局部速度与效率。最后在征得明确确认后调整既定关键交付目标，并确保全过程可核查可回溯且不越过安全与责任底线。';
+    rightDraft.judgments[0].exceptions[0].replace_boundary = '仅执行最小止血动作，完整保留回滚日志并在恢复后两小时内向责任人汇报“完整事实与影响”。';
+    rightDraft.judgments[0].reasons.push('新增独立复核路径可防止单点误判放大。');
+
+    const leftDraftPath = path.join(dir, 'left.json');
+    const rightDraftPath = path.join(dir, 'right.json');
+    const leftAsset = path.join(dir, 'left.kdna');
+    const rightAsset = path.join(dir, 'right.kdna');
+    fs.writeFileSync(leftDraftPath, JSON.stringify(leftDraft, null, 2));
+    fs.writeFileSync(rightDraftPath, JSON.stringify(rightDraft, null, 2));
+    assert.equal(runCli(['create', '--draft', leftDraftPath, '--output', leftAsset, '--allow-create']).status, 0);
+    assert.equal(runCli(['create', '--draft', rightDraftPath, '--output', rightAsset, '--allow-create']).status, 0);
+
+    const leftView = await wholeViewOf(leftAsset);
+    const rightView = await wholeViewOf(rightAsset);
+    const diff = diffViews(leftView, rightView);
+
+    // 1. Authored relationships separated from internal_references (3 authored rels, NOT mixed with IR edges)
+    assert.equal(diff.relations.unchanged_count, 3);
+    assert.equal(diff.relations.added.length + diff.relations.removed.length + diff.relations.changed.length, 0);
+    assert.ok(diff.internal_references, 'internal_references field must exist separately');
+    assert.ok(diff.internal_references.unchanged_count > 10);
+    assert.ok(diff.internal_references.added.length >= 1, 'new reason creates an internal IR reference edge');
+
+    // 2. Exception edit is deduplicated: reported ONCE under j:01, NOT duplicated under conditions
+    assert.equal(diff.conditions.changed.length, 0, 'judgment-owned exception/replacement boundary must not duplicate under conditions: ' + JSON.stringify(diff.conditions));
+    assert.equal(diff.judgments.changed.length, 1);
+
+    // 3. affected_by_change includes ALL 3 semantic neighbors of j:01 (incoming qualify j:03, incoming support j:02, complement j:04)
+    const neighborIds = diff.affected_by_change.map(e => e.judgment_id).sort();
+    assert.deepEqual(neighborIds, ['j:02', 'j:03', 'j:04']);
+
+    // 4. Human diff shows inline changed-span highlights, hides internal IR reference edges by default, and reveals them under --verbose
+    const human = renderDiffHuman(diff);
+    assert.match(human, /Summary: .*relations: \+0 -0 ~0 =3/);
+    assert.match(human, /\[-便利-\]/);
+    assert.match(human, /\[\+效率\+\]/);
+    assert.doesNotMatch(human, /reference\|judgment:/);
+    assert.match(human, /internal IR reference edge change/);
+    const verbose = renderDiffHuman(diff, { verbose: true });
+    assert.match(verbose, /Internal references/);
+    assert.match(verbose, /reference\|/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('scale & navigation: budget alignment at 50/100/300 judgments, stateless --section, and multi-asset --assets catalog & --session', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-craft-scale-'));
+  try {
+    // 1. Stateless --section selection
+    const secDraftPath = path.join(dir, 'sec.draft.json');
+    const secAssetPath = path.join(dir, 'sec.kdna');
+    fs.writeFileSync(secDraftPath, JSON.stringify(makeRichZhDraft(), null, 2));
+    assert.equal(runCli(['create', '--draft', secDraftPath, '--output', secAssetPath, '--allow-create']).status, 0);
+
+    const bySecId = runCli(['read', secAssetPath, '--allow-read', '--section', 'sec:guard', '--format', 'human']);
+    assert.equal(bySecId.status, 0, bySecId.stdout + bySecId.stderr);
+    assert.match(bySecId.stdout, /Selected: j:03, j:04/);
+    assert.match(bySecId.stdout, /Judgment j:03/);
+    assert.match(bySecId.stdout, /Judgment j:04/);
+
+    const badSec = runCli(['read', secAssetPath, '--allow-read', '--section', 'sec:missing']);
+    assert.equal(badSec.status, 1);
+    const badSecJson = JSON.parse(badSec.stdout);
+    assert.equal(badSecJson.code, 'KDNA_SECTION_UNKNOWN');
+    assert.equal(badSecJson.available_sections.length, 2);
+
+    // 2. Multi-asset --assets batch catalog & multi-asset --session (explicit paths only)
+    const draftB = makeRichZhDraft({
+      asset: { id: 'second-asset', title: '第二份测试资产', summary: '用于多资产读取测试。', language: 'zh-CN', version: '1.0.0', lineage: [], history: { coverage: 'complete', statement: '初始', entries: [] } },
+      sections: undefined,
+      relationships: [],
+      judgments: [{ id: 'b:01', focus: '第二份资产的核心判断问题', statement: '在多资产会话中按 asset_id 精确路由。', applies_when: '同时查询多个显式列出的判断文件时。', boundaries: '禁止扫描未显式传入的目录。' }],
+    });
+    const draftBPath = path.join(dir, 'b.draft.json');
+    const assetBPath = path.join(dir, 'b.kdna');
+    fs.writeFileSync(draftBPath, JSON.stringify(draftB, null, 2));
+    assert.equal(runCli(['create', '--draft', draftBPath, '--output', assetBPath, '--allow-create']).status, 0);
+
+    const batchCat = runCli(['read', '--assets', `${secAssetPath},${assetBPath}`, '--mode', 'catalog', '--allow-read']);
+    assert.equal(batchCat.status, 0, batchCat.stdout + batchCat.stderr);
+    const batchJson = JSON.parse(batchCat.stdout);
+    assert.equal(batchJson.multi_asset, 'kdna.read.multi-catalog/1');
+    assert.equal(batchJson.asset_count, 2);
+    assert.deepEqual(batchJson.assets.map(a => a.asset.asset_id), ['asset:craft-zh-suite', 'asset:second-asset']);
+
+    const batchHuman = runCli(['read', '--assets', secAssetPath, '--assets', assetBPath, '--mode', 'catalog', '--allow-read', '--format', 'human']);
+    assert.equal(batchHuman.status, 0, batchHuman.stdout);
+    assert.match(batchHuman.stdout, /multi-asset catalog, 2 assets/);
+    assert.match(batchHuman.stdout, /中文判断渲染与验证套件/);
+    assert.match(batchHuman.stdout, /第二份测试资产/);
+
+    // Multi-asset --session routes exact_selection by asset_id in 1 process
+    const sessionInput = [
+      JSON.stringify({ request_id: 's:1', tuple: binding.tuple, budget_bytes: 1000000, mode: 'exact_selection', selection: { asset_id: 'asset:craft-zh-suite', judgment_ids: ['j:02'] }, handle: null }),
+      JSON.stringify({ request_id: 's:2', tuple: binding.tuple, budget_bytes: 1000000, mode: 'exact_selection', selection: { asset_id: 'asset:second-asset', judgment_ids: ['b:01'] }, handle: null }),
+    ].join('\n') + '\n';
+    const sessionRun = runCli(['read', '--assets', `${secAssetPath},${assetBPath}`, '--session', '--allow-read'], { input: sessionInput });
+    assert.equal(sessionRun.status, 0, sessionRun.stdout + sessionRun.stderr);
+    const sessionRows = sessionRun.stdout.trim().split('\n').map(JSON.parse);
+    assert.equal(sessionRows.length, 2);
+    assert.equal(sessionRows[0].fingerprint.asset.asset_id, 'asset:craft-zh-suite');
+    assert.equal(sessionRows[1].fingerprint.asset.asset_id, 'asset:second-asset');
+
+    // Directory path passed to --assets is refused (zero directory scanning)
+    const dirRefused = runCli(['read', '--assets', dir, '--mode', 'catalog', '--allow-read']);
+    assert.equal(dirRefused.status, 1);
+
+    // 3. Scale stress test: 50, 100, and 300 judgments read cleanly with projected human/compact output under default 1 MB budget
+    for (const count of [50, 100, 300]) {
+      const judgments = [];
+      for (let i = 1; i <= count; i++) {
+        judgments.push({
+          id: `j:${String(i).padStart(3, '0')}`,
+          focus: `Scale test decision question number ${i} for budget alignment`,
+          statement: `Prefer structured verification rule ${i} with explicit boundaries before proceeding.`,
+          applies_when: `Evaluating scenario ${i} in a large judgment library.`,
+          boundaries: `Stop rule ${i} whenever explicit safety override criteria are met.`,
+        });
+      }
+      const scaleDraft = {
+        format: 'kdna.draft/1',
+        asset: { id: `scale-${count}`, title: `Scale Test ${count}`, summary: `Stress asset with ${count} judgments.`, language: 'en', version: '1.0.0' },
+        scope: 'Budget scaling test.',
+        actors: [{ id: 'author', name: 'Scale Tester' }],
+        highest_question: `Does projected reading scale cleanly to ${count} judgments?`,
+        boundaries: 'Test fixture only.',
+        judgments,
+        timestamp: '2026-11-30T00:00:00Z',
+      };
+      const sdPath = path.join(dir, `scale-${count}.draft.json`);
+      const saPath = path.join(dir, `scale-${count}.kdna`);
+      fs.writeFileSync(sdPath, JSON.stringify(scaleDraft));
+      const cRes = runCli(['create', '--draft', sdPath, '--output', saPath, '--allow-create', '--no-checksums']);
+      assert.equal(cRes.status, 0, `create ${count} failed: ${cRes.stdout}`);
+
+      // Select all judgments on 50, first 40 on 100, first 30 on 300 (raw JCS exceeds 1 MB on 50+/100/300 while projected human fits well under 1 MB!)
+      const pickCount = count === 50 ? 50 : (count === 100 ? 40 : 30);
+      const ids = judgments.slice(0, pickCount).map(j => j.id).join(',');
+      const humanRead = runCli(['read', saPath, '--mode', 'exact_selection', '--judgment-id', ids, '--allow-read', '--format', 'human']);
+      assert.equal(humanRead.status, 0, `human read ${count} failed: ${humanRead.stdout.slice(0, 400)}`);
+      assert.match(humanRead.stdout, /Read: ready \[view body\]/);
+      assert.ok(Buffer.byteLength(humanRead.stdout, 'utf8') < 1_000_000, `projected human output for ${count} must stay under 1 MB`);
+
+      const compactRead = runCli(['read', saPath, '--mode', 'exact_selection', '--judgment-id', ids, '--allow-read', '--compact']);
+      assert.equal(compactRead.status, 0, `compact read ${count} failed: ${compactRead.stdout.slice(0, 400)}`);
+      assert.equal(JSON.parse(compactRead.stdout).judgments.length, pickCount);
+
+      if (count === 50) {
+        // Explicit tiny --budget still rejects cleanly on projected output
+        const tinyBudget = runCli(['read', saPath, '--mode', 'exact_selection', '--judgment-id', ids, '--allow-read', '--format', 'human', '--budget', '500']);
+        assert.equal(tinyBudget.status, 1);
+        assert.match(tinyBudget.stdout, /READ_BUDGET_INSUFFICIENT/);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release hygiene: changelog completeness gate passes on live repo and blocks missing tags or SemVer-base read-contract collisions', () => {
+  const repoRoot = path.resolve(__dirname, '..');
+  const live = checkChangelog({ root: repoRoot });
+  assert.deepEqual(live.failures, [], JSON.stringify(live.failures));
+  assert.ok(live.documented.has('0.42.0'));
+  assert.ok(live.documented.has('0.46.0'));
+
+  // Negative control: undocumented tag fails
+  const missing = checkChangelog({ root: repoRoot, tags: ['0.46.0', '0.99.0'] });
+  assert.equal(missing.failures.length, 1);
+  assert.match(missing.failures[0], /0\.99\.0/);
+
+  // Negative control: SemVer-base collision across incompatible read-contract lines fails
+  const collisions = checkSemverBaseMonotonicity([
+    { version: '0.42.0-rc.local-agent.1', read_contract: 'kdna.read/0.6.4' },
+    { version: '0.42.0', read_contract: 'kdna.read/0.7.0-candidate' },
+  ]);
+  assert.equal(collisions.length, 1);
+  assert.match(collisions[0], /0\.42\.0/);
+
+  // Clean monotonic release line passes
+  const clean = checkSemverBaseMonotonicity([
+    { version: '0.42.0-rc.1', read_contract: 'kdna.read/0.7.0-candidate' },
+    { version: '0.42.0', read_contract: 'kdna.read/0.7.0-candidate' },
+    { version: '0.43.0', read_contract: 'kdna.read/0.7.0-candidate' },
+  ]);
+  assert.deepEqual(clean, []);
+});
