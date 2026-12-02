@@ -1,7 +1,7 @@
 # Native CLI Read guide
 
 This guide's current entry is the
-stable distribution candidate CLI `0.47.0` and its exact native Core `0.37.12` /
+stable distribution candidate CLI `0.47.1` and its exact native Core `0.37.12` /
 Read `0.13.6` archives. Publication and registry acquisition require separate
 release evidence.
 Use the [binding](../public-contract-binding.json) and

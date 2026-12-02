@@ -1,6 +1,6 @@
 # Exact native CLI delivery
 
-The stable distribution candidate CLI `0.47.0` uses exact Core
+The stable distribution candidate CLI `0.47.1` uses exact Core
 `0.37.12` and Read `0.13.6`. Obtain it from the registry only after the
 corresponding approved release and exact registry artifacts are available. The CLI package includes its support
 guides and the synthetic author example. Its exact archive and the complete

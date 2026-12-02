@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.47.1 (2026-12-02)
+
+- Render conflict-specific `Next:` remediation for `KDNA_ARGUMENT_CONFLICT` across all 11 CLI flag-conflict reasons, generalize `kdna explain KDNA_ARGUMENT_CONFLICT` so unrelated conflicts no longer hardcode `--compact` / `--format human`, surface `flags:` in `Detail:`, and avoid duplicating identical `Hint:` and `Next:` lines.
+- Align `github/codeql-action/{init,autobuild,analyze}` at `4.39.5` and suppress Dependabot version and security update PRs for the frozen preserved `/retired` baseline in `.github/dependabot.yml`.
+- Retain exact published companion archives `@aikdna/kdna-core@0.37.12` and `@aikdna/kdna-read@0.13.6`.
+
 ## 0.47.0 (2026-11-30)
 
 - Bind exact published companion archives `@aikdna/kdna-core@0.37.12` and `@aikdna/kdna-read@0.13.6`, delivering slimmed Core/Read packages, live `catalog_overview` (title, display name, version, highest question, `kdna.reading-sections/1` sections, deferred counts), live `--view body` `deferred_summary`, preserved `Scope`/`Boundaries`/`Exceptions`/`Misuse` on reduced mandatory-closure judgments, and pre-schema `LOADER_VERSION_UNSUPPORTED` / `READ_UNSUPPORTED_VERSION` diagnostics.

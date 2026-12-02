@@ -763,12 +763,12 @@ function rewriteStoredZipEntry(zipBytes, entryName, replacementBytes) {
 test('bundled Core 0.37.12 + Read 0.13.6 live contracts: catalog_overview, deferred_summary, preserved closure constraints, doctor tuple, and pre-schema LOADER_VERSION_UNSUPPORTED', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-live-contracts-'));
   try {
-    // 1. Doctor reports exact 0.47.0 / 0.37.12 / 0.13.6 tuple as ok
+    // 1. Doctor reports exact 0.47.1 / 0.37.12 / 0.13.6 tuple as ok
     const docRes = runCli(['doctor']);
     assert.equal(docRes.status, 0, docRes.stdout + docRes.stderr);
     const doc = JSON.parse(docRes.stdout);
     assert.equal(doc.status, 'ok');
-    assert.equal(doc.packages.cli.version, '0.47.0');
+    assert.equal(doc.packages.cli.version, '0.47.1');
     assert.equal(doc.packages.core.version, '0.37.12');
     assert.equal(doc.packages.read.version, '0.13.6');
 
@@ -981,6 +981,7 @@ test('release hygiene: changelog completeness gate passes on live repo and block
   assert.ok(live.documented.has('0.42.0'));
   assert.ok(live.documented.has('0.46.0'));
   assert.ok(live.documented.has('0.47.0'));
+  assert.ok(live.documented.has('0.47.1'));
 
   // Negative control: undocumented tag fails
   const missing = checkChangelog({ root: repoRoot, tags: ['0.46.0', '0.99.0'] });
