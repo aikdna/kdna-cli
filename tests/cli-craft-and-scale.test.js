@@ -1003,3 +1003,13 @@ test('release hygiene: changelog completeness gate passes on live repo and block
   ]);
   assert.deepEqual(clean, []);
 });
+
+test('ci hygiene: dependabot suppresses version and security update PRs for frozen /retired baseline', () => {
+  const dependabotYml = fs.readFileSync(path.resolve(__dirname, '..', '.github', 'dependabot.yml'), 'utf8');
+  const retiredBlock = dependabotYml.split(/\n(?=\s*-\s*package-ecosystem:)/u).find(block => /directory:\s*['"]?\/retired['"]?\b/u.test(block));
+  assert.ok(retiredBlock, '.github/dependabot.yml must declare an explicit /retired entry');
+  assert.match(retiredBlock, /package-ecosystem:\s*['"]?npm['"]?/u);
+  assert.match(retiredBlock, /open-pull-requests-limit:\s*0\b/u);
+  assert.match(retiredBlock, /dependency-name:\s*['"]\*['"]/u);
+  assert.doesNotMatch(retiredBlock, /update-types:/u, 'wildcard ignore must cover both version and security updates');
+});
