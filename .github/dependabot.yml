@@ -10,6 +10,16 @@ updates:
     open-pull-requests-limit: 10
     versioning-strategy: increase
 
+  # /retired is a frozen preserved baseline enforced by scripts/check-preserved-baseline.cjs;
+  # disable both version and security update PRs for its historical lockfile.
+  - package-ecosystem: 'npm'
+    directory: '/retired'
+    schedule:
+      interval: 'monthly'
+    open-pull-requests-limit: 0
+    ignore:
+      - dependency-name: '*'
+
   - package-ecosystem: 'github-actions'
     directory: '/'
     schedule:
