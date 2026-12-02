@@ -12,7 +12,7 @@ const { admitSectionRequest, inspectWholeSectionSnapshot } = require('@aikdna/kd
 const binding = require('../public-contract-binding.json');
 const { compileDraft, validateInput } = require('../src/draft.js');
 const { diffViews, renderDiffHuman } = require('../src/diff.js');
-const { wrap, renderReadHuman, compactReadResult, buildReviewDocument, renderReviewMarkdown, ERROR_CODES } = require('../src/human.js');
+const { wrap, renderReadHuman, renderRejectionHuman, compactReadResult, buildReviewDocument, renderReviewMarkdown, ERROR_CODES } = require('../src/human.js');
 const { readStoredContainer } = require('../src/source-input.js');
 const { checkChangelog, checkSemverBaseMonotonicity } = require('../scripts/check-changelog.cjs');
 
@@ -839,6 +839,139 @@ test('bundled Core 0.37.12 + Read 0.13.6 live contracts: catalog_overview, defer
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('KDNA_ARGUMENT_CONFLICT renders conflict-specific Next: remediation across all 11 conflict reasons and generalizes kdna explain', () => {
+  // 1. kdna explain KDNA_ARGUMENT_CONFLICT describes mutually exclusive flags generally (never hardcodes --compact)
+  const expJsonRun = runCli(['explain', 'KDNA_ARGUMENT_CONFLICT']);
+  assert.equal(expJsonRun.status, 0, expJsonRun.stdout + expJsonRun.stderr);
+  const expJson = JSON.parse(expJsonRun.stdout);
+  assert.equal(expJson.code, 'KDNA_ARGUMENT_CONFLICT');
+  assert.doesNotMatch(expJson.summary, /--compact/);
+  assert.doesNotMatch(expJson.next, /--compact/);
+  const expHumanRun = runCli(['explain', 'KDNA_ARGUMENT_CONFLICT', '--format', 'human']);
+  assert.equal(expHumanRun.status, 0, expHumanRun.stdout);
+  assert.doesNotMatch(expHumanRun.stdout, /--compact/);
+  assert.match(expHumanRun.stdout, /Mutually exclusive CLI flags or arguments/);
+
+  // 2. Real CLI invocations across all 11 conflict() callers with --format human
+  const cases = [
+    {
+      reason: 'cannot_combine_code_and_list',
+      command: 'explain',
+      args: ['explain', 'READ_BUDGET_INSUFFICIENT', '--list', '--format', 'human'],
+      expectNext: /Pass either an error code or --list, not both\./,
+      allowCompact: false,
+    },
+    {
+      reason: 'cannot_combine_positional_file_and_assets',
+      command: 'read',
+      args: ['read', 'a.kdna', '--assets', 'a.kdna,b.kdna', '--allow-read', '--format', 'human'],
+      expectNext: /single positional <asset\.kdna> or --assets/,
+      allowCompact: false,
+    },
+    {
+      reason: 'cannot_combine_draft_and_authored_file',
+      command: 'create',
+      args: ['create', 'author.json', '--draft', 'draft.json', '--output', 'out.kdna', '--allow-create', '--format', 'human'],
+      expectNext: /either `--draft <draft\.json>` or a positional `<authored\.json>`/,
+      allowCompact: false,
+    },
+    {
+      reason: 'multiple_password_sources',
+      command: 'protect',
+      args: ['protect', 'a.kdna', '--output', 'out.kdna', '--password-env', 'A', '--password-file', 'pw.txt', '--format', 'human'],
+      expectNext: /at most one passphrase source per side\./,
+      allowCompact: false,
+    },
+    {
+      reason: 'mixed_shared_and_sided_password_sources',
+      command: 'diff',
+      args: ['diff', 'a.kdna', 'b.kdna', '--password-env', 'A', '--left-password-env', 'B', '--format', 'human'],
+      expectNext: /shared --password-\* OR side-specific --left-password-\*/,
+      allowCompact: false,
+    },
+    {
+      reason: 'metadata_conflicts_with_password',
+      command: 'inspect',
+      args: ['inspect', 'a.kdna', '--metadata', '--password-env', 'A', '--format', 'human'],
+      expectNext: /`--metadata` reads only the unencrypted outer manifest and takes no password source\./,
+      allowCompact: false,
+    },
+    {
+      reason: 'compact_conflicts_with_human_format',
+      command: 'read',
+      args: ['read', 'a.kdna', '--mode', 'catalog', '--allow-read', '--compact', '--format', 'human'],
+      expectNext: /Use `--compact` for lean JSON output, OR `--format human` for human-readable text/,
+      allowCompact: true,
+    },
+    {
+      reason: 'cannot_combine_section_and_judgment_id',
+      command: 'read',
+      args: ['read', 'a.kdna', '--section', 'sec:1', '--judgment-id', 'j:1', '--allow-read', '--format', 'human'],
+      expectNext: /Select either by --section or by --judgment-id, not both\./,
+      allowCompact: false,
+    },
+    {
+      reason: 'cannot_combine_section_and_assets',
+      command: 'read',
+      args: ['read', '--assets', 'a.kdna,b.kdna', '--section', 'sec:1', '--allow-read', '--format', 'human'],
+      expectNext: /--section applies to a single asset; use --session with --assets\./,
+      allowCompact: false,
+    },
+    {
+      reason: 'section_requires_exact_selection',
+      command: 'read',
+      args: ['read', 'a.kdna', '--mode', 'catalog', '--section', 'sec:1', '--allow-read', '--format', 'human'],
+      expectNext: /Omit --mode or pass --mode exact_selection when using --section\./,
+      allowCompact: false,
+    },
+    {
+      reason: 'session_owns_stdin',
+      command: 'read',
+      args: ['read', 'a.kdna', '--session', '--password-prompt', '--allow-read', '--format', 'human'],
+      expectNext: /Use --password-env, --password-file, or --password-fd with --session\./,
+      allowCompact: false,
+    },
+  ];
+
+  for (const tc of cases) {
+    const res = runCli(tc.args);
+    assert.equal(res.status, 2, `${tc.reason} must exit 2: ${res.stdout}`);
+    assert.match(res.stdout, /KDNA_ARGUMENT_CONFLICT/, `${tc.reason} missing code:\n${res.stdout}`);
+    assert.match(res.stdout.replace(/\s+/g, ' '), new RegExp(`Detail:.*flags:.*reason: ${tc.reason}`), `${tc.reason} Detail must include flags & reason:\n${res.stdout}`);
+    assert.match(res.stdout, /^Next:\s+/m, `${tc.reason} missing Next: line:\n${res.stdout}`);
+    const nextBlock = res.stdout.slice(res.stdout.indexOf('Next:'));
+    assert.match(nextBlock.replace(/\s+/g, ' '), tc.expectNext, `${tc.reason} Next mismatch:\n${res.stdout}`);
+    assert.doesNotMatch(res.stdout, /^\s*Hint:/m, `${tc.reason} should not duplicate Hint when Next already shows it:\n${res.stdout}`);
+    if (!tc.allowCompact) {
+      assert.doesNotMatch(res.stdout, /--compact/, `${tc.reason} must never mention --compact:\n${res.stdout}`);
+    }
+
+    // Unit check: renderRejectionHuman & renderReadHuman resolve accurate Next: from reason even when hint is omitted
+    const hintless = {
+      status: 'unavailable',
+      code: 'KDNA_ARGUMENT_CONFLICT',
+      diagnostic: { flags: ['--flag-a', '--flag-b'], reason: tc.reason },
+      action_authorized: false,
+    };
+    const rejText = renderRejectionHuman(tc.command, hintless, { noWrap: true });
+    assert.match(rejText, tc.expectNext, `hintless renderRejectionHuman(${tc.reason}) failed:\n${rejText}`);
+    if (!tc.allowCompact) assert.doesNotMatch(rejText, /--compact/);
+    if (tc.command === 'read') {
+      const readText = renderReadHuman(hintless, { noWrap: true });
+      assert.match(readText, tc.expectNext, `hintless renderReadHuman(${tc.reason}) failed:\n${readText}`);
+      if (!tc.allowCompact) assert.doesNotMatch(readText, /--compact/);
+    }
+  }
+
+  // 3. Fallback when diagnostic is absent or reason is unknown stays general and command-specific (no --compact)
+  const genericRej = renderRejectionHuman('read', { status: 'unavailable', code: 'KDNA_ARGUMENT_CONFLICT' }, { noWrap: true });
+  assert.match(genericRej, /Next: Remove one of the conflicting flags or arguments shown above and compare against `kdna read --help`\./);
+  assert.doesNotMatch(genericRej, /--compact/);
+  const genericRead = renderReadHuman({ status: 'unavailable', code: 'KDNA_ARGUMENT_CONFLICT', diagnostic: { reason: 'future_conflict_reason' } }, { noWrap: true });
+  assert.match(genericRead, /Next: Remove one of the conflicting flags or arguments shown above and compare against `kdna read --help`\./);
+  assert.doesNotMatch(genericRead, /--compact/);
 });
 
 test('release hygiene: changelog completeness gate passes on live repo and blocks missing tags or SemVer-base read-contract collisions', () => {

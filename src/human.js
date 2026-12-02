@@ -245,8 +245,8 @@ const ERROR_CODES = Object.freeze({
   KDNA_ARGUMENT_CONFLICT: {
     category: 'cli',
     exit_code: 2,
-    summary: 'Two mutually exclusive CLI flags were combined in the same invocation (for example --compact with --format human).',
-    next: 'Remove one of the conflicting flags: use --compact for lean JSON output, or --format human for human-readable text.',
+    summary: 'Mutually exclusive CLI flags or arguments were combined in the same invocation.',
+    next: 'Remove one of the conflicting flags or arguments shown above and compare against `kdna <command> --help`.',
   },
   KDNA_COMMAND_UNAVAILABLE: {
     category: 'cli',
@@ -526,12 +526,41 @@ const ERROR_CODES = Object.freeze({
   },
 });
 
+const CONFLICT_REASON_NEXT_STEPS = Object.freeze({
+  cannot_combine_code_and_list: 'Pass either an error code or --list, not both.',
+  cannot_combine_positional_file_and_assets: 'Use either a single positional <asset.kdna> or --assets <a.kdna,b.kdna>, not both.',
+  cannot_combine_draft_and_authored_file: 'Pass either `--draft <draft.json>` or a positional `<authored.json>`, not both.',
+  multiple_password_sources: 'Provide at most one passphrase source per side.',
+  mixed_shared_and_sided_password_sources: 'Use either shared --password-* OR side-specific --left-password-* / --right-password-*, not both.',
+  metadata_conflicts_with_password: '`--metadata` reads only the unencrypted outer manifest and takes no password source.',
+  compact_conflicts_with_human_format: 'Use `--compact` for lean JSON output, OR `--format human` for human-readable text; do not combine both.',
+  cannot_combine_section_and_judgment_id: 'Select either by --section or by --judgment-id, not both.',
+  cannot_combine_section_and_assets: '--section applies to a single asset; use --session with --assets.',
+  section_requires_exact_selection: 'Omit --mode or pass --mode exact_selection when using --section.',
+  session_owns_stdin: 'Use --password-env, --password-file, or --password-fd with --session.',
+});
+
 const CODE_NEXT_STEPS = Object.freeze(
   Object.fromEntries(Object.entries(ERROR_CODES).map(([code, info]) => [code, info.next])),
 );
 
-function nextStep(code, command = 'read') {
-  if (code && CODE_NEXT_STEPS[code]) return CODE_NEXT_STEPS[code];
+function nextStep(code, command = 'read', diagnostic = null) {
+  if (code === 'KDNA_ARGUMENT_CONFLICT') {
+    if (isObject(diagnostic)) {
+      if (typeof diagnostic.hint === 'string' && diagnostic.hint.trim()) return diagnostic.hint.trim();
+      if (typeof diagnostic.reason === 'string' && Object.hasOwn(CONFLICT_REASON_NEXT_STEPS, diagnostic.reason)) {
+        return CONFLICT_REASON_NEXT_STEPS[diagnostic.reason];
+      }
+    }
+    const base = CODE_NEXT_STEPS[code];
+    return command && command !== 'kdna' ? base.replace('kdna <command> --help', `kdna ${command} --help`) : base;
+  }
+  if (code && CODE_NEXT_STEPS[code]) {
+    const base = CODE_NEXT_STEPS[code];
+    return command && command !== 'kdna' && base.includes('kdna <command> --help')
+      ? base.replace('kdna <command> --help', `kdna ${command} --help`)
+      : base;
+  }
   if (command === 'read') return 'See the diagnostic code above; re-run with --view raw for the full library envelope.';
   return 'See the diagnostic code above; re-run without --format human for the full JSON diagnostic.';
 }
@@ -757,17 +786,21 @@ function renderRejection(command, result, options = {}) {
   const out = [`${command}: ${result?.status ?? 'unknown status'}${code ? ' ' + code : ''}`];
   if (typeof result?.message === 'string') out.push(wrap(result.message, '  ', WIDTH, wrapOpts));
   else if (typeof result?.reason === 'string' && result.reason !== code) out.push(wrap(result.reason, '  ', WIDTH, wrapOpts));
+  const step = typeof result?.next === 'string' ? result.next : (code ? nextStep(code, command, result?.diagnostic) : null);
   if (isObject(result?.diagnostic)) {
     const d = result.diagnostic;
     const parts = [];
     if (typeof d.flag === 'string') parts.push(`flag: ${d.flag}`);
+    if (Array.isArray(d.flags) && d.flags.length) parts.push(`flags: ${d.flags.join(', ')}`);
     if (d.value !== undefined) parts.push(`value: ${JSON.stringify(d.value)}`);
     if (typeof d.field === 'string' && d.field) parts.push(`field: ${d.field}`);
     if (typeof d.reason === 'string' && d.reason) parts.push(`reason: ${d.reason}`);
     if (typeof d.required_min_loader_version === 'string') parts.push(`required_min_loader_version: ${d.required_min_loader_version}`);
     if (typeof d.current_core_version === 'string') parts.push(`current_core_version: ${d.current_core_version}`);
     if (parts.length) out.push(wrap('Detail: ' + parts.join(', '), '  ', WIDTH, wrapOpts));
-    if (typeof d.hint === 'string' && d.hint) out.push(wrap('Hint: ' + d.hint, '  ', WIDTH, wrapOpts));
+    if (typeof d.hint === 'string' && d.hint.trim() && d.hint.trim() !== step) {
+      out.push(wrap('Hint: ' + d.hint, '  ', WIDTH, wrapOpts));
+    }
   }
   if (Array.isArray(result?.diagnostics) && result.diagnostics.length) {
     for (const d of result.diagnostics) {
@@ -782,7 +815,6 @@ function renderRejection(command, result, options = {}) {
     if (label) out.push(wrap('Unencrypted manifest: ' + label, '', WIDTH, wrapOpts));
     if (isObject(m.creator) && typeof m.creator.name === 'string') out.push(`Creator: ${m.creator.name}`);
   }
-  const step = typeof result?.next === 'string' ? result.next : (code ? nextStep(code, command) : null);
   if (step) out.push(wrap('Next: ' + step, '', WIDTH, wrapOpts));
   if (!code && typeof result?.next !== 'string') out.push(pretty(result));
   return out.join('\n') + '\n';
@@ -1514,6 +1546,9 @@ function renderRead(result, options = {}) {
   if (n.request_id) out.push('Request: ' + n.request_id);
   const code = codeOf(result);
   const failed = !['ready', 'catalog_only', 'accepted', 'complete'].includes(n.status);
+  const readNextStep = failed
+    ? (typeof result?.next === 'string' ? result.next : nextStep(code, 'read', result?.diagnostic))
+    : null;
   if (failed || code) {
     out.push('Code: ' + (code ?? '(none given)'));
     if (typeof result.message === 'string') out.push(wrap(result.message, '  ', WIDTH, wrapOpts));
@@ -1522,12 +1557,15 @@ function renderRead(result, options = {}) {
       const d = result.diagnostic;
       const parts = [
         typeof d.flag === 'string' ? `flag: ${d.flag}` : null,
+        Array.isArray(d.flags) && d.flags.length ? `flags: ${d.flags.join(', ')}` : null,
         d.value !== undefined ? `value: ${JSON.stringify(d.value)}` : null,
         typeof d.field === 'string' && d.field ? `field: ${d.field}` : null,
         typeof d.reason === 'string' && d.reason ? `reason: ${d.reason}` : null,
       ].filter(Boolean);
       if (parts.length) out.push(wrap('Detail: ' + parts.join(', '), '  ', WIDTH, wrapOpts));
-      if (typeof d.hint === 'string' && d.hint) out.push(wrap('Hint: ' + d.hint, '  ', WIDTH, wrapOpts));
+      if (typeof d.hint === 'string' && d.hint.trim() && d.hint.trim() !== readNextStep) {
+        out.push(wrap('Hint: ' + d.hint, '  ', WIDTH, wrapOpts));
+      }
     }
     if (Array.isArray(result.unknown_judgment_ids) && result.unknown_judgment_ids.length) {
       out.push(wrap('Unknown judgment IDs: ' + result.unknown_judgment_ids.join(', '), '  ', WIDTH, wrapOpts));
@@ -1690,8 +1728,7 @@ function renderRead(result, options = {}) {
   if (n.attested) out.push('Attested: ' + Object.entries(n.attested).map(([k, v]) => `${k} ${shortDigest(v)}`).join('  '));
   if (n.diagnostics?.length) out.push(...diagnosticsBlock(n.diagnostics));
   if (failed) {
-    const step = typeof result?.next === 'string' ? result.next : nextStep(code, 'read');
-    out.push(wrap('Next: ' + step, '', WIDTH, wrapOpts));
+    out.push(wrap('Next: ' + readNextStep, '', WIDTH, wrapOpts));
   }
   if (n.shape === 'bare' && !code && !isObject(n.content)) out.push(pretty(result));
   return out.join('\n') + '\n';
