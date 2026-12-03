@@ -50,11 +50,11 @@
   ],
   "accepted_core": {
     "version": "0.37.13",
-    "tar_sha256": "78263252f1af3c377a74cd0c2b0dceccd8a071a799ccc7bfc9a86674eda13021"
+    "tar_sha256": "883e949fba6358885546712d1492e3f668201303761fb77ab587ada782d4f58f"
   },
   "accepted_read": {
     "version": "0.13.7",
-    "tar_sha256": "13d85c07d3bcd38d194266c39a19ec2791b5ced3b9ffe8fd5b0310771834016d"
+    "tar_sha256": "dfb87766b6b78f606c8feff7311a1021bf9a0a3407101a57b18899746d1e412a"
   },
   "release_state": "STABLE_RELEASE_CANDIDATE",
   "authority_limit": "Producer observation, filesystem save, Core admission and explicit local read permission do not establish authorship, human confirmation, Creation completion, task adoption or action authorization.",

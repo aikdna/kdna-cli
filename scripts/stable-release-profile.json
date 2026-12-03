@@ -6,12 +6,12 @@
     {
       "name": "@aikdna/kdna-core",
       "version": "0.37.13",
-      "sha256": "78263252f1af3c377a74cd0c2b0dceccd8a071a799ccc7bfc9a86674eda13021"
+      "sha256": "883e949fba6358885546712d1492e3f668201303761fb77ab587ada782d4f58f"
     },
     {
       "name": "@aikdna/kdna-read",
       "version": "0.13.7",
-      "sha256": "13d85c07d3bcd38d194266c39a19ec2791b5ced3b9ffe8fd5b0310771834016d"
+      "sha256": "dfb87766b6b78f606c8feff7311a1021bf9a0a3407101a57b18899746d1e412a"
     }
   ]
 }
