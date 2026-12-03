@@ -1,5 +1,11 @@
 # Stable CLI change notes
 
+## CLI 0.47.2
+
+- Binds Core `0.37.13` and Read `0.13.7` for historical exact reads.
+- Supports explicit password-slot selection for protected inspections, reads, and sessions.
+- Aligns the optional CBOR extractor lock with the installed dependency graph.
+
 ## CLI 0.47.1
 
 This source keeps the exact published Core `0.37.12` and Read `0.13.6` companion pair and fixes human-format CLI argument-conflict diagnostics alongside CI workflow hygiene: `KDNA_ARGUMENT_CONFLICT` now resolves conflict-specific `Next:` remediation across all 11 parser conflict reasons (including `--section`, `--assets`, `--draft`, `--password-*`, `--metadata`, `--session`, and `--compact` / `--format human`), generalizes `kdna explain KDNA_ARGUMENT_CONFLICT` so non-compact conflicts never print misleading `--compact` advice, surfaces conflicting `flags:` in `Detail:`, and deduplicates identical `Hint:` and `Next:` lines; repository CI aligns `github/codeql-action/{init,autobuild,analyze}` at `4.39.5` and configures `.github/dependabot.yml` to suppress updates against the frozen preserved `/retired` baseline. Earlier published coordinates remain in place, including CLI `0.47.0`.

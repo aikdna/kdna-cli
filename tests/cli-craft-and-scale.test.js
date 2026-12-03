@@ -232,7 +232,7 @@ test('human rendering & review: CJK wrap, --no-wrap, closure notes & Qualified b
     assert.doesNotMatch(selRun.stdout, /触发条\n|替代限\n/);
     assert.match(selRun.stdout, /Qualified by: j:03/);
     assert.match(selRun.stdout, /Related judgment \(closure\) j:03/);
-    // On bundled read@0.13.6, reduced closure peers j:02 & j:03 preserve Scope/Boundaries/Misuse directly!
+    // On bundled read@0.13.7, reduced closure peers j:02 & j:03 preserve Scope/Boundaries/Misuse directly!
     assert.match(selRun.stdout, /若立刻停手会造成更大不可逆损害，须先计算安全停点再退出。/);
     assert.match(selRun.stdout, /不得把止损规则曲解为在无证据情况下随意放弃核心承诺。/);
     assert.doesNotMatch(selRun.stdout, /\[Note: closure boundaries\/exceptions reduced/);
@@ -274,7 +274,7 @@ test('human rendering & review: CJK wrap, --no-wrap, closure notes & Qualified b
     assert.equal(closurePeer.state, 'reduced');
     assert.equal(typeof closurePeer.handle_id, 'string');
 
-    // Forward-compat check: read@0.13.6 deferred_summary, catalog_overview, & preserved closure boundaries render cleanly
+    // Forward-compat check: read@0.13.7 deferred_summary, catalog_overview, & preserved closure boundaries render cleanly
     const futureBody = {
       view_contract: 'kdna.read.model-view/0.2.0',
       view: 'body',
@@ -760,17 +760,17 @@ function rewriteStoredZipEntry(zipBytes, entryName, replacementBytes) {
   return Buffer.concat([...localParts, cdBuf, eocd]);
 }
 
-test('bundled Core 0.37.12 + Read 0.13.6 live contracts: catalog_overview, deferred_summary, preserved closure constraints, doctor tuple, and pre-schema LOADER_VERSION_UNSUPPORTED', () => {
+test('bundled Core 0.37.13 + Read 0.13.7 live contracts: catalog_overview, deferred_summary, preserved closure constraints, doctor tuple, and pre-schema LOADER_VERSION_UNSUPPORTED', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-live-contracts-'));
   try {
-    // 1. Doctor reports exact 0.47.1 / 0.37.12 / 0.13.6 tuple as ok
+    // 1. Doctor reports exact 0.47.2 / 0.37.13 / 0.13.7 tuple as ok
     const docRes = runCli(['doctor']);
     assert.equal(docRes.status, 0, docRes.stdout + docRes.stderr);
     const doc = JSON.parse(docRes.stdout);
     assert.equal(doc.status, 'ok');
-    assert.equal(doc.packages.cli.version, '0.47.1');
-    assert.equal(doc.packages.core.version, '0.37.12');
-    assert.equal(doc.packages.read.version, '0.13.6');
+    assert.equal(doc.packages.cli.version, '0.47.2');
+    assert.equal(doc.packages.core.version, '0.37.13');
+    assert.equal(doc.packages.read.version, '0.13.7');
 
     // Create a rich asset via real CLI
     const draftPath = path.join(dir, 'live.draft.json');
@@ -778,10 +778,10 @@ test('bundled Core 0.37.12 + Read 0.13.6 live contracts: catalog_overview, defer
     fs.writeFileSync(draftPath, JSON.stringify(makeRichZhDraft(), null, 2));
     assert.equal(runCli(['create', '--draft', draftPath, '--output', assetPath, '--allow-create', '--no-checksums']).status, 0);
 
-    // 2. Live L0 catalog (--view body AND --view raw) emits native content.catalog_overview from Read 0.13.6
+    // 2. Live L0 catalog (--view body AND --view raw) emits native content.catalog_overview from Read 0.13.7
     const catBody = JSON.parse(runCli(['read', assetPath, '--mode', 'catalog', '--allow-read']).stdout);
     assert.equal(catBody.status, 'catalog_only');
-    assert.ok(catBody.content.catalog_overview, 'Read 0.13.6 body catalog must emit content.catalog_overview');
+    assert.ok(catBody.content.catalog_overview, 'Read 0.13.7 body catalog must emit content.catalog_overview');
     assert.equal(catBody.content.catalog_overview.title, '中文判断渲染与验证套件');
     assert.equal(catBody.content.catalog_overview.version, '1.1.0');
     assert.equal(catBody.content.catalog_overview.highest_question, '如何在多判断资产中完整保留边界、例外与章节结构？');
@@ -789,21 +789,21 @@ test('bundled Core 0.37.12 + Read 0.13.6 live contracts: catalog_overview, defer
     assert.equal(catBody.content.catalog_overview.deferred_counts.examples, 1);
 
     const catRaw = JSON.parse(runCli(['read', assetPath, '--mode', 'catalog', '--view', 'raw', '--allow-read']).stdout);
-    assert.ok(catRaw.envelope.content.catalog_overview, 'Read 0.13.6 raw catalog must also emit content.catalog_overview');
+    assert.ok(catRaw.envelope.content.catalog_overview, 'Read 0.13.7 raw catalog must also emit content.catalog_overview');
     assert.equal(catRaw.envelope.content.catalog_overview.sections.length, 2);
 
     // 3. Live exact_selection (--view body) emits native content.deferred_summary and preserves closure boundaries
     const selBody = JSON.parse(runCli(['read', assetPath, '--mode', 'exact_selection', '--judgment-id', 'j:01', '--allow-read']).stdout);
     assert.equal(selBody.status, 'ready');
-    assert.ok(selBody.content.deferred_summary, 'Read 0.13.6 body read must emit content.deferred_summary');
+    assert.ok(selBody.content.deferred_summary, 'Read 0.13.7 body read must emit content.deferred_summary');
     assert.equal(selBody.content.deferred_summary.counts_by_kind.example, 1);
     assert.equal(selBody.content.deferred_summary.items[0].id, 'example:j:01');
     assert.equal(typeof selBody.content.deferred_summary.items[0].handle_id, 'string');
     const reducedJ3 = selBody.content.closure.find(n => n.role === 'judgment' && n.value?.id === 'j:03');
     assert.ok(reducedJ3 && reducedJ3.state === 'reduced', 'j:03 must remain a reduced closure peer');
-    assert.ok(reducedJ3.value.scope?.statement, 'Read 0.13.6 must preserve scope on reduced closure peer');
-    assert.equal(reducedJ3.value.boundaries?.state, 'provided', 'Read 0.13.6 must preserve boundaries on reduced closure peer');
-    assert.equal(reducedJ3.value.misuse?.state, 'provided', 'Read 0.13.6 must preserve misuse on reduced closure peer');
+    assert.ok(reducedJ3.value.scope?.statement, 'Read 0.13.7 must preserve scope on reduced closure peer');
+    assert.equal(reducedJ3.value.boundaries?.state, 'provided', 'Read 0.13.7 must preserve boundaries on reduced closure peer');
+    assert.equal(reducedJ3.value.misuse?.state, 'provided', 'Read 0.13.7 must preserve misuse on reduced closure peer');
 
     // 4. Live pre-schema min_loader_version rejection (99.0.0 + unknown future field) emits LOADER_VERSION_UNSUPPORTED / READ_UNSUPPORTED_VERSION
     const origBytes = fs.readFileSync(assetPath);
@@ -823,7 +823,7 @@ test('bundled Core 0.37.12 + Read 0.13.6 live contracts: catalog_overview, defer
     const valCode = valFutureJson.code ?? valFutureJson.reason ?? valFutureJson.diagnostics?.[0]?.code;
     assert.equal(valCode, 'LOADER_VERSION_UNSUPPORTED', JSON.stringify(valFutureJson));
     assert.match(valFuture.stdout, /99\.0\.0/);
-    assert.match(valFuture.stdout, /0\.37\.12/);
+    assert.match(valFuture.stdout, /0\.37\.13/);
 
     const readFuture = runCli(['read', futureAssetPath, '--mode', 'catalog', '--allow-read']);
     assert.equal(readFuture.status, 1);
@@ -981,7 +981,7 @@ test('release hygiene: changelog completeness gate passes on live repo and block
   assert.ok(live.documented.has('0.42.0'));
   assert.ok(live.documented.has('0.46.0'));
   assert.ok(live.documented.has('0.47.0'));
-  assert.ok(live.documented.has('0.47.1'));
+  assert.ok(live.documented.has('0.47.2'));
 
   // Negative control: undocumented tag fails
   const missing = checkChangelog({ root: repoRoot, tags: ['0.46.0', '0.99.0'] });

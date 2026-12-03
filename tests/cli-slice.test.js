@@ -47,42 +47,42 @@ function session(makeRequest, args=[]) {
  });
 }
 test('exact package/source record retains the public tuple and same Core module identity',()=>{
- assert.equal(pkg.version,'0.47.1');assert.equal(pkg.dependencies['@aikdna/kdna-core'],'0.37.12');assert.equal(pkg.dependencies['@aikdna/kdna-read'],'0.13.6');
+ assert.equal(pkg.version,'0.47.2');assert.equal(pkg.dependencies['@aikdna/kdna-core'],'0.37.13');assert.equal(pkg.dependencies['@aikdna/kdna-read'],'0.13.7');
  assert.equal(binding.tuple.read,'kdna.read/0.7.0-candidate');assert.equal(binding.tuple.container,'0.6.0');
  assert.deepEqual(binding.route_contracts, [
   {
     "file": "sections/contract.json",
     "bytes": 375511,
-    "sha256": "7001537c50a460d196caca651ff37f9c6829721fadc7e152ab4e0274335456c5"
+    "sha256": "d1cc249d345f72d53dd5373d8674eb113399cff922018a0ff9bfc41fcb014a0b"
   },
   {
     "file": "sectionbytes/contract.json",
     "bytes": 14738,
-    "sha256": "09ab78869ebacc3f55567d453b206f98a53ea9a48b313999dce3f6724d5ac9f6"
+    "sha256": "72206bd77300c504d1043d20c00a7764c1baaf7eec1f22edda575ed4c4d5a5c8"
   },
   {
     "file": "retained/contract.json",
     "bytes": 28204,
-    "sha256": "31d98c520af766f24bd7e6cd125cb3afc9f273a31a43cb3224236749514ec03c"
+    "sha256": "8341d84f6ab729a42e875c12d39367ca606d2b0a83ff667c0ac8e1c320cfffcb"
   },
   {
     "file": "creation06/contract.json",
     "bytes": 25872,
-    "sha256": "8d0b821a0417d1ec4f5af559ee216a57646a873498a3faf13dbff2d1ee4e0f46"
+    "sha256": "f0e72a8b111427dee5ebc876f9743c11a8a30390bf741e5e9be764496c062f7c"
   },
   {
     "file": "source06/contract.json",
     "bytes": 26180,
-    "sha256": "83aa2c67c8d077f308be72f61a90fb42661d156125505b848f29cb533b1804a8"
+    "sha256": "c07a050fa463da5f0ae1df5e53c2e507779b2841a8392397475c0236995cb412"
   },
   {
     "file": "migration06/contract.json",
     "bytes": 21657,
-    "sha256": "46ad80c4c7f6e208d46bbbd74e38b1cbf1e70454682dc9382a1fe625f82d9d38"
+    "sha256": "e02d40bcf25d2d4558b953ed63c33726de8109af54cd4a9ffb0465045e2cbba1"
   }
 ]);
- assert.equal(binding.accepted_core.tar_sha256,'55735b9fdcc2196e4c9382a4a6762c9dbba4c0204a057f084ac1826f45512484');
- assert.equal(binding.accepted_read.tar_sha256,'ab6cfeb7dbc76e9a1854b2e963f8d6c6d1a21c85c929cc7666a467f06da69160');
+ assert.equal(binding.accepted_core.tar_sha256,'78263252f1af3c377a74cd0c2b0dceccd8a071a799ccc7bfc9a86674eda13021');
+ assert.equal(binding.accepted_read.tar_sha256,'13d85c07d3bcd38d194266c39a19ec2791b5ced3b9ffe8fd5b0310771834016d');
  const readLocal=createRequire(local.resolve('@aikdna/kdna-read/retained-sections-node'));
  assert.equal(local.resolve('@aikdna/kdna-core/retained-sections-node'),readLocal.resolve('@aikdna/kdna-core/retained-sections-node'));
  assert.deepEqual(Object.keys(local('@aikdna/kdna-cli')),['run']);assert.equal(pkg.types,undefined);
