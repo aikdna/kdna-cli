@@ -3,11 +3,11 @@
   "archives": [
     {
       "name": "@aikdna/kdna-core",
-      "version": "0.37.12",
-      "file": "aikdna-kdna-core-0.37.12.tgz",
-      "sha256": "55735b9fdcc2196e4c9382a4a6762c9dbba4c0204a057f084ac1826f45512484",
-      "bytes": 768297,
-      "integrity": "sha512-WlAuuhgQAFViMcAAEGxQq4RZeU5ECd0jI8sxzeDZMjrkQJB/+ulNqn0x+0VsBSlWDmQZBneSN1z15jfS04eaQA==",
+      "version": "0.37.13",
+      "file": "aikdna-kdna-core-0.37.13.tgz",
+      "sha256": "78263252f1af3c377a74cd0c2b0dceccd8a071a799ccc7bfc9a86674eda13021",
+      "bytes": 766999,
+      "integrity": "sha512-hna1Wmz0WhXIzghSo2TUR7C9yWUsCBhBkBrNy+k6QFUTsMxHSalqLBlINsFR8HPjFEqdLxaqqk0tgntHxBHxUw==",
       "members": 325,
       "license": "Apache-2.0",
       "licenseMembers": [
@@ -27,12 +27,12 @@
     },
     {
       "name": "@aikdna/kdna-read",
-      "version": "0.13.6",
-      "file": "aikdna-kdna-read-0.13.6.tgz",
-      "sha256": "ab6cfeb7dbc76e9a1854b2e963f8d6c6d1a21c85c929cc7666a467f06da69160",
-      "bytes": 346830,
-      "integrity": "sha512-ES1u4f9sHMnrjy/5WPdjm7JhSxi8buuNECEHEXYVUK0mXnty6pnrYtUtrxFM4EzaWEo3+p1HbSGU6i3lBMD5ww==",
-      "members": 99,
+      "version": "0.13.7",
+      "file": "aikdna-kdna-read-0.13.7.tgz",
+      "sha256": "13d85c07d3bcd38d194266c39a19ec2791b5ced3b9ffe8fd5b0310771834016d",
+      "bytes": 349665,
+      "integrity": "sha512-zDqfG4CkuecXvF980wdgi6iNr3z8Uqqv9gzvReXYIZo1TORddmW2vbvF24xteFKis8oxV+vc7sHrBIxSA8GMeg==",
+      "members": 102,
       "license": "Apache-2.0",
       "licenseMembers": [
         {

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.47.2 (2026-12-04)
+
+- Binds Core `0.37.13` and Read `0.13.7` for historical exact reads.
+- Supports explicit password-slot selection for protected inspections, reads, and sessions.
+- Aligns the optional CBOR extractor lock with the installed dependency graph.
+
 ## 0.47.1 (2026-12-02)
 
 - Render conflict-specific `Next:` remediation for `KDNA_ARGUMENT_CONFLICT` across all 11 CLI flag-conflict reasons, generalize `kdna explain KDNA_ARGUMENT_CONFLICT` so unrelated conflicts no longer hardcode `--compact` / `--format human`, surface `flags:` in `Detail:`, and avoid duplicating identical `Hint:` and `Next:` lines.
