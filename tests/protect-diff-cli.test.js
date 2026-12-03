@@ -5,6 +5,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { createRequire } = require("node:module");
+const { createHash, randomUUID } = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 
 const target = process.env.KDNA_CLI_TARGET_ROOT || path.resolve(__dirname, "..");
@@ -91,6 +93,56 @@ test("read of a protected asset returns the same judgments as the plain asset", 
   const refusal = run(["read", protectedAsset, "--mode", "catalog", "--allow-read"]);
   assert.equal(refusal.status, 1);
   assert.equal(last(refusal.stdout).code, "KDNA_PASSWORD_REQUIRED");
+});
+
+test("a recovery passphrase opens only the explicitly selected slot across local CLI routes", async () => {
+  const load = createRequire(path.join(target, "package.json"));
+  const source = load("@aikdna/kdna-core/source-sections-node");
+  const { tuple } = load("./public-contract-binding.json");
+  const plainBytes = fs.readFileSync(plain);
+  const expected_A = "sha256:" + createHash("sha256").update(plainBytes).digest("hex");
+  const signature_policy = { requireSignature: false, expectedPublicKeyHex: null };
+  const admission = operation => source.admitSourceOperationRequest({
+    request_id: "test:" + randomUUID(), tuple, operation, expected_A, timeout_ms: 60000, signature_policy,
+  });
+  const authority = source.createNativeSourceOperationAuthority(() => true);
+  const opened = await source.openSectionSourceNode(plainBytes, admission("open_source").request, authority);
+  assert.equal(opened.status, "source_opened");
+  const recovery = Buffer.from("synthetic recovery phrase for slot one");
+  const produced = await source.protectSectionSourceNode(plainBytes, admission("protect_source").request, authority, {
+    kind: "password", asset_uid: opened.source.manifest.asset_uid,
+    entitlement: { profile: "password", offline: true }, checksums: true, signature: "none",
+    slots: ["primary", "recovery"].map(slot => ({ slot, kdf_profile: "scrypt-sha256" })),
+  }, () => ({ passwords: [{ slot: "primary", password: Buffer.from("synthetic primary slot credential") }, { slot: "recovery", password: recovery }] }));
+  assert.equal(produced.status, "produced");
+  const asset = path.join(dir, "multi-slot.kdna"), passwordPath = path.join(dir, "recovery.txt");
+  fs.writeFileSync(asset, produced.bytes);
+  fs.writeFileSync(passwordPath, recovery, { mode: 0o600 });
+  const passwordArgs = ["--password-file", passwordPath];
+  const recoveryArgs = [...passwordArgs, "--slot-index", "1"];
+  assert.equal(last(run(["inspect", asset, ...passwordArgs]).stdout).code, "PROTECTION_AUTHENTICATION_FAILED");
+  for (const args of [
+    ["inspect", asset], ["validate", asset, "--system"],
+    ["read", asset, "--allow-read", "--mode", "exact_selection", "--judgment-id", "update:order"],
+    ["review", asset, "--allow-read", "--format", "json"],
+    ["unprotect", asset, "--output", path.join(dir, "recovered.kdna")],
+  ]) {
+    const result = run([...args, ...recoveryArgs]);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.ok(!result.stdout.includes(recovery.toString()));
+  }
+  const diff = run(["diff", protectedAsset, asset, "--left-password-file", passwordFile,
+    "--right-password-file", passwordPath, "--right-slot-index", "1"]);
+  assert.equal(diff.status, 0, diff.stdout + diff.stderr);
+  const request = { request_id: "test:recovery-catalog", tuple, mode: "catalog", budget_bytes: 1000000, selection: null, handle: null };
+  const session = run(["read", asset, "--allow-read", "--session", ...recoveryArgs], { input: JSON.stringify(request) + "\n" });
+  assert.equal(session.status, 0, session.stdout + session.stderr);
+  assert.ok(last(session.stdout).content.catalog.some(row => row.judgment_id === "update:order"));
+  for (const index of ["-1", "01", "16", "Infinity"]) {
+    assert.equal(run(["inspect", asset, ...passwordArgs, "--slot-index", index]).status, 2);
+  }
+  assert.equal(run(["inspect", asset, "--slot-index", "1"]).status, 2);
+  assert.equal(run(["inspect", asset, ...passwordArgs, "--slot-index", "2"]).status, 1);
 });
 
 test("--compact keeps the answer's judgments and is much smaller than the default body", () => {
