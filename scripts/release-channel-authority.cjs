@@ -1321,7 +1321,7 @@ function smoke(options) {
         invocation,
         [
           'install',
-          ...(options.requireRelease === false ? ['--offline'] : ['--prefer-online']),
+          ...(consumerLock ? ['--offline', '--package-lock=false'] : ['--prefer-online']),
           '--ignore-scripts',
           '--omit=optional',
           '--no-audit',
