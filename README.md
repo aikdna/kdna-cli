@@ -87,6 +87,7 @@ kdna create authored.json --output asset.kdna --allow-create
 kdna protect asset.kdna --output protected.kdna --password-prompt
 kdna inspect protected.kdna --metadata --format human
 kdna inspect protected.kdna --password-env KDNA_PASS
+kdna inspect protected.kdna --password-env KDNA_RECOVERY --slot-index 1
 kdna unprotect protected.kdna --output restored.kdna --password-env KDNA_PASS
 kdna validate asset.kdna
 
@@ -106,6 +107,12 @@ kdna convert asset.kdna --expected-a 'sha256:<64-lowercase-hex-digits>' --output
 ```
 
 ### Key Behavioral Notes
+
+For a container with multiple password slots, use `--slot-index` with the
+matching passphrase source on `inspect`, `validate`, `read`, `review` or
+`unprotect`. Indices range from `0` to `15` and default to `0`. For `diff`
+with separate passphrases, `--left-slot-index` and `--right-slot-index`
+select the slot on each side.
 
 - **Authoring drafts (`init`, `validate-input`, `compile`):** `init` generates a `kdna.draft/1` document across four cross-domain modes (`minimal`, `interview`, `works`, `research`) in English (`--lang en`, default) or Chinese (`--lang zh`) using canonical ASCII method-role keys (legacy Chinese role keys remain accepted in drafts and on admission). `kdna.draft/1` supports minimal drafts unchanged as well as optional `creator`, `worldview`, `value_order`, `sources` / `source_refs`, `sections` (`extension:reading-sections`), `relationships`, `exceptions` (`waive` or `replace_boundary`), `misuse`, `form: "rule"` (`formation_rule`), and open/undecided questions (`answer_kind: "other"` + `answer_other`). Omitting `method` on a draft judgment records that absence explicitly via `method.term: "other"`. Pass `--example` for an immediately compilable starter, or omit it for `TODO:` prompts checked before `compile` and `create --draft`. `validate-input` checks drafts, full authored JSON, and `source-open` `.edits` documents. See [`docs/authoring-field-reference.md`](./docs/authoring-field-reference.md).
 - **Selective reading (`read` & `review`):** `catalog` lists judgment IDs without bodies; `exact_selection` returns the chosen judgments together with their mandatory supporting and qualifying context (`--judgment-id` may repeat or take a comma-separated list; `--compact` trims wrapper envelopes while keeping every safety boundary, conditional exception, reason, example, and relation intact; `--budget` defaults to `1000000` bytes on `catalog` / `exact_selection` and `4000000` bytes on `whole_asset`). `kdna review <asset.kdna> --allow-read [--format markdown|human|json] [--output <review.md>]` renders a complete one-page author review sheet (asset scope, shared declarations, every judgment, rule conditions, open-question markers, boundaries, conditional exceptions with trigger `when` and `replace_limit`/`waive`, misuse warnings, and related judgments) for human sign-off. `--format human` renders `inspect`, `validate`, `read`, `review`, `protect`, `unprotect`, and `diff` in clean plain text (using English method-role labels on English works and localized Chinese labels on Chinese works). See [`docs/consumption-runtime.md`](./docs/consumption-runtime.md).

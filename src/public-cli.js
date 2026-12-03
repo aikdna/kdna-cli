@@ -137,6 +137,7 @@ const COMMAND_HELP = {
   ],
   unprotect: [
     'kdna unprotect <protected.kdna> --output <plain.kdna> (--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>) [--format json|human]',
+    '  [--slot-index <0-15>] Selects the password slot (default 0).',
     '  Offline decryption of a password-protected 0.6.0 container back to an unprotected 0.6.0 section',
     '  container, preserving manifest, payload and attachment members; never replaces an existing file.',
   ],
@@ -149,10 +150,12 @@ const COMMAND_HELP = {
     '  relations and downstream affected judgments. --format human suppresses internal IR edge',
     '  and ID wiring noise by default; pass --verbose (or --format json) for complete details.',
     '  Shared --password-* serves every protected side; use --left-password-* / --right-password-* for rotated passphrases.',
+    '  Use --slot-index <0-15> with a shared password, or --left-slot-index and --right-slot-index with side-specific passwords.',
   ],
   review: [
     'kdna review <asset.kdna> --allow-read [--format markdown|human|json] [--output <review.md>]',
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
+    '  [--slot-index <0-15>] Selects the password slot (default 0).',
     '  Renders a complete one-page author review sheet (asset scope, shared declarations, every',
     '  judgment with method, reasons, boundaries, conditional exceptions, misuse warnings, examples',
     '  and relationships) without truncation. Requires explicit --allow-read; --output never',
@@ -161,11 +164,13 @@ const COMMAND_HELP = {
   inspect: [
     'kdna inspect <asset.kdna> [--metadata] [--json] [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
+    '  [--slot-index <0-15>] Selects the password slot (default 0).',
     '  --metadata reads only the unencrypted outer kdna.json manifest (useful before unlocking a protected asset).',
   ],
   validate: [
     'kdna validate <asset.kdna> [--json] [--system] [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
+    '  [--slot-index <0-15>] Selects the password slot (default 0).',
     '  --system adds warnings-only system-integrity checks: support cycles, a pair that is',
     '  both supported and in conflict, a withdrawn judgment with an active downstream, and',
     '  ordered declarations that repeat an entry or rank fewer items than their scope. A',
@@ -176,6 +181,7 @@ const COMMAND_HELP = {
     '  [--asset-id <id> --asset-version <version>] [--judgment-id <id[,id...]>] [--section <id>]',
     '  [--view body|full|raw] [--view-accept <model-view-contract>] [--compact] [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
+    '  [--slot-index <0-15>] Selects the password slot (default 0), including in a session.',
     '  --mode defaults to catalog; --budget defaults to 1000000 bytes for catalog and exact_selection,',
     '  or 4000000 bytes for whole_asset.',
     '  --judgment-id may repeat or carry a comma-separated list: with exact_selection and no --session the',
@@ -484,6 +490,7 @@ function parse(argv) {
     '--password-fd', '--password-file', '--password-env',
     '--left-password-fd', '--left-password-file', '--left-password-env',
     '--right-password-fd', '--right-password-file', '--right-password-env',
+    '--slot-index', '--left-slot-index', '--right-slot-index',
     '--format',
   ]);
   const booleanFlags = new Set([
@@ -554,17 +561,18 @@ function parse(argv) {
     : command === 'compile' ? ['--output', '--format', '--no-wrap', '--json']
     : command === 'validate-input' ? ['--format', '--no-wrap', '--json']
     : command === 'create' ? ['--output', '--allow-create', '--json', '--draft', '--format', '--no-wrap', '--no-checksums']
-    : command === 'protect' || command === 'unprotect' ? ['--output', '--format', '--no-wrap', '--json', ...sharedPw]
-    : command === 'diff' ? ['--format', '--verbose', '--no-wrap', '--json', ...sharedPw, ...leftPw, ...rightPw]
-    : command === 'review' ? ['--allow-read', '--format', '--output', '--json', ...sharedPw]
+    : command === 'protect' ? ['--output', '--format', '--no-wrap', '--json', ...sharedPw]
+    : command === 'unprotect' ? ['--output', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
+    : command === 'diff' ? ['--format', '--verbose', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
+    : command === 'review' ? ['--allow-read', '--format', '--output', '--json', '--slot-index', ...sharedPw]
     : command === 'source-open' ? ['--expected-a', '--output', '--allow-source', '--json']
     : command === 'source-pack' ? ['--expected-a', '--edits', '--output', '--allow-source', '--json']
     : command === 'convert' ? ['--expected-a', '--output', '--allow-source', '--json']
-    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--budget', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', ...sharedPw]
-    : command === 'validate' ? ['--json', '--system', '--format', '--no-wrap', ...sharedPw]
+    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--budget', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', '--slot-index', ...sharedPw]
+    : command === 'validate' ? ['--json', '--system', '--format', '--no-wrap', '--slot-index', ...sharedPw]
     : command === 'doctor' ? ['--json', '--format', '--no-wrap']
     : command === 'explain' ? ['--list', '--json', '--format', '--no-wrap']
-    : ['--json', '--format', '--no-wrap', '--metadata', ...sharedPw];
+    : ['--json', '--format', '--no-wrap', '--metadata', '--slot-index', ...sharedPw];
   const disallowedFlag = Object.keys(options).find(k => !allowed.includes(k));
   if (disallowedFlag) {
     const tailoredHint = (command === 'validate' || command === 'inspect') && disallowedFlag === '--allow-read'
@@ -584,6 +592,13 @@ function parse(argv) {
   }
   if (sharedPwCount > 0 && (leftPwCount > 0 || rightPwCount > 0)) {
     return conflict(Object.keys(options).filter(k => k.includes('password')), 'mixed_shared_and_sided_password_sources', 'Use either shared --password-* OR side-specific --left-password-* / --right-password-*, not both.');
+  }
+  for (const [flag, sources, count] of [['--slot-index', sharedPw, sharedPwCount], ['--left-slot-index', leftPw, leftPwCount], ['--right-slot-index', rightPw, rightPwCount]]) {
+    if (options[flag] === undefined) continue;
+    if (!/^(?:[0-9]|1[0-5])$/.test(options[flag])) {
+      return badArg(flag, options[flag], 'invalid_slot_index', `${flag} must be an integer from 0 through 15.`);
+    }
+    if (count === 0) return badArg(flag, options[flag], 'slot_requires_password_source', `${flag} requires one of ${sources.join(', ')}.`);
   }
   for (const fdKey of ['--password-fd', '--left-password-fd', '--right-password-fd']) {
     if (options[fdKey] !== undefined && !/^(?:[3-9]|[1-9][0-9]+)$/.test(options[fdKey])) {
@@ -656,7 +671,7 @@ function parse(argv) {
     if (options['--password-prompt'] === true) {
       return conflict(['--session', '--password-prompt'], 'session_owns_stdin', 'Use --password-env, --password-file, or --password-fd with --session.');
     }
-    const disallowedInSession = Object.keys(options).find(k => !['--view', '--view-accept', '--format', '--assets', '--password-fd', '--password-file', '--password-env'].includes(k) && valued.has(k));
+    const disallowedInSession = Object.keys(options).find(k => !['--view', '--view-accept', '--format', '--assets', '--password-fd', '--password-file', '--password-env', '--slot-index'].includes(k) && valued.has(k));
     if (disallowedInSession) {
       return badArg(disallowedInSession, options[disallowedInSession], 'flag_not_allowed_with_session', `${disallowedInSession} cannot be combined with --session; send per-request fields on stdin instead.`);
     }
@@ -1385,6 +1400,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   // or file — never from argv — is read once per side per run and is zeroed
   // when the run ends.
   const passwordCache = new Map();
+  const slotFor = side => Number(options[side === 'shared' ? '--slot-index' : `--${side}-slot-index`] ?? options['--slot-index'] ?? 0);
   const passwordBytes = async (side = 'shared', { confirm = false, promptText } = {}) => {
     const prefix = side === 'left' ? '--left-password-' : side === 'right' ? '--right-password-' : '--password-';
     const hasSideSpecific = (side === 'left' || side === 'right')
@@ -1443,7 +1459,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           action_authorized: false,
         };
       }
-      const admitted = await admitProtectedWithPassword(bytes, password, { now });
+      const admitted = await admitProtectedWithPassword(bytes, password, { now, slotIndex: slotFor(side) });
       assertActive();
       if (admitted.status !== 'accepted') return { status: 'rejected', code: admitted.code, stage: 'protected_admission', action_authorized: false };
       cleanups.push(() => admitted.dispose());
@@ -1501,7 +1517,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     try { bytes = await readAssetBytes(file, assertActive); }
     catch { assertActive(); return unavailable('KDNA_ASSET_INPUT_INVALID', { value: file, reason: 'unreadable_or_not_regular_file' }, { human: humanOutput, commandName: 'unprotect', noWrap }); }
     assertActive();
-    const result = await unprotectAsset(bytes, password, { now });
+    const result = await unprotectAsset(bytes, password, { now, slotIndex: slotFor('shared') });
     assertActive();
     if (result.status !== 'produced') {
       await emitResult({ status: 'rejected', code: result.code ?? 'KDNA_UNPROTECT_FAILED', stage: 'unprotect', action_authorized: false, creation_accepted: false }, r => renderRejectionHuman('unprotect', r, { noWrap }));

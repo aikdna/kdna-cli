@@ -262,7 +262,7 @@ async function protectAsset(plainBytes, passwordBytes, { expectedA, now } = {}) 
   } catch { return failure('KDNA_PROTECT_UNAVAILABLE'); }
 }
 
-async function unprotectAsset(protectedBytes, passwordBytes, { expectedA, now } = {}) {
+async function unprotectAsset(protectedBytes, passwordBytes, { expectedA, now, slotIndex = 0 } = {}) {
   const clock = now || Date.now;
   try {
     if (!(protectedBytes instanceof Uint8Array) || !(passwordBytes instanceof Uint8Array) || passwordBytes.length === 0) return failure('KDNA_UNPROTECT_INPUT_INVALID');
@@ -306,7 +306,7 @@ async function unprotectAsset(protectedBytes, passwordBytes, { expectedA, now } 
       protectedBytes,
       openReq.request,
       authority,
-      { credential: { kind: 'password', password: new Uint8Array(passwordBytes) }, signaturePolicy: NO_SIGNATURE },
+      { credential: { kind: 'password', password: new Uint8Array(passwordBytes), slotIndex }, signaturePolicy: NO_SIGNATURE },
       { kind: 'local', clock },
       host,
     );
@@ -346,7 +346,7 @@ async function unprotectAsset(protectedBytes, passwordBytes, { expectedA, now } 
 function wholeRequest() {
   return getSections().admitProtectedPayloadRequest({ request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: 1048576, mode: 'whole_asset', selection: null, handle: null });
 }
-async function admitProtectedWithPassword(bytes, passwordBytes, { now } = {}) {
+async function admitProtectedWithPassword(bytes, passwordBytes, { now, slotIndex = 0 } = {}) {
   const clock = now || Date.now;
   const sections = getSections();
   let operation = null;
@@ -356,7 +356,7 @@ async function admitProtectedWithPassword(bytes, passwordBytes, { now } = {}) {
     if (request.channel !== 'admitted_request') return failure('KDNA_PROTECTED_REQUEST_REJECTED');
     const authority = sections.createProtectedPayloadReadAuthority(() => true);
     const admission = await sections.admitProtectedSectionNode(bytes, request.request, authority,
-      { credential: { kind: 'password', password: new Uint8Array(passwordBytes) }, signaturePolicy: NO_SIGNATURE }, { kind: 'local', clock });
+      { credential: { kind: 'password', password: new Uint8Array(passwordBytes), slotIndex }, signaturePolicy: NO_SIGNATURE }, { kind: 'local', clock });
     if (admission.status !== 'accepted') return coreFailure(admission, 'KDNA_PROTECTED_ADMISSION_FAILED');
     operation = admission.operation;
     const view = sections.inspectProtectedPayloadSnapshot(admission.snapshot);
