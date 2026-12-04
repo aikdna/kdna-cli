@@ -1,5 +1,9 @@
 # Stable CLI change notes
 
+## CLI 0.47.3
+
+- Honor an explicit zero-byte budget for password-protected reads in one-shot commands and retained sessions. Zero-byte requests return a read error and omit judgment content. Authorized reads with sufficient budget return the selected judgment.
+
 ## CLI 0.47.2
 
 - Binds Core `0.37.13` and Read `0.13.7` for historical exact reads.
