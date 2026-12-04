@@ -3,7 +3,7 @@
 This guide covers CLI `0.47.3` and its exact native Core `0.37.13` and Read
 `0.13.7` archives.
 Use the [binding](../public-contract-binding.json) and
-[installation instructions](../README.md#local-validation-and-packaging)
+[installation instructions](../README.md#offline-verification--contract-boundaries)
 together; a matching version string alone is insufficient.
 
 ```sh
