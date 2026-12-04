@@ -1,8 +1,8 @@
-# KDNA CLI `0.47.2`
+# KDNA CLI `0.47.3`
 
-Official command-line interface (`@aikdna/kdna-cli@0.47.2`) for authoring, password-protecting/unprotecting, validating, reading, and comparing `.kdna` judgment works.
+Official command-line interface (`@aikdna/kdna-cli@0.47.3`) for authoring, password-protecting/unprotecting, validating, reading, and comparing `.kdna` judgment works.
 
-Public, local, and password-protected `.kdna` workflows in `@aikdna/kdna-cli@0.47.2` run offline on **Node.js `>=22`** and **permanently require no online account**.
+Public, local, and password-protected `.kdna` workflows in `@aikdna/kdna-cli@0.47.3` run offline on **Node.js `>=22`** and **permanently require no online account**.
 
 - **Website & KDNA Reader (macOS):** [aikdna.com](https://aikdna.com) · [Download KDNA Reader & KDNA Whitepaper v1.0.2](https://aikdna.com/en/downloads)
 - **Official Exemplars & Benchmarks (Account-Free):** [Case Studies & `.kdna` Downloads](https://aikdna.com/en/explore/systems) ([Human-Sounding Writing `v1.0.1`](https://aikdna.com/en/explore/human-writing) · [Code Review `v1.0.2`](https://aikdna.com/en/explore/code-review))
@@ -14,14 +14,14 @@ Public, local, and password-protected `.kdna` workflows in `@aikdna/kdna-cli@0.4
 
 ## Quick Start
 
-The install and password-slot examples use `0.47.2`. Use Node.js `>=22`.
+The install and password-slot examples use `0.47.3`. Use Node.js `>=22`.
 
 ```sh
 # Option A — Install globally so the `kdna` command is on PATH
-npm install -g @aikdna/kdna-cli@0.47.2
+npm install -g @aikdna/kdna-cli@0.47.3
 
-# Option B — Run any command below without installing globally by prefixing `npx -y @aikdna/kdna-cli@0.47.2`
-npx -y @aikdna/kdna-cli@0.47.2 --help
+# Option B — Run any command below without installing globally by prefixing `npx -y @aikdna/kdna-cli@0.47.3`
+npx -y @aikdna/kdna-cli@0.47.3 --help
 ```
 
 Five everyday workflows with a `.kdna` judgment work—every command below runs directly:
@@ -137,7 +137,7 @@ const exitCode = await run(['validate', '/absolute/path/asset.kdna'], process.st
 
 ## Offline Verification & Contract Boundaries
 
-`@aikdna/kdna-cli@0.47.2` binds to exact companion packages (`@aikdna/kdna-core@0.37.13` and `@aikdna/kdna-read@0.13.7`, container `0.6.0`, recorded in [`public-contract-binding.json`](./public-contract-binding.json)). See [`docs/native-delivery.md`](./docs/native-delivery.md) and [`examples/team-update/README.md`](./examples/team-update/README.md) for offline host setup:
+`@aikdna/kdna-cli@0.47.3` binds to exact companion packages (`@aikdna/kdna-core@0.37.13` and `@aikdna/kdna-read@0.13.7`, container `0.6.0`, recorded in [`public-contract-binding.json`](./public-contract-binding.json)). See [`docs/native-delivery.md`](./docs/native-delivery.md) and [`examples/team-update/README.md`](./examples/team-update/README.md) for offline host setup:
 
 ```sh
 npm ci --prefix release-surface/native-offline-host --offline --ignore-scripts --omit=optional --no-audit --no-fund

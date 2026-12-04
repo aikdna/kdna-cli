@@ -1,17 +1,14 @@
 # Exact native CLI delivery
 
-The stable distribution candidate CLI `0.47.2` uses exact Core
-`0.37.13` and Read `0.13.7`. Obtain it from the registry only after the
-corresponding approved release and exact registry artifacts are available. The CLI package includes its support
-guides and the synthetic author example. Its exact archive and the complete
-offline host are delivered separately; this page announces no additional
-download service for this candidate.
+CLI `0.47.3` uses exact Core `0.37.13` and Read `0.13.7`. The CLI package includes
+its support guides and the synthetic author example. For a standalone offline
+installation, use a delivery containing the CLI archive and its complete dependency graph.
 
 Obtain an authorized delivery containing `archives.json`, `package.json`,
 `package-lock.json` `LICENSE`, `LICENSE-DOCS`, `NOTICE`, and a `vendor/` directory with twelve exact `.tgz` files.
 Before installing, verify each archive's length, SHA256 and npm integrity against
 the delivered receipt. Verify the host manifest and lock hashes recorded in that receipt before installation. The host and lock must select those same twelve archives,
-including this CLI candidate, with relative `file:vendor/` locations. Same-version
+including this exact CLI version, with relative `file:vendor/` locations. Same-version
 checkouts and older archive receipts cannot substitute for those bytes.
 
 Use Node `22.23.1` for the reproducible environment. From the delivery directory:

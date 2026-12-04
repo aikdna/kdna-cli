@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.47.3
+
+- Honor explicit zero-byte budgets for password-protected reads in one-shot commands and retained sessions.
+
 ## 0.47.2 (2026-12-04)
 
 - Binds Core `0.37.13` and Read `0.13.7` for historical exact reads.
