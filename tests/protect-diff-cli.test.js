@@ -95,6 +95,64 @@ test("read of a protected asset returns the same judgments as the plain asset", 
   assert.equal(last(refusal.stdout).code, "KDNA_PASSWORD_REQUIRED");
 });
 
+test("protected exact reads honor zero and small byte budgets", async (t) => {
+  const { tuple } = require(path.join(target, "public-contract-binding.json"));
+  const { asset, judgments } = require(authored).payload;
+  const judgmentId = "update:order";
+  const statement = judgments.find((judgment) => judgment.id === judgmentId).core_expression.statement;
+  const selection = { asset_id: asset.asset_id, asset_version: asset.asset_version, judgment_ids: [judgmentId] };
+  const readArgs = ["read", protectedAsset, "--allow-read", "--view", "raw", "--slot-index", "0"];
+  const sufficient = 1000000;
+
+  function assertReady(stdout) {
+    const reply = JSON.parse(stdout);
+    assert.equal(reply.envelope.status, "ready");
+    assert.equal(reply.envelope.budget.limit_bytes, sufficient);
+    const judgment = reply.envelope.content.closure.find((node) => node.role === "judgment" && node.value.id === judgmentId);
+    assert.equal(judgment?.value.core_expression.statement, statement);
+  }
+
+  function assertRefused(stdout, code = "KDNA_PROTECTED_READ_FAILED") {
+    const reply = JSON.parse(stdout);
+    assert.equal(reply.code, code);
+    assert.ok(reply.content == null && reply.envelope?.content == null);
+    assert.ok(!stdout.includes(statement));
+  }
+
+  await t.test("one-shot read", () => {
+    const args = [...readArgs, "--mode", "exact_selection", "--judgment-id", judgmentId];
+    for (const budget of [0, 1]) {
+      const refused = run([...args, "--password-file", passwordFile, "--budget", String(budget)]);
+      assert.equal(refused.status, 1, `budget ${budget} must refuse`);
+      assertRefused(refused.stdout);
+    }
+    for (const budgetArgs of [[], ["--budget", String(sufficient)]]) {
+      const ready = run([...args, "--password-file", passwordFile, ...budgetArgs]);
+      assert.equal(ready.status, 0, ready.stderr);
+      assertReady(ready.stdout);
+    }
+    const wrong = run([...args, "--password-file", wrongFile, "--budget", String(sufficient)]);
+    assert.equal(wrong.status, 1);
+    assertRefused(wrong.stdout, "PROTECTION_AUTHENTICATION_FAILED");
+  });
+
+  await t.test("protected session continues after a budget refusal", () => {
+    const request = (budget) => JSON.stringify({ request_id: `test:protected-budget:${budget}`, tuple,
+      budget_bytes: budget, mode: "exact_selection", selection, handle: null }) + "\n";
+    const args = [...readArgs, "--session", "--password-file"];
+    const mixed = run([...args, passwordFile], { input: [0, 1, sufficient].map(request).join("") });
+    assert.equal(mixed.status, 1);
+    const replies = mixed.stdout.trim().split("\n");
+    assert.equal(replies.length, 3);
+    assertRefused(replies[0]);
+    assertRefused(replies[1]);
+    assertReady(replies[2]);
+    const wrong = run([...args, wrongFile], { input: request(sufficient) });
+    assert.equal(wrong.status, 1);
+    assertRefused(wrong.stdout, "PROTECTION_AUTHENTICATION_FAILED");
+  });
+});
+
 test("a recovery passphrase opens only the explicitly selected slot across local CLI routes", async () => {
   const load = createRequire(path.join(target, "package.json"));
   const source = load("@aikdna/kdna-core/source-sections-node");
