@@ -14,14 +14,14 @@ Public, local, and password-protected `.kdna` workflows in `@aikdna/kdna-cli@0.4
 
 ## Quick Start
 
-The npm examples pin `0.47.1`. The password-slot examples require `0.47.2`. Use Node.js `>=22`.
+The install and password-slot examples use `0.47.2`. Use Node.js `>=22`.
 
 ```sh
 # Option A — Install globally so the `kdna` command is on PATH
-npm install -g @aikdna/kdna-cli@0.47.1
+npm install -g @aikdna/kdna-cli@0.47.2
 
-# Option B — Run any command below without installing globally by prefixing `npx -y @aikdna/kdna-cli@0.47.1`
-npx -y @aikdna/kdna-cli@0.47.1 --help
+# Option B — Run any command below without installing globally by prefixing `npx -y @aikdna/kdna-cli@0.47.2`
+npx -y @aikdna/kdna-cli@0.47.2 --help
 ```
 
 Five everyday workflows with a `.kdna` judgment work—every command below runs directly:
