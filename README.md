@@ -4,6 +4,8 @@ Official command-line interface (`@aikdna/kdna-cli@0.47.3`) for authoring, passw
 
 Public, local, and password-protected `.kdna` workflows in `@aikdna/kdna-cli@0.47.3` run offline on **Node.js `>=22`** and **permanently require no online account**.
 
+For a desktop workspace that uses local `.kdna` assets, see [KDNA Work](https://github.com/aikdna/kdna-work).
+
 - **Website & KDNA Reader (macOS):** [aikdna.com](https://aikdna.com) · [Download KDNA Reader & KDNA Whitepaper v1.0.2](https://aikdna.com/en/downloads)
 - **Official Exemplars & Benchmarks (Account-Free):** [Case Studies & `.kdna` Downloads](https://aikdna.com/en/explore/systems) ([Human-Sounding Writing `v1.0.1`](https://aikdna.com/en/explore/human-writing) · [Code Review `v1.0.2`](https://aikdna.com/en/explore/code-review))
 - **Specifications & Release Matrix:** [`aikdna/kdna`](https://github.com/aikdna/kdna) ([`release-coordinates.json`](https://github.com/aikdna/kdna/blob/main/docs/release-coordinates.json))
