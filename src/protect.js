@@ -379,7 +379,7 @@ async function readProtected(admitted, request = {}) {
   let delivered = null;
   try {
     const bound = sections.bindProtectedPayloadRequest(admitted.operation, {
-      request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: request.budget_bytes || 1048576,
+      request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: request.budget_bytes ?? 1048576,
       mode: request.mode || 'whole_asset', selection: ['whole_asset', 'catalog'].includes(request.mode || 'whole_asset') ? null : request.selection,
       handle: request.handle || null });
     if (bound.channel !== 'admitted_request') return bound;
