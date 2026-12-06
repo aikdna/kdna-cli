@@ -1,7 +1,9 @@
 # Exact stable CLI publication
 
 The stable candidate is `@aikdna/kdna-cli@0.47.4`, Git tag `0.47.4`,
-repository `aikdna/kdna-cli` and npm dist-tag `latest`. The channel binds exact
+repository `aikdna/kdna-cli` and npm dist-tag `latest`. Until `1.0` ABI
+stabilization, `@aikdna/kdna-core`, `@aikdna/kdna-read`, and `@aikdna/kdna-cli`
+use **3-package exact-pin atomic lockstep releases**; this channel binds exact
 Core `0.37.14` and Read `0.13.8` companion archives. The committed stable profile
 selects their exact SHA256 identities. Version strings alone cannot substitute
 for those bytes. The committed binding's `route_contracts` digests name the
