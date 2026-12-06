@@ -1778,6 +1778,13 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   };
 
   // ---- Multi-asset `--assets a.kdna,b.kdna` (explicit operator paths only, zero directory scanning) ----
+  const artifactDigestOf = (viewObj, rawResult = null) => {
+    const fromView = viewObj?.digests?.A?.observed;
+    if (typeof fromView === 'string' && fromView.length > 0) return fromView;
+    const fromEnv = rawResult?.envelope?.digests?.A?.observed;
+    if (typeof fromEnv === 'string' && fromEnv.length > 0) return fromEnv;
+    return null;
+  };
   if (options['--assets'] !== undefined) {
     const assetFiles = options['--assets'].split(',').map(p => p.trim());
     if (assetFiles.length === 0 || assetFiles.some(p => p === '')) {
@@ -1787,14 +1794,34 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const loadAssetSlot = async (assetPath) => {
       const adm = await whole(assetPath, 'whole_asset');
       if (adm.status !== 'accepted') return { file: assetPath, error: adm };
+      const slotView = adm.protectedAdmission ? adm.protectedAdmission.view : inspectWholeSectionSnapshot(adm.snapshot);
+      if (!slotView) return { file: assetPath, error: { status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' } };
       const slot = {
         file: assetPath,
         snapshot: adm.protectedAdmission ? null : adm.snapshot,
         protectedAdmission: adm.protectedAdmission ?? null,
-        view: adm.protectedAdmission ? adm.protectedAdmission.view : inspectWholeSectionSnapshot(adm.snapshot),
+        view: slotView,
+        artifactDigest: artifactDigestOf(slotView),
         handles: options['--session'] && modelView && typeof modelView.collectExpansionHandles === 'function' ? new Map() : null,
+        deliveredRaw: null,
+        host: null,
       };
-      if (!slot.view) return { file: assetPath, error: { status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' } };
+      if (!slot.protectedAdmission) {
+        slot.host = createTrustedHostReadProvider({
+          observe({ request: r, preparation: prep }) {
+            const observedAt = now();
+            return {
+              host_id: 'kdna-cli:local', host_epoch: 'process:' + process.pid, decision_id: 'decision:' + r.request_id,
+              operation_id: prep.intent.operation_id, request_id: r.request_id, request_digest: prep.request_digest,
+              origin: prep.origin, intent_digest: prep.intent_digest, asset: prep.asset, tuple: prep.tuple,
+              scope: slot.view.ir ? slot.view.ir.nodes.map(node => node.id) : [...new Set([...prep.intent.projection_node_ids, ...prep.intent.descriptor_node_ids])],
+              issued_at: observedAt, expires_at: observedAt + 60000,
+              decision: allow ? 'allow' : 'deny', policy_id: 'kdna-cli:explicit-local-read-consent', current_ms: observedAt,
+            };
+          },
+          async deliver(r) { slot.deliveredRaw = r; return true; },
+        });
+      }
       return slot;
     };
 
@@ -1807,23 +1834,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       } else {
         const preparation = await prepareRetainedSectionRead(slot.snapshot, admitted.request, authority);
         if (preparation.status !== 'prepared') return { code: 1, result: preparation, raw: null };
-        let deliveredRaw = null;
-        const slotHost = createTrustedHostReadProvider({
-          observe({ request: r, preparation: prep }) {
-            const observedAt = now();
-            return {
-              host_id: 'kdna-cli:local', host_epoch: 'process:' + process.pid, decision_id: 'decision:' + r.request_id,
-              operation_id: prep.intent.operation_id, request_id: r.request_id, request_digest: prep.request_digest,
-              origin: prep.origin, intent_digest: prep.intent_digest, asset: prep.asset, tuple: prep.tuple,
-              scope: slot.view.ir ? slot.view.ir.nodes.map(node => node.id) : [...new Set([...prep.intent.projection_node_ids, ...prep.intent.descriptor_node_ids])],
-              issued_at: observedAt, expires_at: observedAt + 60000,
-              decision: allow ? 'allow' : 'deny', policy_id: 'kdna-cli:explicit-local-read-consent', current_ms: observedAt,
-            };
-          },
-          async deliver(r) { deliveredRaw = r; return true; },
-        });
-        rawResult = await readRetainedSection(preparation.prepared, slotHost);
-        if (deliveredRaw) rawResult = deliveredRaw;
+        slot.deliveredRaw = null;
+        rawResult = await readRetainedSection(preparation.prepared, slot.host);
+        if (slot.deliveredRaw) rawResult = slot.deliveredRaw;
       }
       if (slot.handles) modelView.collectExpansionHandles(rawResult, slot.handles);
       projectionFailure = null;
@@ -1853,10 +1866,13 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           ...(slot.view.asset ?? {}),
           ...(ctx.displayName ? { display_name: ctx.displayName } : {}),
         };
+        const observedDigest = slot.artifactDigest ?? artifactDigestOf(slot.view, res.raw);
+        if (observedDigest && !slot.artifactDigest) slot.artifactDigest = observedDigest;
         items.push({
           file: slot.file,
           status: res.result?.status ?? res.result?.envelope?.status ?? 'catalog_only',
           asset: assetMeta,
+          ...(observedDigest ? { artifact_digest: observedDigest } : {}),
           ...(ctx.highestQuestion ? { highest_question: ctx.highestQuestion } : {}),
           ...(ctx.sections?.length ? { sections: ctx.sections } : {}),
           catalog: Array.isArray(content.catalog) ? content.catalog.map(e => ({ judgment_id: e.judgment_id, focus: e.focus ?? null })) : [],
@@ -1903,34 +1919,57 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             if (req.mode !== 'expand' || (req.handle !== undefined && req.handle !== null)) {
               return await unavailable('KDNA_ARGUMENT_INVALID', { flag: 'handle_id', reason: 'invalid_expand_request' }, { human: humanOutput, commandName: 'read', noWrap });
             }
+            if (req.artifact_digest !== undefined && (typeof req.artifact_digest !== 'string' || req.artifact_digest.length === 0)) {
+              return await unavailable('KDNA_ARGUMENT_INVALID', { flag: 'artifact_digest', reason: 'invalid_artifact_digest' }, { human: humanOutput, commandName: 'read', noWrap });
+            }
+            const reqArtifactDigest = typeof req.artifact_digest === 'string' ? req.artifact_digest : null;
             const resolve = modelView && typeof modelView.resolveExpansionHandle === 'function' ? modelView.resolveExpansionHandle : null;
-            let matchedSlot = null, resolution = null;
+            let matchedSlot = null, resolution = null, mismatchFailure = null;
             for (const slot of slots) {
               if (!slot.handles || !resolve) continue;
+              const slotDigest = slot.artifactDigest ?? artifactDigestOf(slot.view);
               const candidate = resolve(slot.handles, req.handle_id, {
                 current_ms: now(),
                 snapshot_id: slot.view?.snapshot_id,
                 asset_id: slot.view?.asset?.asset_id,
                 asset_version: slot.view?.asset?.asset_version,
+                ...(reqArtifactDigest ? { artifact_digest: reqArtifactDigest } : (slotDigest ? { artifact_digest: slotDigest } : {})),
               });
               if (candidate.status === 'ready') { matchedSlot = slot; resolution = candidate; break; }
+              if (candidate.code && candidate.code !== 'READ_HANDLE_UNKNOWN' && !mismatchFailure) {
+                mismatchFailure = candidate;
+              }
             }
             if (!matchedSlot || !resolution) {
-              await emitResult({ status: 'unavailable', code: 'READ_HANDLE_UNKNOWN', message: 'the id does not name an expansion handle this session was issued', action_authorized: false }, renderReadHuman);
+              await emitResult(mismatchFailure ?? { status: 'unavailable', code: 'READ_HANDLE_UNKNOWN', message: 'the id does not name an expansion handle this session was issued', action_authorized: false }, renderReadHuman);
               code = Math.max(code, 2);
               continue;
             }
-            const cleanReq = { ...req, handle: resolution.handle };
+            const cleanReq = {
+              ...req,
+              selection: req.selection !== undefined ? req.selection : (resolution.handle?.anchor?.selection ?? null),
+              handle: resolution.handle,
+            };
             delete cleanReq.handle_id;
             delete cleanReq.asset_id;
             delete cleanReq.asset_version;
+            delete cleanReq.artifact_digest;
             const res = await runSlotRead(matchedSlot, cleanReq);
             await present(res.result, res.raw, matchedSlot.view);
             code = Math.max(code, res.code);
             continue;
           }
+          if (req.artifact_digest !== undefined && (typeof req.artifact_digest !== 'string' || req.artifact_digest.length === 0)) {
+            return await unavailable('KDNA_ARGUMENT_INVALID', { flag: 'artifact_digest', reason: 'invalid_artifact_digest' }, { human: humanOutput, commandName: 'read', noWrap });
+          }
+          if (req.selection && typeof req.selection === 'object' && req.selection.artifact_digest !== undefined && (typeof req.selection.artifact_digest !== 'string' || req.selection.artifact_digest.length === 0)) {
+            return await unavailable('KDNA_ARGUMENT_INVALID', { flag: 'selection.artifact_digest', reason: 'invalid_artifact_digest' }, { human: humanOutput, commandName: 'read', noWrap });
+          }
+          const targetArtifactDigest = typeof req.selection?.artifact_digest === 'string' && req.selection.artifact_digest
+            ? req.selection.artifact_digest
+            : (typeof req.artifact_digest === 'string' && req.artifact_digest ? req.artifact_digest : null);
           const targetAssetId = typeof req.asset_id === 'string' ? req.asset_id : (typeof req.selection?.asset_id === 'string' ? req.selection.asset_id : null);
-          if (!targetAssetId) {
+          if (!targetAssetId && !targetArtifactDigest) {
             if (req.mode === 'catalog') {
               const batch = await buildBatchCatalog(slots, Number.isSafeInteger(req.budget_bytes) ? req.budget_bytes : 1000000);
               if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap }) + '\n');
@@ -1947,7 +1986,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             code = Math.max(code, 1);
             continue;
           }
-          const candidates = slotsByAssetId.get(targetAssetId) ?? [];
+          const candidates = targetAssetId
+            ? (slotsByAssetId.get(targetAssetId) ?? [])
+            : slots.filter(s => !s.error);
           if (candidates.length === 0) {
             await emitResult({
               status: 'rejected',
@@ -1963,45 +2004,52 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             ? req.selection.asset_version
             : (typeof req.asset_version === 'string' && req.asset_version ? req.asset_version : null);
           let slot = null;
-          if (candidates.length === 1) {
-            slot = candidates[0];
+          let matched = candidates;
+          if (targetVersion) matched = matched.filter(s => s.view?.asset?.asset_version === targetVersion);
+          if (targetArtifactDigest) matched = matched.filter(s => (s.artifactDigest ?? artifactDigestOf(s.view)) === targetArtifactDigest);
+          if (matched.length === 1) {
+            slot = matched[0];
+          } else if (matched.length === 0) {
+            await emitResult({
+              status: 'rejected',
+              code: 'KDNA_ASSET_ID_UNKNOWN',
+              ...(targetAssetId ? { requested_asset_id: targetAssetId } : {}),
+              ...(targetVersion ? { requested_asset_version: targetVersion } : {}),
+              ...(targetArtifactDigest ? { requested_artifact_digest: targetArtifactDigest } : {}),
+              available_versions: [...new Set(candidates.map(s => s.view?.asset?.asset_version).filter(Boolean))],
+              available_artifact_digests: [...new Set(candidates.map(s => s.artifactDigest ?? artifactDigestOf(s.view)).filter(Boolean))],
+              action_authorized: false,
+            }, renderReadHuman);
+            code = Math.max(code, 1);
+            continue;
           } else {
-            const matched = targetVersion
-              ? candidates.filter(s => s.view?.asset?.asset_version === targetVersion)
-              : candidates;
-            if (matched.length === 1) {
-              slot = matched[0];
-            } else if (matched.length === 0) {
-              await emitResult({
-                status: 'rejected',
-                code: 'KDNA_ASSET_ID_UNKNOWN',
-                requested_asset_id: targetAssetId,
-                requested_asset_version: targetVersion,
-                available_versions: candidates.map(s => s.view?.asset?.asset_version).filter(Boolean),
-                action_authorized: false,
-              }, renderReadHuman);
-              code = Math.max(code, 1);
-              continue;
-            } else {
-              await emitResult({
-                status: 'rejected',
-                code: 'KDNA_ASSET_AMBIGUOUS',
-                requested_asset_id: targetAssetId,
-                ...(targetVersion ? { requested_asset_version: targetVersion } : {}),
-                matching_count: matched.length,
-                available_versions: [...new Set(matched.map(s => s.view?.asset?.asset_version).filter(Boolean))],
-                action_authorized: false,
-              }, renderReadHuman);
-              code = Math.max(code, 1);
-              continue;
-            }
+            await emitResult({
+              status: 'rejected',
+              code: 'KDNA_ASSET_AMBIGUOUS',
+              ...(targetAssetId ? { requested_asset_id: targetAssetId } : {}),
+              ...(targetVersion ? { requested_asset_version: targetVersion } : {}),
+              matching_count: matched.length,
+              available_versions: [...new Set(matched.map(s => s.view?.asset?.asset_version).filter(Boolean))],
+              available_artifact_digests: [...new Set(matched.map(s => s.artifactDigest ?? artifactDigestOf(s.view)).filter(Boolean))],
+              action_authorized: false,
+            }, renderReadHuman);
+            code = Math.max(code, 1);
+            continue;
           }
           const cleanReq = { ...req };
           delete cleanReq.asset_id;
           delete cleanReq.asset_version;
-          if (cleanReq.selection && typeof cleanReq.selection === 'object' && !cleanReq.selection.asset_version) {
-            const effectiveVersion = targetVersion ?? slot.view?.asset?.asset_version;
-            if (effectiveVersion) cleanReq.selection = { ...cleanReq.selection, asset_version: effectiveVersion };
+          delete cleanReq.artifact_digest;
+          if (cleanReq.selection && typeof cleanReq.selection === 'object') {
+            cleanReq.selection = { ...cleanReq.selection };
+            delete cleanReq.selection.artifact_digest;
+            if (!cleanReq.selection.asset_id && slot.view?.asset?.asset_id) {
+              cleanReq.selection.asset_id = slot.view.asset.asset_id;
+            }
+            if (!cleanReq.selection.asset_version) {
+              const effectiveVersion = targetVersion ?? slot.view?.asset?.asset_version;
+              if (effectiveVersion) cleanReq.selection.asset_version = effectiveVersion;
+            }
           }
           const res = await runSlotRead(slot, cleanReq);
           await present(res.result, res.raw, slot.view);
@@ -2109,6 +2157,11 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           if (request.mode !== 'expand' || (request.handle !== undefined && request.handle !== null)) {
             return await unavailable('KDNA_ARGUMENT_INVALID', { flag: 'handle_id', reason: 'handle_id_requires_expand_without_handle' }, { human: humanOutput, commandName: 'read', noWrap });
           }
+          if (request.artifact_digest !== undefined && (typeof request.artifact_digest !== 'string' || request.artifact_digest.length === 0)) {
+            return await unavailable('KDNA_ARGUMENT_INVALID', { flag: 'artifact_digest', reason: 'invalid_artifact_digest' }, { human: humanOutput, commandName: 'read', noWrap });
+          }
+          const requestedDigest = typeof request.artifact_digest === 'string' ? request.artifact_digest : null;
+          const observedDigest = artifactDigestOf(retainedView);
           const resolve = modelView && typeof modelView.resolveExpansionHandle === 'function' ? modelView.resolveExpansionHandle : null;
           const resolution = resolve && sessionHandles
             ? resolve(sessionHandles, request.handle_id, {
@@ -2116,11 +2169,17 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
                 snapshot_id: retainedView?.snapshot_id,
                 asset_id: retainedView?.asset?.asset_id,
                 asset_version: retainedView?.asset?.asset_version,
+                ...(requestedDigest ? { artifact_digest: requestedDigest } : (observedDigest ? { artifact_digest: observedDigest } : {})),
               })
             : { status: 'unavailable', code: 'READ_HANDLE_UNKNOWN', message: 'the id does not name an expansion handle this session was issued', guidance: { action: 'request a fresh read and use one of the handle ids that answer returned' } };
           if (resolution.status !== 'ready') { await emitResult(resolution, renderReadHuman); code = Math.max(code, 2); continue; }
-          request = { ...request, handle: resolution.handle };
+          request = {
+            ...request,
+            selection: request.selection !== undefined ? request.selection : (resolution.handle?.anchor?.selection ?? null),
+            handle: resolution.handle,
+          };
           delete request.handle_id;
+          delete request.artifact_digest;
         }
         code = Math.max(code, await read(request));
       }

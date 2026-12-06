@@ -170,17 +170,17 @@ test('stable publisher passes only exact retained bytes and stable identity to t
   try {
     const artifactPath = path.join(directory, 'artifact.tgz'), manifestPath = path.join(directory, 'manifest.json');
     const bytes = Buffer.from('retained fixture bytes');
-    fs.writeFileSync(artifactPath, bytes);fs.writeFileSync(manifestPath, JSON.stringify({name: '@aikdna/kdna-cli', version: '0.47.3', gitHead: COMMIT}));
+    fs.writeFileSync(artifactPath, bytes);fs.writeFileSync(manifestPath, JSON.stringify({name: '@aikdna/kdna-cli', version: '0.47.4', gitHead: COMMIT}));
     let calls = 0;
     const options = {libraryPath: path.join(directory, 'audited-library.js'), artifactPath, manifestPath,
       artifactSha256: trusted.sha256(bytes), token: 'synthetic-token',
       library: {async publish(manifest, actual, settings) {
-        calls++; assert.equal(manifest.version, '0.47.3'); assert.deepEqual(actual, bytes);
+        calls++; assert.equal(manifest.version, '0.47.4'); assert.deepEqual(actual, bytes);
         assert.equal(settings.defaultTag, 'latest');assert.equal(settings.provenance, true);
       }}};
     assert.equal(await publisher.publishVerified(options), true);assert.equal(calls, 1);
     await assert.rejects(publisher.publishVerified({...options, artifactSha256: '0'.repeat(64)}));
-    fs.writeFileSync(manifestPath, JSON.stringify({name: '@aikdna/kdna-cli', version: '0.47.2', gitHead: COMMIT}));
+    fs.writeFileSync(manifestPath, JSON.stringify({name: '@aikdna/kdna-cli', version: '0.47.3', gitHead: COMMIT}));
     await assert.rejects(publisher.publishVerified(options));assert.equal(calls, 1);
     fs.writeFileSync(manifestPath, JSON.stringify({name: '@aikdna/kdna-cli', version: '0.39.0-rc.native-sections.3', gitHead: COMMIT}));
     await assert.rejects(publisher.publishVerified(options));assert.equal(calls, 1);

@@ -1,6 +1,6 @@
 # Exact native CLI delivery
 
-CLI `0.47.3` uses exact Core `0.37.13` and Read `0.13.7`. The CLI package includes
+CLI `0.47.4` uses exact Core `0.37.14` and Read `0.13.8`. The CLI package includes
 its support guides and the synthetic author example. For a standalone offline
 installation, use a delivery containing the CLI archive and its complete dependency graph.
 

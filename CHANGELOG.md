@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.47.4
+
+- Binds Core `0.37.14` and Read `0.13.8` (`kdna.read.compact/1.2.0` safety-floor projection, protected browser peer parity, `revision` projection, indexed retained-plan closure, and optional `artifact_digest` handle disambiguation).
+- Passes `artifact_digest` through single-asset and multi-asset `--session` expansion and slot routing so multi-edition assets sharing `(asset_id, asset_version)` disambiguate cleanly by observed artifact digest `A`.
+
 ## 0.47.3
 
 - Honor explicit zero-byte budgets for password-protected reads in one-shot commands and retained sessions.

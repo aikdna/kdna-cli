@@ -1,8 +1,8 @@
 # Exact stable CLI publication
 
-The stable candidate is `@aikdna/kdna-cli@0.47.3`, Git tag `0.47.3`,
+The stable candidate is `@aikdna/kdna-cli@0.47.4`, Git tag `0.47.4`,
 repository `aikdna/kdna-cli` and npm dist-tag `latest`. The channel binds exact
-Core `0.37.13` and Read `0.13.7` companion archives. The committed stable profile
+Core `0.37.14` and Read `0.13.8` companion archives. The committed stable profile
 selects their exact SHA256 identities. Version strings alone cannot substitute
 for those bytes. The committed binding's `route_contracts` digests name the
 exact contract bytes of the bound Core and move with it in the same commit as
@@ -18,7 +18,7 @@ The final release body must contain the exact source change notes followed by
 one `kdna-stable-release` JSON approval block. The approval binds the source
 commit/tree, DCO baseline, stable version, artifact and notes SHA256, and the
 exact companion archive SHA256/SRI/SHA1 identities. For this pair, record the
-matching `gitHead` observed for Core `0.37.13` and Read `0.13.7` after publication.
+matching `gitHead` observed for Core `0.37.14` and Read `0.13.8` after publication.
 The guard retains support for historical Read releases with an absent
 `gitHead`.
 
@@ -32,7 +32,7 @@ The workflow verifies the publicly released Core and Read companions before
 publication. Duplicate version handling compares exact registry metadata and
 archive identity; missing bytes or a conflict fail closed. Publication rebinds
 the retained artifact immediately before the audited publisher receives it.
-The job may move `latest` to `0.47.3` and must preserve the complete
+The job may move `latest` to `0.47.4` and must preserve the complete
 pre-publication map of the other dist-tags. Final verification downloads the
 published bytes again and creates a fresh public-registry consumer. A local
 candidate or successful upload without this acquisition check is not a completed
