@@ -518,6 +518,12 @@ const ERROR_CODES = Object.freeze({
     summary: 'Core creation or source-pack rejected the authored input shape.',
     next: 'Run `kdna validate-input <file> --format human` and compare against docs/authoring-field-reference.md.',
   },
+  READ_TARGET_NOT_FOUND: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'The requested expand target (`<kind>:<id>`) does not exist in this asset.',
+    next: 'Run `kdna read <file> --mode overview --allow-read` to list available target kinds and IDs.',
+  },
   KDNA_CLI_UNAVAILABLE: {
     category: 'cli',
     exit_code: 1,
@@ -537,6 +543,8 @@ const CONFLICT_REASON_NEXT_STEPS = Object.freeze({
   cannot_combine_section_and_judgment_id: 'Select either by --section or by --judgment-id, not both.',
   cannot_combine_section_and_assets: '--section applies to a single asset; use --session with --assets.',
   section_requires_exact_selection: 'Omit --mode or pass --mode exact_selection when using --section.',
+  expand_target_conflicts_with_mode: 'Omit --mode (or pass --mode expand) when using --expand-target.',
+  cannot_combine_expand_target_and_selection: 'Use either --expand-target or --judgment-id / --section, not both.',
   session_owns_stdin: 'Use --password-env, --password-file, or --password-fd with --session.',
 });
 
@@ -1032,9 +1040,22 @@ function collectClosure(content) {
   };
 }
 
-// Reduce observable read shapes (compact projection, model view, library envelope, bare/no-body rejection) to one.
+// Reduce observable read shapes (overview, compact projection, model view, library envelope, bare/no-body rejection) to one.
 function normalizeRead(result) {
-  if (result.compact === 'kdna.read.compact/1') {
+  if (typeof result.overview === 'string' && result.overview.startsWith('kdna.read.overview/')) {
+    return {
+      shape: 'overview',
+      mode: 'overview',
+      status: result.status,
+      asset: result.asset,
+      request_id: result.request_id,
+      overviewData: result,
+      diagnostics: result.diagnostics,
+      handles: [],
+      attested: result.attested,
+    };
+  }
+  if (typeof result.compact === 'string' && result.compact.startsWith('kdna.read.compact/')) {
     return {
       shape: 'compact',
       view: result.view,
@@ -1508,12 +1529,128 @@ function renderMultiCatalog(result, options = {}) {
   return out.join('\n') + '\n';
 }
 
+function renderTruncationDiagnosticLine(diag, wrapOpts = {}) {
+  if (!isObject(diag)) return [];
+  const tiers = Array.isArray(diag.tiers_applied) && diag.tiers_applied.length ? ` [${diag.tiers_applied.join(', ')}]` : '';
+  const floorNote = diag.safety_floor_preserved ? '; Tier-0 safety floor preserved' : '';
+  return [
+    wrap(
+      `Truncation: degraded (${diag.policy ?? diag.code ?? 'degraded'}, ${diag.actual_bytes ?? '?'}/${diag.untruncated_bytes ?? '?'} bytes, limit ${diag.budget_bytes ?? '?'}${floorNote})${tiers}`,
+      '',
+      WIDTH,
+      wrapOpts,
+    ),
+  ];
+}
+
+function renderOverview(result, options = {}) {
+  const wrapOpts = options?.noWrap ? { noWrap: true } : {};
+  const out = [`Read: ${result.status ?? 'ready'} (overview)`];
+  const counts = isObject(result.counts) ? result.counts : {};
+  const label = assetLine(result.asset, { judgmentCount: counts.judgments ?? (Array.isArray(result.catalog) ? result.catalog.length : undefined) });
+  if (label) out.push('Asset: ' + label);
+  if (result.request_id) out.push('Request: ' + result.request_id);
+  if (isObject(result.trust)) {
+    const parts = Object.entries(result.trust).map(([k, v]) => `${k}=${v}`);
+    if (parts.length) out.push(wrap('Trust: ' + parts.join(', '), '', WIDTH, wrapOpts));
+  }
+  if (result.asset?.creator?.name) out.push('Creator: ' + result.asset.creator.name);
+  if (result.asset?.license?.identifier) out.push('License: ' + result.asset.license.identifier);
+  if (typeof result.highest_question === 'string' && result.highest_question) {
+    out.push(wrap('Highest question: ' + result.highest_question, '', WIDTH, wrapOpts));
+  }
+  if (typeof result.asset?.scope === 'string' && result.asset.scope) {
+    out.push(wrap('Asset scope: ' + result.asset.scope, '', WIDTH, wrapOpts));
+  }
+  if (typeof result.asset?.summary === 'string' && result.asset.summary) {
+    out.push(wrap('Summary: ' + result.asset.summary, '', WIDTH, wrapOpts));
+  }
+  if (Array.isArray(result.worldview) && result.worldview.length) {
+    out.push('', 'Worldview:');
+    for (const w of result.worldview) out.push(wrap('- ' + w, '  ', WIDTH, wrapOpts));
+  }
+  if (Array.isArray(result.value_order) && result.value_order.length) {
+    out.push('', 'Value order:');
+    result.value_order.forEach((v, i) => out.push(wrap(`${i + 1}. ${v}`, '  ', WIDTH, wrapOpts)));
+  }
+  if (Array.isArray(result.boundaries) && result.boundaries.length) {
+    out.push('', ...listBlockLines('Asset boundaries', result.boundaries, '', wrapOpts));
+  }
+  if (Array.isArray(result.misuse) && result.misuse.length) {
+    out.push('', ...listBlockLines('Asset anti-misuse', result.misuse, '', wrapOpts));
+  }
+  if (Array.isArray(result.conflicts) && result.conflicts.length) {
+    out.push('', `Conflicts (${result.conflicts.length}):`);
+    for (const c of result.conflicts) {
+      const pair = Array.isArray(c.participants) ? c.participants.join(' <-> ') : '';
+      const line = `- ${c.id ?? 'conflict'}${pair ? ` [${pair}]` : ''}${c.statement ? ': ' + c.statement : ''}`;
+      out.push(wrap(line, '  ', WIDTH, wrapOpts));
+    }
+  }
+  if (Array.isArray(result.catalog)) {
+    out.push('', ...renderCatalogEntries(result.catalog, result.sections ?? [], wrapOpts));
+  }
+  if (Array.isArray(result.revisions) && result.revisions.length) {
+    out.push('', `Revisions (${result.revisions.length}):`);
+    for (const r of result.revisions) {
+      const meta = [r.version, r.at].filter(Boolean).join(' · ');
+      out.push(wrap(`- ${r.id ?? '?'}${meta ? ` (${meta})` : ''}${r.summary ? ': ' + r.summary : ''}`, '  ', WIDTH, wrapOpts));
+    }
+  }
+  if (Array.isArray(result.shared_declarations) && result.shared_declarations.length) {
+    out.push('', `Shared declarations (${result.shared_declarations.length}):`);
+    for (const sd of result.shared_declarations) {
+      out.push(wrap(`- ${sd.id ?? '?'} [${sd.kind ?? '?'}]${sd.name ? ' ' + sd.name : ''}`, '  ', WIDTH, wrapOpts));
+    }
+  }
+  if (Array.isArray(result.sources) && result.sources.length) {
+    out.push('', `Sources (${result.sources.length}):`);
+    for (const s of result.sources) {
+      out.push(wrap(`- ${s.id ?? '?'}${s.name ? ': ' + s.name : ''}${s.uri ? ` (${s.uri})` : ''}`, '  ', WIDTH, wrapOpts));
+    }
+  }
+  if (Array.isArray(result.examples) && result.examples.length) {
+    out.push('', `Examples (${result.examples.length}):`);
+    for (const ex of result.examples.slice(0, 12)) {
+      const adopted = Array.isArray(ex.adopted_judgment_ids) && ex.adopted_judgment_ids.length
+        ? ` -> [${ex.adopted_judgment_ids.join(', ')}]`
+        : '';
+      out.push(wrap(`- ${ex.id}${ex.display_name && ex.display_name !== ex.id ? ` (${ex.display_name})` : ''}${adopted}`, '  ', WIDTH, wrapOpts));
+    }
+    if (result.examples.length > 12) out.push(`  ... +${result.examples.length - 12} more`);
+  }
+  if (Object.keys(counts).length) {
+    out.push('', `Counts: judgments=${counts.judgments ?? 0}, sections=${counts.sections ?? 0}, revisions=${counts.revisions ?? 0}, shared_declarations=${counts.shared_declarations ?? 0}, sources=${counts.sources ?? 0}, examples=${counts.examples ?? 0}, conflicts=${counts.conflicts ?? 0}`);
+  }
+  if (result.truncation_diagnostic) out.push('', ...renderTruncationDiagnosticLine(result.truncation_diagnostic, wrapOpts));
+  if (result.attested) out.push('Attested: ' + Object.entries(result.attested).map(([k, v]) => `${k} ${shortDigest(v)}`).join('  '));
+  return out.join('\n') + '\n';
+}
+
+function renderMultiOverview(result, options = {}) {
+  const assets = Array.isArray(result.assets) ? result.assets : [];
+  const out = [`Read: ${result.status ?? 'ready'} (multi-asset overview, ${assets.length} asset${assets.length === 1 ? '' : 's'})`];
+  for (let i = 0; i < assets.length; i++) {
+    const item = assets[i];
+    out.push('');
+    if (item.overview) {
+      out.push(`[${i + 1}] ${item.file ?? item.asset?.asset_id ?? '?'}`);
+      out.push(renderOverview(item, options).trimEnd().split('\n').map(l => '  ' + l).join('\n'));
+    } else {
+      out.push(`[${i + 1}] ${item.file ?? '?'}: ${item.status ?? 'rejected'}${item.code ? ' ' + item.code : ''}`);
+    }
+  }
+  return out.join('\n') + '\n';
+}
+
 function renderRead(result, options = {}) {
   if (!isObject(result)) return fallback('read: unexpected result', result);
   if (result.multi_asset === 'kdna.read.multi-catalog/1') return renderMultiCatalog(result, options);
+  if (result.multi_asset === 'kdna.read.multi-overview/1') return renderMultiOverview(result, options);
   const wrapOpts = options?.noWrap ? { noWrap: true } : {};
   const ctx = isObject(options?.context) ? options.context : {};
   const n = normalizeRead(result);
+  if (n.shape === 'overview') return renderOverview(n.overviewData, options);
   const out = [`Read: ${n.status ?? 'unknown'}${n.mode ? ' (' + n.mode + ')' : ''}${n.view ? ' [view ' + n.view + ']' : ''}`];
 
   const compactData = n.shape === 'compact' ? n.compactData : null;
@@ -1577,9 +1714,11 @@ function renderRead(result, options = {}) {
       out.push(wrap('Available sections: ' + result.available_sections.map(s => `${s.id} (${s.title})`).join(', '), '  ', WIDTH, wrapOpts));
     }
   }
-  if (n.budget) {
+  if (n.budget || isObject(result.budget)) {
+    const b = n.budget ?? result.budget;
     const num = v => (typeof v === 'string' && /^[0-9]+$/.test(v) ? String(BigInt(v)) : String(v ?? '?'));
-    out.push(`Budget: required ${num(n.budget.required_bytes)} bytes, limit ${num(n.budget.limit_bytes)} bytes`);
+    const floorPart = b.floor_bytes !== undefined ? `, safety floor ${num(b.floor_bytes)} bytes` : '';
+    out.push(`Budget: required ${num(b.required_bytes)} bytes${floorPart}, limit ${num(b.limit_bytes)} bytes`);
   }
 
   const sections = extractReadingSections(
@@ -1658,6 +1797,44 @@ function renderRead(result, options = {}) {
       }
       out.push(...renderRelationshipsBlock(c.relationships, wrapOpts));
     }
+    if (isObject(c.expanded_target)) {
+      out.push(`Expanded target: ${c.expanded_target.kind}:${c.expanded_target.id}`);
+      for (const ex of c.examples ?? []) {
+        out.push('', `Example ${ex.id ?? '?'}${ex.title ? ' — ' + ex.title : ''}`);
+        if (ex.context) out.push(wrap('Context: ' + ex.context, '  ', WIDTH, wrapOpts));
+        if (ex.application) out.push(wrap('Application: ' + (typeof ex.application === 'string' ? ex.application : JSON.stringify(ex.application)), '  ', WIDTH, wrapOpts));
+      }
+      for (const rev of c.revisions ?? []) {
+        const meta = [rev.version, rev.at].filter(Boolean).join(' · ');
+        out.push('', `Revision ${rev.id ?? '?'}${meta ? ` (${meta})` : ''}`);
+        if (rev.summary) out.push(wrap('Summary: ' + rev.summary, '  ', WIDTH, wrapOpts));
+      }
+      for (const mat of c.materials ?? []) {
+        out.push('', `Material ${mat.id ?? '?'}${mat.title ? ' — ' + mat.title : ''}`);
+        if (typeof mat.content === 'string') out.push(wrap(mat.content, '  ', WIDTH, wrapOpts));
+      }
+      for (const src of c.sources ?? []) {
+        out.push('', `Source ${src.id ?? '?'}${src.name ? ' — ' + src.name : ''}`);
+        if (src.identity) out.push(wrap('Identity: ' + src.identity, '  ', WIDTH, wrapOpts));
+        if (src.uri) out.push('  URI: ' + src.uri);
+      }
+      for (const r of c.reasons ?? []) {
+        out.push('', `Reason ${r.id ?? '?'}`);
+        if (r.statement) out.push(wrap(r.statement, '  ', WIDTH, wrapOpts));
+      }
+      if (c.declarations?.shared_declarations?.length) {
+        out.push('', ...renderSharedDeclarations(c.declarations.shared_declarations, wrapOpts));
+      }
+      if (isObject(c.expanded_item)) {
+        out.push('', pretty(c.expanded_item));
+      }
+    }
+    if (Array.isArray(c.loaded_judgment_ids) && c.loaded_judgment_ids.length) {
+      out.push('Loaded judgments: ' + c.loaded_judgment_ids.join(', '));
+    }
+    if (c.truncation_diagnostic) {
+      out.push('', ...renderTruncationDiagnosticLine(c.truncation_diagnostic, wrapOpts));
+    }
     if (Array.isArray(c.missing) && c.missing.length) out.push('', `Missing: ${c.missing.length} item(s) referenced but not present`);
   } else if (content) {
     const ids = selectedIds(content);
@@ -1727,6 +1904,9 @@ function renderRead(result, options = {}) {
   if (n.omitted?.content?.length) out.push('Omitted from this view: ' + n.omitted.content.join(', ') + ' (use --view raw for everything).');
   if (n.attested) out.push('Attested: ' + Object.entries(n.attested).map(([k, v]) => `${k} ${shortDigest(v)}`).join('  '));
   if (n.diagnostics?.length) out.push(...diagnosticsBlock(n.diagnostics));
+  if (result.truncation_diagnostic && n.shape !== 'compact') {
+    out.push(...renderTruncationDiagnosticLine(result.truncation_diagnostic, wrapOpts));
+  }
   if (failed) {
     out.push(wrap('Next: ' + readNextStep, '', WIDTH, wrapOpts));
   }

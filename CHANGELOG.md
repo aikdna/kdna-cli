@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.47.5
+
+- Binds Core `0.37.15` and Read `0.13.9` under the pre-`1.0` 3-package exact-pin atomic lockstep policy (`@aikdna/kdna-core`, `@aikdna/kdna-read`, `@aikdna/kdna-cli` until `1.0` ABI stabilization).
+- Adds `--mode overview` (single-call and multi-asset, plaintext and password-protected, JSON and `--format human`) delegating to `@aikdna/kdna-read/compact-view` `projectAssetOverview` (`kdna.read.overview/1.0.0`), delivering orientation, trust, sections/catalog, worldview, `value_order`, boundaries/misuse, conflicts, and lightweight headers for revisions, shared declarations, sources, and examples (including `adopted_judgment_ids`) under a hard byte budget.
+- Adds `--budget-strategy strict|degrade` and delegates `read --compact` to upstream `@aikdna/kdna-read/compact-view` (`kdna.read.compact/1.2.0`), preserving RFC-0005 Tier-0 safety floors, surfacing `truncation_diagnostic` and deterministic `loaded_judgment_ids`, and reporting converged `floor_bytes` when the safety floor exceeds `--budget`.
+- Adds `--expand-target <kind>:<id>` (one-shot and inside persistent single-asset / multi-asset `--session` NDJSON loops) plus per-request `mode: "overview"`, `expand_target`, `compact`, `budget_strategy`, and `include_handles` directives for target-scoped compact expansion without cold subprocess respawns.
+
 ## 0.47.4
 
 - Binds Core `0.37.14` and Read `0.13.8` under the pre-`1.0` 3-package exact-pin atomic lockstep policy (`@aikdna/kdna-core`, `@aikdna/kdna-read`, `@aikdna/kdna-cli` move together until `1.0` ABI stabilization), bringing `kdna.read.compact/1.2.0` safety-floor projection, protected browser peer parity, `revision` projection, indexed retained-plan closure, and optional `artifact_digest` handle disambiguation.
