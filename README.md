@@ -6,10 +6,10 @@ Public, local, and password-protected `.kdna` workflows in `@aikdna/kdna-cli@0.4
 
 For a desktop workspace that uses local `.kdna` assets, see [KDNA Work](https://github.com/aikdna/kdna-work).
 
-- **Website & KDNA Reader (macOS):** [aikdna.com](https://aikdna.com) · [Download KDNA Reader & KDNA Whitepaper v2.1.0](https://aikdna.com/en/downloads)
+- **Website & KDNA Reader (macOS):** [aikdna.com](https://aikdna.com) · [Download KDNA Reader & AIKDNA Whitepaper 2.1.0](https://aikdna.com/en/downloads)
 - **Official Exemplars & Benchmarks (Account-Free):** [Case Studies & `.kdna` Downloads](https://aikdna.com/en/explore/systems) ([Human-Sounding Writing `v1.0.1`](https://aikdna.com/en/explore/human-writing) · [Code Review `v1.0.2`](https://aikdna.com/en/explore/code-review))
 - **Specifications & Release Matrix:** [`aikdna/kdna`](https://github.com/aikdna/kdna) ([`release-coordinates.json`](https://github.com/aikdna/kdna/blob/main/docs/release-coordinates.json))
-- **Agent Skills & MCP:** [`aikdna/kdna-skills`](https://github.com/aikdna/kdna-skills) (`kdna-creator` & `kdna-loader`)
+- **Agent Skills & MCP:** [`aikdna/kdna-skills`](https://github.com/aikdna/kdna-skills) (`kdna-creator`, `kdna-loader`, and optional local stdio MCP adapter `@aikdna/kdna-mcp-server@0.8.9`)
 - **Public Reference Works:** [`aikdna/kdna-assets`](https://github.com/aikdna/kdna-assets)
 
 ---
@@ -52,7 +52,7 @@ kdna create --draft revised-draft.json --output revised.kdna --allow-create
 kdna diff my-judgments.kdna revised.kdna --format human
 ```
 
-Prefer conversational co-creation with an AI agent instead of editing JSON directly? Install [`aikdna/kdna-skills`](https://github.com/aikdna/kdna-skills) (`kdna-creator` for guided interviews, distillation from existing works, or research; `kdna-loader` for task-scoped selective reading). To explore a complete 40-judgment reference work, open *KDNA Whitepaper* (`v2.1.0`, native `zh-CN` & `en`, by Zhang Ling / 张零, `CC BY 4.0`) in [KDNA Reader for macOS](https://aikdna.com/en/downloads) or inspect it directly from [`aikdna/kdna-assets`](https://github.com/aikdna/kdna-assets).
+Prefer conversational co-creation with an AI agent instead of editing JSON directly? Install [`aikdna/kdna-skills`](https://github.com/aikdna/kdna-skills) (`kdna-creator` for guided interviews, distillation from existing works, or research; `kdna-loader` for task-scoped selective reading). To explore a complete 40-judgment reference work, open *AIKDNA Whitepaper* (`2.1.0`, native `zh-CN` & `en`, by Zhang Ling / 张零, `CC BY 4.0`) in [KDNA Reader for macOS](https://aikdna.com/en/downloads) or inspect it directly from [`aikdna/kdna-assets`](https://github.com/aikdna/kdna-assets).
 
 ---
 

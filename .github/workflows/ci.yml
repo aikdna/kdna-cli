@@ -34,6 +34,12 @@ jobs:
       - run: npm run check:inventory
       - run: npm run check:packaged-readme
       - run: node scripts/check-required-contexts.cjs
+      - name: Verify commit email hygiene for new commits
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: node scripts/check-commit-emails.cjs
       # The root publication manifest uses registry coordinates. Current source
       # tests use the explicitly declared eleven-archive host until publication.
       - name: Select the outside-repository audited npm archive
