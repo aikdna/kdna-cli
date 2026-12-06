@@ -760,17 +760,17 @@ function rewriteStoredZipEntry(zipBytes, entryName, replacementBytes) {
   return Buffer.concat([...localParts, cdBuf, eocd]);
 }
 
-test('bundled Core 0.37.13 + Read 0.13.7 live contracts: catalog_overview, deferred_summary, preserved closure constraints, doctor tuple, and pre-schema LOADER_VERSION_UNSUPPORTED', () => {
+test('bundled Core 0.37.14 + Read 0.13.8 live contracts: catalog_overview, deferred_summary, preserved closure constraints, doctor tuple, and pre-schema LOADER_VERSION_UNSUPPORTED', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-live-contracts-'));
   try {
-    // 1. Doctor reports exact 0.47.3 / 0.37.13 / 0.13.7 tuple as ok
+    // 1. Doctor reports exact 0.47.4 / 0.37.14 / 0.13.8 tuple as ok
     const docRes = runCli(['doctor']);
     assert.equal(docRes.status, 0, docRes.stdout + docRes.stderr);
     const doc = JSON.parse(docRes.stdout);
     assert.equal(doc.status, 'ok');
-    assert.equal(doc.packages.cli.version, '0.47.3');
-    assert.equal(doc.packages.core.version, '0.37.13');
-    assert.equal(doc.packages.read.version, '0.13.7');
+    assert.equal(doc.packages.cli.version, '0.47.4');
+    assert.equal(doc.packages.core.version, '0.37.14');
+    assert.equal(doc.packages.read.version, '0.13.8');
 
     // Create a rich asset via real CLI
     const draftPath = path.join(dir, 'live.draft.json');
@@ -778,10 +778,10 @@ test('bundled Core 0.37.13 + Read 0.13.7 live contracts: catalog_overview, defer
     fs.writeFileSync(draftPath, JSON.stringify(makeRichZhDraft(), null, 2));
     assert.equal(runCli(['create', '--draft', draftPath, '--output', assetPath, '--allow-create', '--no-checksums']).status, 0);
 
-    // 2. Live L0 catalog (--view body AND --view raw) emits native content.catalog_overview from Read 0.13.7
+    // 2. Live L0 catalog (--view body AND --view raw) emits native content.catalog_overview from Read 0.13.8
     const catBody = JSON.parse(runCli(['read', assetPath, '--mode', 'catalog', '--allow-read']).stdout);
     assert.equal(catBody.status, 'catalog_only');
-    assert.ok(catBody.content.catalog_overview, 'Read 0.13.7 body catalog must emit content.catalog_overview');
+    assert.ok(catBody.content.catalog_overview, 'Read 0.13.8 body catalog must emit content.catalog_overview');
     assert.equal(catBody.content.catalog_overview.title, '中文判断渲染与验证套件');
     assert.equal(catBody.content.catalog_overview.version, '1.1.0');
     assert.equal(catBody.content.catalog_overview.highest_question, '如何在多判断资产中完整保留边界、例外与章节结构？');
@@ -789,21 +789,21 @@ test('bundled Core 0.37.13 + Read 0.13.7 live contracts: catalog_overview, defer
     assert.equal(catBody.content.catalog_overview.deferred_counts.examples, 1);
 
     const catRaw = JSON.parse(runCli(['read', assetPath, '--mode', 'catalog', '--view', 'raw', '--allow-read']).stdout);
-    assert.ok(catRaw.envelope.content.catalog_overview, 'Read 0.13.7 raw catalog must also emit content.catalog_overview');
+    assert.ok(catRaw.envelope.content.catalog_overview, 'Read 0.13.8 raw catalog must also emit content.catalog_overview');
     assert.equal(catRaw.envelope.content.catalog_overview.sections.length, 2);
 
     // 3. Live exact_selection (--view body) emits native content.deferred_summary and preserves closure boundaries
     const selBody = JSON.parse(runCli(['read', assetPath, '--mode', 'exact_selection', '--judgment-id', 'j:01', '--allow-read']).stdout);
     assert.equal(selBody.status, 'ready');
-    assert.ok(selBody.content.deferred_summary, 'Read 0.13.7 body read must emit content.deferred_summary');
+    assert.ok(selBody.content.deferred_summary, 'Read 0.13.8 body read must emit content.deferred_summary');
     assert.equal(selBody.content.deferred_summary.counts_by_kind.example, 1);
     assert.equal(selBody.content.deferred_summary.items[0].id, 'example:j:01');
     assert.equal(typeof selBody.content.deferred_summary.items[0].handle_id, 'string');
     const reducedJ3 = selBody.content.closure.find(n => n.role === 'judgment' && n.value?.id === 'j:03');
     assert.ok(reducedJ3 && reducedJ3.state === 'reduced', 'j:03 must remain a reduced closure peer');
-    assert.ok(reducedJ3.value.scope?.statement, 'Read 0.13.7 must preserve scope on reduced closure peer');
-    assert.equal(reducedJ3.value.boundaries?.state, 'provided', 'Read 0.13.7 must preserve boundaries on reduced closure peer');
-    assert.equal(reducedJ3.value.misuse?.state, 'provided', 'Read 0.13.7 must preserve misuse on reduced closure peer');
+    assert.ok(reducedJ3.value.scope?.statement, 'Read 0.13.8 must preserve scope on reduced closure peer');
+    assert.equal(reducedJ3.value.boundaries?.state, 'provided', 'Read 0.13.8 must preserve boundaries on reduced closure peer');
+    assert.equal(reducedJ3.value.misuse?.state, 'provided', 'Read 0.13.8 must preserve misuse on reduced closure peer');
 
     // 4. Live pre-schema min_loader_version rejection (99.0.0 + unknown future field) emits LOADER_VERSION_UNSUPPORTED / READ_UNSUPPORTED_VERSION
     const origBytes = fs.readFileSync(assetPath);
@@ -823,7 +823,7 @@ test('bundled Core 0.37.13 + Read 0.13.7 live contracts: catalog_overview, defer
     const valCode = valFutureJson.code ?? valFutureJson.reason ?? valFutureJson.diagnostics?.[0]?.code;
     assert.equal(valCode, 'LOADER_VERSION_UNSUPPORTED', JSON.stringify(valFutureJson));
     assert.match(valFuture.stdout, /99\.0\.0/);
-    assert.match(valFuture.stdout, /0\.37\.13/);
+    assert.match(valFuture.stdout, /0\.37\.14/);
 
     const readFuture = runCli(['read', futureAssetPath, '--mode', 'catalog', '--allow-read']);
     assert.equal(readFuture.status, 1);
@@ -982,6 +982,7 @@ test('release hygiene: changelog completeness gate passes on live repo and block
   assert.ok(live.documented.has('0.46.0'));
   assert.ok(live.documented.has('0.47.0'));
   assert.ok(live.documented.has('0.47.2'));
+  assert.ok(live.documented.has('0.47.4'));
 
   // Negative control: undocumented tag fails
   const missing = checkChangelog({ root: repoRoot, tags: ['0.46.0', '0.99.0'] });
@@ -1013,4 +1014,128 @@ test('ci hygiene: dependabot suppresses version and security update PRs for froz
   assert.match(retiredBlock, /open-pull-requests-limit:\s*0\b/u);
   assert.match(retiredBlock, /dependency-name:\s*['"]\*['"]/u);
   assert.doesNotMatch(retiredBlock, /update-types:/u, 'wildcard ignore must cover both version and security updates');
+});
+
+test('artifact_digest disambiguates same-(asset_id, asset_version) bilingual editions in multi-asset and single-asset sessions and verifies Read 0.13.8 compact/1.2.0', async () => {
+  const { spawn } = require('node:child_process');
+  const { createInterface } = require('node:readline');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-artifact-digest-'));
+  try {
+    const zhDraft = makeRichZhDraft({
+      asset: { id: 'bilingual-edition', title: '双语测试白皮书', summary: '中文版。', language: 'zh-CN', version: '2.1.0', lineage: [], history: { coverage: 'complete', statement: '中文首版', entries: [] } },
+    });
+    const enDraft = makeRichZhDraft({
+      asset: { id: 'bilingual-edition', title: 'Bilingual Test Whitepaper', summary: 'English edition.', language: 'en', version: '2.1.0', lineage: [], history: { coverage: 'complete', statement: 'English edition', entries: [] } },
+      judgments: zhDraft.judgments.map(j => ({
+        ...j,
+        focus: j.id === 'j:01' ? 'How does the English edition preserve boundaries?' : j.focus,
+        statement: j.id === 'j:01' ? 'English edition statement with preserved limits and examples.' : j.statement,
+      })),
+    });
+    const zhDraftPath = path.join(dir, 'zh.draft.json');
+    const enDraftPath = path.join(dir, 'en.draft.json');
+    const zhAsset = path.join(dir, 'bilingual-2.1.0.zh-CN.kdna');
+    const enAsset = path.join(dir, 'bilingual-2.1.0.en.kdna');
+    fs.writeFileSync(zhDraftPath, JSON.stringify(zhDraft, null, 2));
+    fs.writeFileSync(enDraftPath, JSON.stringify(enDraft, null, 2));
+    assert.equal(runCli(['create', '--draft', zhDraftPath, '--output', zhAsset, '--allow-create']).status, 0);
+    assert.equal(runCli(['create', '--draft', enDraftPath, '--output', enAsset, '--allow-create']).status, 0);
+
+    // 1. Multi-asset batch catalog exposes distinct artifact_digest values for same (asset_id, asset_version)
+    const batchRes = runCli(['read', '--assets', `${zhAsset},${enAsset}`, '--mode', 'catalog', '--allow-read']);
+    assert.equal(batchRes.status, 0, batchRes.stdout + batchRes.stderr);
+    const batch = JSON.parse(batchRes.stdout);
+    assert.equal(batch.asset_count, 2);
+    const zhDigest = batch.assets[0].artifact_digest;
+    const enDigest = batch.assets[1].artifact_digest;
+    assert.match(zhDigest, /^sha256:[0-9a-f]{64}$/);
+    assert.match(enDigest, /^sha256:[0-9a-f]{64}$/);
+    assert.notEqual(zhDigest, enDigest);
+
+    // 2. Interactive multi-asset --session: ambiguous without artifact_digest; exact_selection + handle_id expand succeed with artifact_digest and refuse mismatched digest
+    const runSession = (args, makeReq) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [CLI, ...args], { env: process.env, stdio: ['pipe', 'pipe', 'pipe'] });
+      const rows = [];
+      let stderr = '';
+      const timer = setTimeout(() => { child.kill(); reject(new Error('session timeout')); }, 20000);
+      child.stderr.on('data', d => { stderr += d; });
+      createInterface({ input: child.stdout }).on('line', line => {
+        rows.push(JSON.parse(line));
+        const next = makeReq(rows);
+        if (next) child.stdin.write(JSON.stringify(next) + '\n');
+        else child.stdin.end();
+      });
+      child.on('close', code => { clearTimeout(timer); resolve({ code, rows, stderr }); });
+      child.stdin.write(JSON.stringify(makeReq(rows)) + '\n');
+    });
+
+    const multi = await runSession(['read', '--assets', `${zhAsset},${enAsset}`, '--session', '--allow-read'], (rows) => {
+      if (rows.length === 0) {
+        return { request_id: 'm:ambig', tuple: binding.tuple, budget_bytes: 1000000, mode: 'exact_selection', selection: { asset_id: 'asset:bilingual-edition', asset_version: '2.1.0', judgment_ids: ['j:01'] }, handle: null };
+      }
+      if (rows.length === 1) {
+        return { request_id: 'm:zh', tuple: binding.tuple, budget_bytes: 1000000, mode: 'exact_selection', selection: { asset_id: 'asset:bilingual-edition', asset_version: '2.1.0', artifact_digest: zhDigest, judgment_ids: ['j:01'] }, handle: null };
+      }
+      if (rows.length === 2) {
+        return { request_id: 'm:en', tuple: binding.tuple, budget_bytes: 1000000, mode: 'exact_selection', selection: { asset_id: 'asset:bilingual-edition', asset_version: '2.1.0', artifact_digest: enDigest, judgment_ids: ['j:01'] }, handle: null };
+      }
+      const enExampleHandle = rows[2].content?.deferred_summary?.items?.find(i => i.id === 'example:j:01')?.handle_id;
+      if (rows.length === 3) {
+        return { request_id: 'm:expand-wrong-digest', tuple: binding.tuple, budget_bytes: 1000000, mode: 'expand', handle_id: enExampleHandle, artifact_digest: zhDigest };
+      }
+      if (rows.length === 4) {
+        return { request_id: 'm:expand-en-ok', tuple: binding.tuple, budget_bytes: 1000000, mode: 'expand', handle_id: enExampleHandle, artifact_digest: enDigest };
+      }
+      return null;
+    });
+    assert.equal(multi.rows.length, 5, JSON.stringify(multi.rows));
+    assert.equal(multi.rows[0].code, 'KDNA_ASSET_AMBIGUOUS');
+    assert.deepEqual(multi.rows[0].available_artifact_digests.sort(), [zhDigest, enDigest].sort());
+    assert.equal(multi.rows[1].status, 'ready');
+    assert.equal(multi.rows[1].fingerprint.attested.A, zhDigest);
+    assert.equal(multi.rows[2].status, 'ready');
+    assert.equal(multi.rows[2].fingerprint.attested.A, enDigest);
+    assert.equal(multi.rows[3].status, 'unavailable');
+    assert.equal(multi.rows[3].code, 'READ_HANDLE_ASSET_MISMATCH');
+    assert.equal(multi.rows[4].status, 'ready', JSON.stringify(multi.rows[4]));
+    assert.equal(multi.rows[4].fingerprint.attested.A, enDigest);
+
+    // 3. Single-asset --session handle_id expand enforces artifact_digest match
+    const single = await runSession(['read', enAsset, '--session', '--allow-read'], (rows) => {
+      if (rows.length === 0) {
+        return { request_id: 's:sel', tuple: binding.tuple, budget_bytes: 1000000, mode: 'exact_selection', selection: { asset_id: 'asset:bilingual-edition', asset_version: '2.1.0', judgment_ids: ['j:01'] }, handle: null };
+      }
+      const handleId = rows[0].content?.deferred_summary?.items?.find(i => i.id === 'example:j:01')?.handle_id;
+      if (rows.length === 1) {
+        return { request_id: 's:bad-digest', tuple: binding.tuple, budget_bytes: 1000000, mode: 'expand', handle_id: handleId, artifact_digest: zhDigest };
+      }
+      if (rows.length === 2) {
+        return { request_id: 's:ok-digest', tuple: binding.tuple, budget_bytes: 1000000, mode: 'expand', handle_id: handleId, artifact_digest: enDigest };
+      }
+      return null;
+    });
+    assert.equal(single.rows.length, 3, JSON.stringify(single.rows));
+    assert.equal(single.rows[1].code, 'READ_HANDLE_ASSET_MISMATCH');
+    assert.equal(single.rows[2].status, 'ready');
+
+    // 4. Bundled @aikdna/kdna-read@0.13.8 compact-view exports kdna.read.compact/1.2.0 with safety-floor degrade + target-only expand
+    const compactView = require('@aikdna/kdna-read/compact-view');
+    const fullBody = JSON.parse(runCli(['read', enAsset, '--mode', 'exact_selection', '--judgment-id', 'j:01', '--allow-read']).stdout);
+    const compactFull = compactView.compactReadResult(fullBody);
+    assert.equal(compactFull.compact, 'kdna.read.compact/1.2.0');
+    assert.equal(compactFull.asset.asset_id, 'asset:bilingual-edition');
+    const compactBytes = Buffer.byteLength(JSON.stringify(compactFull), 'utf8');
+    const degraded = compactView.compactReadResult(fullBody, { maxBytes: Math.floor(compactBytes * 0.85), budgetStrategy: 'degrade' });
+    assert.equal(degraded.truncation_diagnostic?.code, 'READ_COMPACT_DEGRADED');
+    assert.equal(degraded.truncation_diagnostic?.safety_floor_preserved, true);
+    assert.throws(
+      () => compactView.compactReadResult(fullBody, { maxBytes: 100, budgetStrategy: 'degrade' }),
+      err => err.code === 'READ_BUDGET_INSUFFICIENT' && err.truncation_diagnostic?.safety_floor_preserved === true,
+    );
+    const expandCompact = compactView.compactReadResult(single.rows[2], { target: { kind: 'example', id: 'example:j:01' } });
+    assert.equal(expandCompact.compact, 'kdna.read.compact/1.2.0');
+    assert.ok(Buffer.byteLength(JSON.stringify(expandCompact), 'utf8') < compactBytes);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

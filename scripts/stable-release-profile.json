@@ -1,17 +1,17 @@
 {
   "channel": "stable",
-  "version": "0.47.3",
-  "base_commit": "6ff2b95189642c3b8e1265acc79b3a5687829005",
+  "version": "0.47.4",
+  "base_commit": "ab20f3bc44a05be984d908f6d73959c6a95e4763",
   "companions": [
     {
       "name": "@aikdna/kdna-core",
-      "version": "0.37.13",
-      "sha256": "883e949fba6358885546712d1492e3f668201303761fb77ab587ada782d4f58f"
+      "version": "0.37.14",
+      "sha256": "77b58a7670ccc858cb046d1cb363d52a9a92c086d331632a5fe2b229266392c8"
     },
     {
       "name": "@aikdna/kdna-read",
-      "version": "0.13.7",
-      "sha256": "dfb87766b6b78f606c8feff7311a1021bf9a0a3407101a57b18899746d1e412a"
+      "version": "0.13.8",
+      "sha256": "6c90d2c5583cb7b2772c1884dff4a87cdacb81f675f6d8e27fcb64a33bf24252"
     }
   ]
 }
