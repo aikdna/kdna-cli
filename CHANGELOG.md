@@ -2,8 +2,8 @@
 
 ## 0.47.4
 
-- Binds Core `0.37.14` and Read `0.13.8` (`kdna.read.compact/1.2.0` safety-floor projection, protected browser peer parity, `revision` projection, indexed retained-plan closure, and optional `artifact_digest` handle disambiguation).
-- Passes `artifact_digest` through single-asset and multi-asset `--session` expansion and slot routing so multi-edition assets sharing `(asset_id, asset_version)` disambiguate cleanly by observed artifact digest `A`.
+- Binds Core `0.37.14` and Read `0.13.8` under the pre-`1.0` 3-package exact-pin atomic lockstep policy (`@aikdna/kdna-core`, `@aikdna/kdna-read`, `@aikdna/kdna-cli` move together until `1.0` ABI stabilization), bringing `kdna.read.compact/1.2.0` safety-floor projection, protected browser peer parity, `revision` projection, indexed retained-plan closure, and optional `artifact_digest` handle disambiguation.
+- Passes `artifact_digest` through single-asset and multi-asset `--session` expansion and slot routing so multi-edition assets sharing `(asset_id, asset_version)` disambiguate cleanly by observed artifact digest `A`, and preserves one persistent trusted Host provider per slot in multi-asset `--session` so expansion handles remain valid across requests.
 
 ## 0.47.3
 
