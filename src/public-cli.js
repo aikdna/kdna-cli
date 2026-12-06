@@ -31,6 +31,26 @@ function loadModelView(){
     return typeof module.projectModelView==='function'?module:null;
   }catch{return null;}
 }
+function loadCompactView(){
+  try{
+    const module=require('@aikdna/kdna-read/compact-view');
+    return typeof module.compactReadResult==='function'?module:null;
+  }catch{return null;}
+}
+function parseExpandTargetSpec(raw){
+  if(raw&&typeof raw==='object'&&!Array.isArray(raw)){
+    if(typeof raw.kind==='string'&&/^[a-z][a-z0-9_]*$/.test(raw.kind)&&typeof raw.id==='string'&&raw.id.length>0){
+      return {kind:raw.kind,id:raw.id};
+    }
+    return null;
+  }
+  if(typeof raw!=='string')return null;
+  const idx=raw.indexOf(':');
+  if(idx<=0||idx>=raw.length-1)return null;
+  const kind=raw.slice(0,idx),id=raw.slice(idx+1);
+  if(!/^[a-z][a-z0-9_]*$/.test(kind)||id.length===0)return null;
+  return {kind,id};
+}
 // The per-term method-role vocabulary is a capability of the installed Core
 // package, detected once per process. When it is available, a method-role
 // rejection can carry a guidance sibling that quotes the required roles and
@@ -177,19 +197,25 @@ const COMMAND_HELP = {
     '  warning never refuses a structurally valid asset; the exit status stays 0.',
   ],
   read: [
-    'kdna read <asset.kdna> --allow-read [--mode catalog|whole_asset|exact_selection] [--budget <bytes>]',
+    'kdna read <asset.kdna> --allow-read [--mode catalog|overview|whole_asset|exact_selection] [--budget <bytes>]',
+    '  [--budget-strategy strict|degrade] [--expand-target <kind>:<id>]',
     '  [--asset-id <id> --asset-version <version>] [--judgment-id <id[,id...]>] [--section <id>]',
     '  [--view body|full|raw] [--view-accept <model-view-contract>] [--compact] [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  [--slot-index <0-15>] Selects the password slot (default 0), including in a session.',
-    '  --mode defaults to catalog; --budget defaults to 1000000 bytes for catalog and exact_selection,',
-    '  or 4000000 bytes for whole_asset.',
+    '  --mode defaults to catalog; overview returns a single-call bounded asset overview (orientation, trust,',
+    '  sections/catalog, worldview, value_order, boundaries/misuse, conflicts, and lightweight headers for',
+    '  revisions, shared declarations, sources, and examples including adopted_judgment_ids). --budget defaults',
+    '  to 1000000 bytes for catalog, overview, and exact_selection, or 4000000 bytes for whole_asset.',
+    '  --budget-strategy defaults to strict (over-budget fails closed); degrade delegates to @aikdna/kdna-read/compact-view',
+    '  RFC-0005 safety-first degradation, preserving Tier-0 safety constraints and emitting truncation_diagnostic.',
+    '  --expand-target <kind>:<id> opens the asset once, expands that target, and returns a target-scoped compact',
+    '  projection (without repeating full closure handles).',
     '  --judgment-id may repeat or carry a comma-separated list: with exact_selection and no --session the',
     '  asset id/version default to the admitted asset (also for a single id) and several ids are sent as one',
     '  catalog-ordered selection. --section <id> selects all judgments in a kdna.reading-sections/1 section.',
-    '  --compact (body view JSON only; conflicts with --format human) strips repeated IR wrapper bloat and the',
-    '  full catalog while preserving mandatory safety and reasoning closure (boundaries, misuse, shared declarations,',
-    '  relationships, reasons).',
+    '  --compact (body view JSON only; conflicts with --format human) delegates to @aikdna/kdna-read/compact-view',
+    '  (kdna.read.compact/1.2.0), emitting deterministic loaded_judgment_ids and preserving mandatory safety closure.',
     '  --budget counts the complete final JCS read envelope (metadata, receipt, content and',
     '  the budget fields themselves), not the printed body, the full model view, model',
     '  input bytes or model tokens; --view raw or a rejection reports the envelope',
@@ -211,13 +237,15 @@ const COMMAND_HELP = {
     '  omits the asset index/handles. Use catalog then exact_selection for each judgment,',
     '  or one session request with multiple judgment_ids, when the task needs the bodies.',
     '  --view full shows what is inline and deferred.',
-    'kdna read --assets <a.kdna,b.kdna> --allow-read [--mode catalog | --session] [--format json|human] [--compact]',
+    'kdna read --assets <a.kdna,b.kdna> --allow-read [--mode catalog|overview | --session] [--budget-strategy strict|degrade]',
+    '  [--format json|human] [--compact]',
     '  Reads multiple explicitly listed .kdna files in a single process (no directory scanning).',
-    'kdna read <asset.kdna> --session --allow-read [--view body|full|raw] [--view-accept <model-view-contract>]',
-    '  [--format json|human] [--no-wrap] [--password-env <var> | --password-fd <fd> | --password-file <path>]',
-    '  One public ReadRequest JSON object per input line; one public result per output line.',
-    '  Reuse a returned handle, or name a compact handle_id from the reduced body, for',
-    '  expand within this session.',
+    'kdna read <asset.kdna> --session --allow-read [--compact] [--budget-strategy strict|degrade]',
+    '  [--view body|full|raw] [--view-accept <model-view-contract>] [--format json|human] [--no-wrap]',
+    '  [--password-env <var> | --password-fd <fd> | --password-file <path>]',
+    '  Persistent NDJSON session: one JSON request per input line, one result per output line.',
+    '  Supports standard ReadRequest lines plus overview (`mode:"overview"`), target-scoped expand',
+    '  (`expand_target:{kind,id}` or `"<kind>:<id>"`), and per-request `compact`, `budget_strategy`, `include_handles`.',
   ],
   doctor: [
     'kdna doctor [--format json|human] [--json] [--no-wrap]',
@@ -486,6 +514,7 @@ function parse(argv) {
   const options = Object.create(null);
   const valued = new Set([
     '--mode', '--lang', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--budget',
+    '--budget-strategy', '--expand-target',
     '--output', '--expected-a', '--edits', '--view', '--view-accept', '--draft',
     '--password-fd', '--password-file', '--password-env',
     '--left-password-fd', '--left-password-file', '--left-password-env',
@@ -568,7 +597,7 @@ function parse(argv) {
     : command === 'source-open' ? ['--expected-a', '--output', '--allow-source', '--json']
     : command === 'source-pack' ? ['--expected-a', '--edits', '--output', '--allow-source', '--json']
     : command === 'convert' ? ['--expected-a', '--output', '--allow-source', '--json']
-    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--budget', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', '--slot-index', ...sharedPw]
+    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--budget', '--budget-strategy', '--expand-target', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', '--slot-index', ...sharedPw]
     : command === 'validate' ? ['--json', '--system', '--format', '--no-wrap', '--slot-index', ...sharedPw]
     : command === 'doctor' ? ['--json', '--format', '--no-wrap']
     : command === 'explain' ? ['--list', '--json', '--format', '--no-wrap']
@@ -638,6 +667,26 @@ function parse(argv) {
   if (options['--compact'] && options['--view'] !== undefined && options['--view'] !== 'body') {
     return badArg('--compact', options['--view'], 'compact_requires_body_view', '`--compact` only applies to `--view body`.');
   }
+  if (options['--budget-strategy'] !== undefined && !['strict', 'degrade'].includes(options['--budget-strategy'])) {
+    return badArg('--budget-strategy', options['--budget-strategy'], 'invalid_budget_strategy', 'Allowed --budget-strategy values: strict, degrade.');
+  }
+  if (options['--budget-strategy'] === 'degrade' && options['--view'] !== undefined && options['--view'] !== 'body') {
+    return badArg('--budget-strategy', options['--budget-strategy'], 'budget_strategy_degrade_requires_body_view', '`--budget-strategy degrade` only applies to `--view body`.');
+  }
+  if (options['--expand-target'] !== undefined) {
+    if (!parseExpandTargetSpec(options['--expand-target'])) {
+      return badArg('--expand-target', options['--expand-target'], 'invalid_expand_target', 'Pass `--expand-target <kind>:<id>` (e.g. `example:example:j:01` or `revision:rev-1`).');
+    }
+    if (options['--judgment-id'] !== undefined || options['--section'] !== undefined) {
+      return conflict(['--expand-target', options['--judgment-id'] !== undefined ? '--judgment-id' : '--section'], 'cannot_combine_expand_target_and_selection', 'Use either --expand-target or --judgment-id / --section, not both.');
+    }
+    if (options['--assets'] !== undefined) {
+      return conflict(['--expand-target', '--assets'], 'cannot_combine_section_and_assets', '--expand-target applies to a single asset; use --session with --assets.');
+    }
+    if (options['--mode'] !== undefined && options['--mode'] !== 'expand') {
+      return conflict(['--expand-target', `--mode ${options['--mode']}`], 'expand_target_conflicts_with_mode', 'Omit --mode (or pass --mode expand) when using --expand-target.');
+    }
+  }
   if ((command === 'init' || command === 'compile' || command === 'source-open') && options['--output'] !== undefined && !options['--output'].endsWith('.json')) {
     return badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command} --output\` requires a path ending in ".json".`);
   }
@@ -671,7 +720,7 @@ function parse(argv) {
     if (options['--password-prompt'] === true) {
       return conflict(['--session', '--password-prompt'], 'session_owns_stdin', 'Use --password-env, --password-file, or --password-fd with --session.');
     }
-    const disallowedInSession = Object.keys(options).find(k => !['--view', '--view-accept', '--format', '--assets', '--password-fd', '--password-file', '--password-env', '--slot-index'].includes(k) && valued.has(k));
+    const disallowedInSession = Object.keys(options).find(k => !['--view', '--view-accept', '--format', '--assets', '--budget-strategy', '--password-fd', '--password-file', '--password-env', '--slot-index'].includes(k) && valued.has(k));
     if (disallowedInSession) {
       return badArg(disallowedInSession, options[disallowedInSession], 'flag_not_allowed_with_session', `${disallowedInSession} cannot be combined with --session; send per-request fields on stdin instead.`);
     }
@@ -1723,27 +1772,288 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return ctx;
   }
 
+  const compactView = loadCompactView();
+  const defaultBudgetStrategy = options['--budget-strategy'] ?? 'strict';
   let activeRenderContext = null;
   let projectedOutputBudgetLimit = null;
   let projectedBudgetExceeded = false;
+  let suppressPresent = false;
+  let activePresentOpts = {};
 
-  // --compact trims the repeated asset-level material from the body view; a
-  // refusal or another view is shown exactly as it is. --format human renders
-  // the same facts as text.
-  const present = async (result, rawResult = null, viewObj = retainedView) => {
+  const buildProjectedBudgetRejection = (err, limitBytes, strategy, kindLabel = 'compact') => {
+    const reqBytes = Number.isSafeInteger(err?.requiredBytes) ? err.requiredBytes : null;
+    const floorBytes = Number.isSafeInteger(err?.floorBytes) ? err.floorBytes : null;
+    const needed = floorBytes ?? reqBytes;
+    const budget = {
+      basis: 'projected_output',
+      ...(reqBytes !== null ? { required_bytes: String(reqBytes) } : {}),
+      ...(floorBytes !== null ? { floor_bytes: String(floorBytes) } : {}),
+      limit_bytes: limitBytes,
+      ...(strategy === 'degrade' ? { strategy: 'degrade' } : {}),
+    };
+    const msg = floorBytes !== null
+      ? `Projected ${kindLabel} safety floor requires ${floorBytes} bytes (untruncated ${reqBytes ?? '?'} bytes), exceeding --budget ${limitBytes}.`
+      : `Projected ${kindLabel} output requires ${reqBytes ?? '?'} bytes, exceeding --budget ${limitBytes}.`;
+    const next = needed !== null
+      ? `Retry with --budget at least ${needed} bytes${strategy === 'strict' ? ' (or pass --budget-strategy degrade)' : ''}.`
+      : 'Retry with a larger --budget.';
+    return {
+      status: 'rejected',
+      code: 'READ_BUDGET_INSUFFICIENT',
+      budget,
+      ...(err?.truncation_diagnostic ? { truncation_diagnostic: err.truncation_diagnostic } : {}),
+      message: msg,
+      next,
+      action_authorized: false,
+    };
+  };
+
+  const resolveTargetMatch = (handlesIterable, assetIndex, reqTarget) => {
+    const { kind, id } = reqTarget;
+    const handles = handlesIterable ? [...handlesIterable] : [];
+    const pickLatestHandle = (list) => {
+      if (!list.length) return null;
+      let best = list[list.length - 1];
+      for (const h of list) {
+        if ((h?.issued_at ?? 0) >= (best?.issued_at ?? 0)) best = h;
+      }
+      return best;
+    };
+    const exactHandles = handles.filter(h => h?.target?.kind === kind && h?.target?.id === id);
+    if (exactHandles.length > 0) {
+      const h = pickLatestHandle(exactHandles);
+      return { status: 'handle', handle: h, target: h.target };
+    }
+    if (!id.startsWith(kind + ':')) {
+      const prefixed = `${kind}:${id}`;
+      const prefHandles = handles.filter(h => h?.target?.kind === kind && h?.target?.id === prefixed);
+      if (prefHandles.length > 0) {
+        const h = pickLatestHandle(prefHandles);
+        return { status: 'handle', handle: h, target: h.target };
+      }
+    }
+    const indexRows = Array.isArray(assetIndex) ? assetIndex : [];
+    const exactIdx = indexRows.find(row => row?.target?.kind === kind && row?.target?.id === id);
+    if (exactIdx && exactIdx.body_delivery === 'inline') return { status: 'inline', target: exactIdx.target };
+    if (!id.startsWith(kind + ':')) {
+      const prefixed = `${kind}:${id}`;
+      const prefIdx = indexRows.find(row => row?.target?.kind === kind && row?.target?.id === prefixed);
+      if (prefIdx && prefIdx.body_delivery === 'inline') return { status: 'inline', target: prefIdx.target };
+    }
+    return { status: 'not_found' };
+  };
+
+  const summarizeAvailableTargetCounts = (assetIndex, handlesIterable) => {
+    const counts = {};
+    const seen = new Set();
+    for (const row of assetIndex ?? []) {
+      if (row?.target?.kind && row?.target?.id) {
+        const key = `${row.target.kind}:${row.target.id}`;
+        if (!seen.has(key)) { seen.add(key); counts[row.target.kind] = (counts[row.target.kind] ?? 0) + 1; }
+      }
+    }
+    for (const h of handlesIterable ?? []) {
+      if (h?.target?.kind && h?.target?.id) {
+        const key = `${h.target.kind}:${h.target.id}`;
+        if (!seen.has(key)) { seen.add(key); counts[h.target.kind] = (counts[h.target.kind] ?? 0) + 1; }
+      }
+    }
+    return counts;
+  };
+
+  const extractSessionDirectives = (rawReq) => {
+    const clean = { ...rawReq };
+    let reqCompact = options['--compact'] === true;
+    if (clean.compact !== undefined) {
+      if (typeof clean.compact !== 'boolean') return { error: { status: 'rejected', code: 'KDNA_ARGUMENT_INVALID', diagnostic: { flag: 'compact', value: clean.compact, reason: 'invalid_compact_flag' }, action_authorized: false } };
+      reqCompact = clean.compact;
+      delete clean.compact;
+    }
+    let reqBudgetStrategy = defaultBudgetStrategy;
+    if (clean.budget_strategy !== undefined) {
+      if (!['strict', 'degrade'].includes(clean.budget_strategy)) return { error: { status: 'rejected', code: 'KDNA_ARGUMENT_INVALID', diagnostic: { flag: 'budget_strategy', value: clean.budget_strategy, reason: 'invalid_budget_strategy' }, action_authorized: false } };
+      reqBudgetStrategy = clean.budget_strategy;
+      delete clean.budget_strategy;
+    }
+    let reqIncludeHandles;
+    if (clean.include_handles !== undefined) {
+      if (typeof clean.include_handles !== 'boolean') return { error: { status: 'rejected', code: 'KDNA_ARGUMENT_INVALID', diagnostic: { flag: 'include_handles', value: clean.include_handles, reason: 'invalid_include_handles' }, action_authorized: false } };
+      reqIncludeHandles = clean.include_handles;
+      delete clean.include_handles;
+    }
+    let reqExpandTarget = null;
+    if (clean.expand_target !== undefined) {
+      reqExpandTarget = parseExpandTargetSpec(clean.expand_target);
+      if (!reqExpandTarget) return { error: { status: 'rejected', code: 'KDNA_ARGUMENT_INVALID', diagnostic: { flag: 'expand_target', value: clean.expand_target, reason: 'invalid_expand_target' }, action_authorized: false } };
+      delete clean.expand_target;
+    }
+    let reqTarget = null;
+    if (clean.target !== undefined) {
+      reqTarget = parseExpandTargetSpec(clean.target);
+      if (!reqTarget) return { error: { status: 'rejected', code: 'KDNA_ARGUMENT_INVALID', diagnostic: { flag: 'target', value: clean.target, reason: 'invalid_target' }, action_authorized: false } };
+      delete clean.target;
+    }
+    return {
+      clean,
+      directives: {
+        compact: reqCompact,
+        budgetStrategy: reqBudgetStrategy,
+        includeHandles: reqIncludeHandles,
+        expandTarget: reqExpandTarget,
+        target: reqTarget,
+      },
+    };
+  };
+
+  // --compact / --mode overview / --budget-strategy degrade delegate to upstream
+  // @aikdna/kdna-read/compact-view; --format human renders the same facts as text.
+  const present = async (result, rawResult = null, viewObj = retainedView, presentOpts = activePresentOpts) => {
+    const opts = presentOpts ?? {};
     const ctx = buildReadRenderContext(rawResult, viewObj);
     activeRenderContext = ctx;
+    const isOverview = opts.overview === true;
+    const useCompact = opts.compact !== undefined ? opts.compact : (options['--compact'] === true);
+    const budgetStrategy = opts.budgetStrategy ?? defaultBudgetStrategy;
+    const limit = opts.outputBudgetLimit !== undefined ? opts.outputBudgetLimit : projectedOutputBudgetLimit;
+    const target = opts.target ?? undefined;
+    const includeHandles = opts.includeHandles !== undefined ? opts.includeHandles : (target ? false : true);
+
+    if (isOverview) {
+      const okRaw = rawResult?.channel === 'read_envelope' && ['ready', 'catalog_only'].includes(rawResult?.envelope?.status);
+      if (!okRaw) {
+        await emitResult(result, renderReadHuman);
+        return;
+      }
+      if (!compactView || typeof compactView.projectAssetOverview !== 'function') {
+        await emitResult({ status: 'unavailable', code: 'KDNA_MODEL_VIEW_UNAVAILABLE', message: 'Installed @aikdna/kdna-read/compact-view does not provide projectAssetOverview.', action_authorized: false }, renderReadHuman);
+        return;
+      }
+      const upstreamStrategy = budgetStrategy === 'degrade' ? 'degrade' : 'reject';
+      if (humanOutput) {
+        let ovObj;
+        try {
+          ovObj = compactView.projectAssetOverview(rawResult, { includeHandles });
+        } catch (err) {
+          projectedBudgetExceeded = true;
+          await write(renderReadHuman(buildProjectedBudgetRejection(err, limit, budgetStrategy, 'overview'), { noWrap }) + '\n');
+          return;
+        }
+        let rendered = renderReadHuman(ovObj, { noWrap, context: ctx }) + '\n';
+        if (limit !== null && Buffer.byteLength(rendered, 'utf8') > limit) {
+          if (budgetStrategy === 'degrade') {
+            let probe = limit;
+            let fitted = null;
+            let lastErr = null;
+            for (let step = 0; step < 4; step++) {
+              try {
+                const degOv = compactView.projectAssetOverview(rawResult, { maxBytes: probe, budgetStrategy: 'degrade', includeHandles: false });
+                const cand = renderReadHuman(degOv, { noWrap, context: ctx }) + '\n';
+                if (Buffer.byteLength(cand, 'utf8') <= limit) { fitted = cand; break; }
+                probe = Math.max(0, Math.floor(probe * (limit / Buffer.byteLength(cand, 'utf8')) * 0.92));
+              } catch (err) {
+                lastErr = err;
+                break;
+              }
+            }
+            if (fitted !== null) {
+              await write(fitted);
+              return;
+            }
+            projectedBudgetExceeded = true;
+            const outBytes = Buffer.byteLength(rendered, 'utf8');
+            const rej = lastErr?.code === 'READ_BUDGET_INSUFFICIENT'
+              ? buildProjectedBudgetRejection(lastErr, limit, 'degrade', 'overview')
+              : buildProjectedBudgetRejection({ requiredBytes: outBytes }, limit, 'degrade', 'overview');
+            await write(renderReadHuman(rej, { noWrap }) + '\n');
+            return;
+          }
+          projectedBudgetExceeded = true;
+          const outBytes = Buffer.byteLength(rendered, 'utf8');
+          await write(renderReadHuman(buildProjectedBudgetRejection({ requiredBytes: outBytes }, limit, 'strict', 'overview'), { noWrap }) + '\n');
+          return;
+        }
+        await write(rendered);
+        return;
+      }
+      let ovObj;
+      try {
+        ovObj = compactView.projectAssetOverview(rawResult, {
+          ...(limit !== null ? { maxBytes: limit } : {}),
+          budgetStrategy: upstreamStrategy,
+          includeHandles,
+        });
+      } catch (err) {
+        if (err?.code === 'READ_BUDGET_INSUFFICIENT') {
+          projectedBudgetExceeded = true;
+          await emit(buildProjectedBudgetRejection(err, limit, budgetStrategy, 'overview'));
+          return;
+        }
+        throw err;
+      }
+      await write(JSON.stringify(ovObj) + '\n');
+      return;
+    }
+
     if (humanOutput) {
-      const rendered = renderReadHuman(result, { noWrap, context: ctx }) + '\n';
-      if (projectedOutputBudgetLimit !== null && ['ready', 'catalog_only'].includes(result?.status ?? result?.envelope?.status)) {
+      let renderSource = result;
+      if (target && view === 'body' && result?.view === 'body' && compactView) {
+        try {
+          renderSource = compactView.compactReadResult(result, {
+            target,
+            includeHandles: false,
+            ...(limit !== null && budgetStrategy === 'degrade' ? { maxBytes: limit, budgetStrategy: 'degrade' } : {}),
+            envelope: rawResult?.envelope,
+          });
+        } catch (err) {
+          if (err?.code === 'READ_BUDGET_INSUFFICIENT') {
+            projectedBudgetExceeded = true;
+            await write(renderReadHuman(buildProjectedBudgetRejection(err, limit, budgetStrategy, 'human'), { noWrap }) + '\n');
+            return;
+          }
+        }
+      }
+      const rendered = renderReadHuman(renderSource, { noWrap, context: ctx }) + '\n';
+      if (limit !== null && ['ready', 'catalog_only'].includes(result?.status ?? result?.envelope?.status)) {
         const outBytes = Buffer.byteLength(rendered, 'utf8');
-        if (outBytes > projectedOutputBudgetLimit) {
+        if (outBytes > limit) {
+          if (budgetStrategy === 'degrade' && view === 'body' && result?.view === 'body' && compactView) {
+            let probe = limit;
+            let fitted = null;
+            let lastErr = null;
+            for (let step = 0; step < 4; step++) {
+              try {
+                const deg = compactView.compactReadResult(result, {
+                  maxBytes: probe,
+                  budgetStrategy: 'degrade',
+                  includeHandles: false,
+                  ...(target ? { target } : {}),
+                  envelope: rawResult?.envelope,
+                });
+                const cand = renderReadHuman(deg, { noWrap, context: ctx }) + '\n';
+                if (Buffer.byteLength(cand, 'utf8') <= limit) { fitted = cand; break; }
+                probe = Math.max(0, Math.floor(probe * (limit / Buffer.byteLength(cand, 'utf8')) * 0.92));
+              } catch (err) {
+                lastErr = err;
+                break;
+              }
+            }
+            if (fitted !== null) {
+              await write(fitted);
+              return;
+            }
+            projectedBudgetExceeded = true;
+            const rej = lastErr?.code === 'READ_BUDGET_INSUFFICIENT'
+              ? buildProjectedBudgetRejection(lastErr, limit, 'degrade', 'human')
+              : buildProjectedBudgetRejection({ requiredBytes: outBytes }, limit, 'degrade', 'human');
+            await write(renderReadHuman(rej, { noWrap }) + '\n');
+            return;
+          }
           projectedBudgetExceeded = true;
           const rej = {
             status: 'rejected',
             code: 'READ_BUDGET_INSUFFICIENT',
-            budget: { basis: 'projected_output', required_bytes: String(outBytes), limit_bytes: projectedOutputBudgetLimit },
-            message: `Projected human output requires ${outBytes} bytes, exceeding --budget ${projectedOutputBudgetLimit}.`,
+            budget: { basis: 'projected_output', required_bytes: String(outBytes), limit_bytes: limit },
+            message: `Projected human output requires ${outBytes} bytes, exceeding --budget ${limit}.`,
             next: `Retry with --budget above ${outBytes} bytes.`,
             action_authorized: false,
           };
@@ -1754,20 +2064,65 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       await write(rendered);
       return;
     }
+
     let shown = result;
-    if (options['--compact'] === true && view === 'body' && result?.view === 'body') {
+    const isProjectableBody = view === 'body' && result?.view === 'body' && ['ready', 'catalog_only'].includes(result.status);
+    if ((useCompact || target !== undefined) && isProjectableBody) {
+      if (compactView) {
+        const upstreamStrategy = budgetStrategy === 'degrade' ? 'degrade' : 'reject';
+        try {
+          shown = compactView.compactReadResult(result, {
+            ...(limit !== null ? { maxBytes: limit } : {}),
+            budgetStrategy: upstreamStrategy,
+            includeHandles,
+            ...(target ? { target } : {}),
+            envelope: rawResult?.envelope,
+          });
+        } catch (err) {
+          if (err?.code === 'READ_BUDGET_INSUFFICIENT') {
+            projectedBudgetExceeded = true;
+            await emit(buildProjectedBudgetRejection(err, limit, budgetStrategy, target ? 'expand' : 'compact'));
+            return;
+          }
+          shown = result;
+        }
+        await write(JSON.stringify(shown) + '\n');
+        return;
+      }
       try { shown = compactReadResult(result, { context: ctx }); } catch { shown = result; }
+    } else if (budgetStrategy === 'degrade' && limit !== null && isProjectableBody && compactView) {
+      const bodyJson = JSON.stringify(result);
+      if (Buffer.byteLength(bodyJson, 'utf8') > limit) {
+        try {
+          shown = compactView.compactReadResult(result, {
+            maxBytes: limit,
+            budgetStrategy: 'degrade',
+            includeHandles,
+            envelope: rawResult?.envelope,
+          });
+        } catch (err) {
+          if (err?.code === 'READ_BUDGET_INSUFFICIENT') {
+            projectedBudgetExceeded = true;
+            await emit(buildProjectedBudgetRejection(err, limit, 'degrade', 'compact'));
+            return;
+          }
+          throw err;
+        }
+        await write(JSON.stringify(shown) + '\n');
+        return;
+      }
     }
+
     const serialized = JSON.stringify(shown) + '\n';
-    if (projectedOutputBudgetLimit !== null && options['--compact'] === true && ['ready', 'catalog_only'].includes(shown?.status)) {
+    if (limit !== null && useCompact && ['ready', 'catalog_only'].includes(shown?.status)) {
       const outBytes = Buffer.byteLength(serialized, 'utf8');
-      if (outBytes > projectedOutputBudgetLimit) {
+      if (outBytes > limit) {
         projectedBudgetExceeded = true;
         await emit({
           status: 'rejected',
           code: 'READ_BUDGET_INSUFFICIENT',
-          budget: { basis: 'projected_output', required_bytes: String(outBytes), limit_bytes: projectedOutputBudgetLimit },
-          message: `Projected compact output requires ${outBytes} bytes, exceeding --budget ${projectedOutputBudgetLimit}.`,
+          budget: { basis: 'projected_output', required_bytes: String(outBytes), limit_bytes: limit },
+          message: `Projected compact output requires ${outBytes} bytes, exceeding --budget ${limit}.`,
           next: `Retry with --budget above ${outBytes} bytes.`,
           action_authorized: false,
         });
@@ -1803,6 +2158,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         view: slotView,
         artifactDigest: artifactDigestOf(slotView),
         handles: options['--session'] && modelView && typeof modelView.collectExpansionHandles === 'function' ? new Map() : null,
+        wholeRawCache: null,
         deliveredRaw: null,
         host: null,
       };
@@ -1826,12 +2182,16 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     };
 
     const runSlotRead = async (slot, req) => {
-      const admitted = admitRetainedSectionRequest(req);
-      if (admitted.status !== 'admitted_request') return { code: 1, result: admitted, raw: null };
       let rawResult;
       if (slot.protectedAdmission) {
+        if (!req || typeof req !== 'object' || Array.isArray(req)) {
+          const rejected = admitRetainedSectionRequest(req);
+          return { code: 1, result: rejected, raw: null };
+        }
         rawResult = await readProtected(slot.protectedAdmission, { mode: req.mode, budget_bytes: req.budget_bytes, selection: req.selection, handle: req.handle });
       } else {
+        const admitted = admitRetainedSectionRequest(req);
+        if (admitted.status !== 'admitted_request') return { code: 1, result: admitted, raw: null };
         const preparation = await prepareRetainedSectionRead(slot.snapshot, admitted.request, authority);
         if (preparation.status !== 'prepared') return { code: 1, result: preparation, raw: null };
         slot.deliveredRaw = null;
@@ -1839,10 +2199,106 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         if (slot.deliveredRaw) rawResult = slot.deliveredRaw;
       }
       if (slot.handles) modelView.collectExpansionHandles(rawResult, slot.handles);
+      if (req.mode === 'whole_asset' && rawResult?.channel === 'read_envelope' && rawResult.envelope?.status === 'ready') {
+        slot.wholeRawCache = rawResult;
+      }
       projectionFailure = null;
       const proj = projected(rawResult);
       const ok = !projectionFailure && rawResult.channel === 'read_envelope' && ['ready', 'catalog_only'].includes(rawResult.envelope.status);
       return { code: projectionFailure ? 2 : (ok ? 0 : 1), result: proj, raw: rawResult };
+    };
+
+    const buildBatchOverview = async (slots, budgetBytes, budgetStrategy, includeHandles) => {
+      const items = [];
+      let anyFailed = false;
+      const rawBudget = budgetBytes > 0 ? Math.max(budgetBytes, RAW_PROJECTED_CEILING) : 0;
+      for (const slot of slots) {
+        if (slot.error) {
+          anyFailed = true;
+          items.push({ file: slot.file, ...slot.error });
+          continue;
+        }
+        const res = await runSlotRead(slot, { request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: rawBudget, mode: 'whole_asset', selection: null, handle: null });
+        if (res.code !== 0) {
+          anyFailed = true;
+          items.push({ file: slot.file, status: 'rejected', ...res.result });
+          continue;
+        }
+        try {
+          const ov = compactView.projectAssetOverview(res.raw, {
+            ...(budgetBytes > 0 ? { maxBytes: budgetBytes } : {}),
+            budgetStrategy: budgetStrategy === 'degrade' ? 'degrade' : 'reject',
+            includeHandles,
+          });
+          items.push({ file: slot.file, ...ov });
+        } catch (err) {
+          anyFailed = true;
+          items.push({ file: slot.file, ...buildProjectedBudgetRejection(err, budgetBytes, budgetStrategy, 'overview') });
+        }
+      }
+      return {
+        code: anyFailed ? 1 : 0,
+        payload: {
+          multi_asset: 'kdna.read.multi-overview/1',
+          status: anyFailed ? 'partial' : 'ready',
+          asset_count: items.length,
+          assets: items,
+          action_authorized: false,
+        },
+      };
+    };
+
+    const runSlotExpandTarget = async (slot, requestedTarget, reqBudget, directives) => {
+      const targetBudget = Number.isSafeInteger(reqBudget) ? reqBudget : 1000000;
+      const effectiveRaw = targetBudget > 0 ? Math.max(targetBudget, RAW_PROJECTED_CEILING) : 0;
+      let match = resolveTargetMatch(slot.handles?.values(), slot.wholeRawCache?.envelope?.content?.asset_index, requestedTarget);
+      if (match.status === 'not_found' && !slot.wholeRawCache) {
+        const prime = await runSlotRead(slot, {
+          request_id: 'cli:' + randomUUID(),
+          tuple: binding.tuple,
+          budget_bytes: RAW_PROJECTED_CEILING,
+          mode: 'whole_asset',
+          selection: null,
+          handle: null,
+        });
+        if (prime.code !== 0) {
+          await present(prime.result, prime.raw, slot.view, { compact: false, outputBudgetLimit: null });
+          return prime.code;
+        }
+        match = resolveTargetMatch(slot.handles?.values(), prime.raw?.envelope?.content?.asset_index, requestedTarget);
+      }
+      if (match.status === 'not_found') {
+        await emitResult({
+          status: 'rejected',
+          code: 'READ_TARGET_NOT_FOUND',
+          requested_target: requestedTarget,
+          available_target_counts: summarizeAvailableTargetCounts(slot.wholeRawCache?.envelope?.content?.asset_index, slot.handles?.values()),
+          action_authorized: false,
+        }, renderReadHuman);
+        return 1;
+      }
+      const pOpts = {
+        compact: view === 'body',
+        target: match.target,
+        includeHandles: directives.includeHandles ?? false,
+        budgetStrategy: directives.budgetStrategy,
+        outputBudgetLimit: targetBudget > 0 ? targetBudget : null,
+      };
+      projectedBudgetExceeded = false;
+      if (match.status === 'inline' && slot.wholeRawCache) {
+        await present(projected(slot.wholeRawCache), slot.wholeRawCache, slot.view, pOpts);
+        return projectedBudgetExceeded ? 1 : 0;
+      }
+      const expRes = await runSlotRead(slot, {
+        request_id: 'cli:' + randomUUID(),
+        tuple: binding.tuple,
+        budget_bytes: effectiveRaw,
+        mode: 'expand',
+        selection: match.handle?.anchor?.selection ?? null,
+        handle: match.handle,
+      });
+      await present(expRes.result, expRes.raw, slot.view, pOpts);
+      return projectedBudgetExceeded ? Math.max(expRes.code, 1) : expRes.code;
     };
 
     const buildBatchCatalog = async (slots, budgetBytes) => {
@@ -1914,6 +2370,16 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             code = Math.max(code, 1);
             continue;
           }
+          const extracted = extractSessionDirectives(req);
+          if (extracted.error) {
+            await emitResult(extracted.error, renderReadHuman);
+            code = Math.max(code, 1);
+            continue;
+          }
+          const directives = extracted.directives;
+          req = extracted.clean;
+          const userReqBudget = Number.isSafeInteger(req.budget_bytes) ? req.budget_bytes : null;
+          const useReqProjBudget = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || directives.target !== null || req.mode === 'overview') && view === 'body' && userReqBudget !== null && userReqBudget > 0;
           // Expand by handle_id across whichever allowlisted slot issued it.
           if (req.handle_id !== undefined) {
             if (req.mode !== 'expand' || (req.handle !== undefined && req.handle !== null)) {
@@ -1947,6 +2413,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             }
             const cleanReq = {
               ...req,
+              ...(useReqProjBudget ? { budget_bytes: Math.max(userReqBudget, RAW_PROJECTED_CEILING) } : {}),
               selection: req.selection !== undefined ? req.selection : (resolution.handle?.anchor?.selection ?? null),
               handle: resolution.handle,
             };
@@ -1955,8 +2422,15 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             delete cleanReq.asset_version;
             delete cleanReq.artifact_digest;
             const res = await runSlotRead(matchedSlot, cleanReq);
-            await present(res.result, res.raw, matchedSlot.view);
-            code = Math.max(code, res.code);
+            projectedBudgetExceeded = false;
+            await present(res.result, res.raw, matchedSlot.view, {
+              compact: directives.compact,
+              budgetStrategy: directives.budgetStrategy,
+              includeHandles: directives.includeHandles,
+              target: directives.target ?? undefined,
+              outputBudgetLimit: useReqProjBudget ? userReqBudget : null,
+            });
+            code = Math.max(code, projectedBudgetExceeded ? Math.max(res.code, 1) : res.code);
             continue;
           }
           if (req.artifact_digest !== undefined && (typeof req.artifact_digest !== 'string' || req.artifact_digest.length === 0)) {
@@ -1972,6 +2446,18 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           if (!targetAssetId && !targetArtifactDigest) {
             if (req.mode === 'catalog') {
               const batch = await buildBatchCatalog(slots, Number.isSafeInteger(req.budget_bytes) ? req.budget_bytes : 1000000);
+              if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap }) + '\n');
+              else await emit(batch.payload);
+              code = Math.max(code, batch.code);
+              continue;
+            }
+            if (req.mode === 'overview') {
+              const batch = await buildBatchOverview(
+                slots,
+                Number.isSafeInteger(req.budget_bytes) ? req.budget_bytes : 1000000,
+                directives.budgetStrategy,
+                directives.includeHandles ?? true,
+              );
               if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap }) + '\n');
               else await emit(batch.payload);
               code = Math.max(code, batch.code);
@@ -2040,6 +2526,32 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           delete cleanReq.asset_id;
           delete cleanReq.asset_version;
           delete cleanReq.artifact_digest;
+          if (directives.expandTarget) {
+            const expCode = await runSlotExpandTarget(slot, directives.expandTarget, cleanReq.budget_bytes, directives);
+            code = Math.max(code, expCode);
+            continue;
+          }
+          if (cleanReq.mode === 'overview') {
+            const ovBudget = Number.isSafeInteger(cleanReq.budget_bytes) ? cleanReq.budget_bytes : 1000000;
+            const rawBudget = ovBudget > 0 ? Math.max(ovBudget, RAW_PROJECTED_CEILING) : 0;
+            const ovRes = await runSlotRead(slot, {
+              request_id: typeof cleanReq.request_id === 'string' && cleanReq.request_id ? cleanReq.request_id : ('cli:' + randomUUID()),
+              tuple: cleanReq.tuple ?? binding.tuple,
+              budget_bytes: rawBudget,
+              mode: 'whole_asset',
+              selection: null,
+              handle: null,
+            });
+            projectedBudgetExceeded = false;
+            await present(ovRes.result, ovRes.raw, slot.view, {
+              overview: true,
+              budgetStrategy: directives.budgetStrategy,
+              outputBudgetLimit: ovBudget > 0 ? ovBudget : null,
+              includeHandles: directives.includeHandles ?? true,
+            });
+            code = Math.max(code, projectedBudgetExceeded ? Math.max(ovRes.code, 1) : ovRes.code);
+            continue;
+          }
           if (cleanReq.selection && typeof cleanReq.selection === 'object') {
             cleanReq.selection = { ...cleanReq.selection };
             delete cleanReq.selection.artifact_digest;
@@ -2051,9 +2563,17 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
               if (effectiveVersion) cleanReq.selection.asset_version = effectiveVersion;
             }
           }
+          if (useReqProjBudget) cleanReq.budget_bytes = Math.max(userReqBudget, RAW_PROJECTED_CEILING);
           const res = await runSlotRead(slot, cleanReq);
-          await present(res.result, res.raw, slot.view);
-          code = Math.max(code, res.code);
+          projectedBudgetExceeded = false;
+          await present(res.result, res.raw, slot.view, {
+            compact: directives.compact,
+            budgetStrategy: directives.budgetStrategy,
+            includeHandles: directives.includeHandles,
+            target: directives.target ?? undefined,
+            outputBudgetLimit: useReqProjBudget ? userReqBudget : null,
+          });
+          code = Math.max(code, projectedBudgetExceeded ? Math.max(res.code, 1) : res.code);
         }
       } catch (error) {
         if (error?.message === 'KDNA_SESSION_INPUT_TOO_LARGE') return unavailable(error.message, null, { human: humanOutput, commandName: 'read', noWrap });
@@ -2063,8 +2583,8 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     }
 
     const multiMode = options['--mode'] ?? 'catalog';
-    if (multiMode !== 'catalog') {
-      return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--mode', value: multiMode, reason: 'multi_asset_oneshot_supports_catalog_only', hint: 'Use `--mode catalog` for one-shot multi-asset reads, or `--session` for multi-asset selection/expansion.' }, { human: humanOutput, commandName: 'read', noWrap });
+    if (!['catalog', 'overview'].includes(multiMode)) {
+      return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--mode', value: multiMode, reason: 'multi_asset_oneshot_supports_catalog_only', hint: 'Use `--mode catalog` or `--mode overview` for one-shot multi-asset reads, or `--session` for multi-asset selection/expansion.' }, { human: humanOutput, commandName: 'read', noWrap });
     }
     const multiBudgetText = options['--budget'] ?? '1000000';
     if (!/^(0|[1-9][0-9]*)$/.test(multiBudgetText) || !Number.isSafeInteger(Number(multiBudgetText))) {
@@ -2072,13 +2592,18 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     }
     const slots = [];
     for (const p of assetFiles) slots.push(await loadAssetSlot(p));
-    const batch = await buildBatchCatalog(slots, Number(multiBudgetText));
+    const batch = multiMode === 'overview'
+      ? await buildBatchOverview(slots, Number(multiBudgetText), defaultBudgetStrategy, true)
+      : await buildBatchCatalog(slots, Number(multiBudgetText));
     if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap }) + '\n');
     else await emit(batch.payload);
     return batch.code;
   }
 
-  const sessionHandles = options['--session'] && modelView && typeof modelView.collectExpansionHandles === 'function' ? new Map() : null;
+  const needSessionHandles = (options['--session'] === true || options['--expand-target'] !== undefined) && modelView && typeof modelView.collectExpansionHandles === 'function';
+  const sessionHandles = needSessionHandles ? new Map() : null;
+  let singleWholeRawCache = null;
+  let singleDeliveredRaw = null;
   const host = createTrustedHostReadProvider({
     observe({ request, preparation }) {
       const observedAt = now();
@@ -2088,7 +2613,12 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         scope: retainedView.ir ? retainedView.ir.nodes.map(node => node.id) : [...new Set([...preparation.intent.projection_node_ids, ...preparation.intent.descriptor_node_ids])], issued_at: observedAt, expires_at: observedAt + 60000,
         decision: allow ? 'allow' : 'deny', policy_id: 'kdna-cli:explicit-local-read-consent', current_ms: observedAt };
     },
-    async deliver(result) { await present(projected(result), result, retainedView); delivered = true; return true; },
+    async deliver(result) {
+      singleDeliveredRaw = result;
+      if (!suppressPresent) await present(projected(result), result, retainedView, activePresentOpts);
+      delivered = true;
+      return true;
+    },
   });
   // Loads and retains the admitted snapshot once; null means it is available,
   // anything else is the exit code of an already-emitted refusal.
@@ -2106,42 +2636,138 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     if (!retainedView) { await emitResult({ status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' }, renderReadHuman); return 1; }
     return null;
   }
-  async function read(request, { outputBudgetLimit = null } = {}) {
+  async function read(request, { outputBudgetLimit = null, presentOpts = null, silent = false } = {}) {
     projectedOutputBudgetLimit = outputBudgetLimit;
     projectedBudgetExceeded = false;
+    suppressPresent = silent;
+    activePresentOpts = { ...(presentOpts ?? {}), outputBudgetLimit };
     // Explicit CLI consent and native request admission precede asset reads.
-    const admitted = admitRetainedSectionRequest(request);
-    if (admitted.status !== 'admitted_request') { await emitResult(admitted, renderReadHuman); return 1; }
-    // Retain whole_asset snapshot so Read 0.13.6 catalog_overview receives full
-    // asset_declaration metadata (highest_question, reading-sections, deferred_counts).
+    // Protected expand handles carry protected-handle:/protected-snapshot: ids
+    // validated by Core's bindProtectedPayloadRequest inside readProtected.
+    const isProtectedExpand = Boolean(
+      retainedProtected && request && typeof request === 'object' && !Array.isArray(request) && request.mode === 'expand',
+    );
+    let admitted = null;
+    if (!isProtectedExpand) {
+      admitted = admitRetainedSectionRequest(request);
+      if (admitted.status !== 'admitted_request') {
+        if (!silent) await emitResult(admitted, renderReadHuman);
+        return 1;
+      }
+    }
+    // Retain whole_asset snapshot so Read catalog_overview and overview metadata receive
+    // full asset_declaration / IR context in one authorized pass.
     const loadFailure = await ensureRetained('whole_asset');
     if (loadFailure !== null) return loadFailure;
     let result;
     delivered = false;
+    singleDeliveredRaw = null;
     projectionFailure = null;
     if (retainedProtected) {
       // The password-protected route: Core decrypted and admitted the payload at
       // load time; this request is bound to that one operation.
       result = await readProtected(retainedProtected, { mode: request.mode, budget_bytes: request.budget_bytes, selection: request.selection, handle: request.handle });
-      await present(projected(result), result, retainedView);
+      if (!silent) await present(projected(result), result, retainedView, activePresentOpts);
       delivered = true;
     } else {
       const preparation = await prepareRetainedSectionRead(retainedSnapshot, admitted.request, authority);
-      if (preparation.status !== 'prepared') { await emitResult(preparation, renderReadHuman); return 1; }
+      if (preparation.status !== 'prepared') {
+        if (!silent) await emitResult(preparation, renderReadHuman);
+        return 1;
+      }
       result = await readRetainedSection(preparation.prepared, host);
+      if (singleDeliveredRaw) result = singleDeliveredRaw;
     }
-    if (!delivered) await present(result, result, retainedView);
-    if (!options['--session'] && !projectedBudgetExceeded) {
+    if (!delivered && !silent) await present(result, result, retainedView, activePresentOpts);
+    if (!options['--session'] && !projectedBudgetExceeded && !silent) {
       const note = budgetNote(result);
       if (note) process.stderr.write(note + '\n');
     }
     if (projectionFailure) return 2;
     if (projectedBudgetExceeded) return 1;
     // The delivered answer's handles are kept for this session so a later
-    // expand request can name one by its compact id.
+    // expand request can name one by its compact id or target selector.
     if (sessionHandles) modelView.collectExpansionHandles(result, sessionHandles);
+    if (request.mode === 'whole_asset' && result?.channel === 'read_envelope' && result.envelope?.status === 'ready') {
+      singleWholeRawCache = result;
+    }
     return result.channel === 'read_envelope' && ['ready', 'catalog_only'].includes(result.envelope.status) ? 0 : 1;
   }
+
+  async function runSingleOverview(reqBudget, directives, requestId = 'cli:' + randomUUID()) {
+    const budget = Number.isSafeInteger(reqBudget) ? reqBudget : 1000000;
+    const effectiveRaw = budget > 0 ? Math.max(budget, RAW_PROJECTED_CEILING) : 0;
+    return read(
+      { request_id: requestId, tuple: binding.tuple, budget_bytes: effectiveRaw, mode: 'whole_asset', selection: null, handle: null },
+      {
+        outputBudgetLimit: budget > 0 ? budget : null,
+        presentOpts: {
+          overview: true,
+          budgetStrategy: directives.budgetStrategy,
+          includeHandles: directives.includeHandles ?? true,
+        },
+      },
+    );
+  }
+
+  async function runSingleExpandTarget(requestedTarget, reqBudget, directives, requestId = 'cli:' + randomUUID()) {
+    const budget = Number.isSafeInteger(reqBudget) ? reqBudget : 1000000;
+    const effectiveRaw = budget > 0 ? Math.max(budget, RAW_PROJECTED_CEILING) : 0;
+    const loadFailure = await ensureRetained('whole_asset');
+    if (loadFailure !== null) return loadFailure;
+    let match = resolveTargetMatch(sessionHandles?.values(), singleWholeRawCache?.envelope?.content?.asset_index, requestedTarget);
+    if (match.status === 'not_found' && !singleWholeRawCache) {
+      const primeCode = await read(
+        { request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: RAW_PROJECTED_CEILING, mode: 'whole_asset', selection: null, handle: null },
+        { silent: true },
+      );
+      if (primeCode !== 0 || !singleWholeRawCache) {
+        if (singleDeliveredRaw) await present(projected(singleDeliveredRaw), singleDeliveredRaw, retainedView, { compact: false, outputBudgetLimit: null });
+        else await emitResult({ status: 'rejected', code: 'READ_CORE_CAPABILITY_UNAVAILABLE', action_authorized: false }, renderReadHuman);
+        return primeCode || 1;
+      }
+      match = resolveTargetMatch(sessionHandles?.values(), singleWholeRawCache.envelope?.content?.asset_index, requestedTarget);
+    }
+    if (match.status === 'not_found') {
+      await emitResult({
+        status: 'rejected',
+        code: 'READ_TARGET_NOT_FOUND',
+        requested_target: requestedTarget,
+        available_target_counts: summarizeAvailableTargetCounts(singleWholeRawCache?.envelope?.content?.asset_index, sessionHandles?.values()),
+        action_authorized: false,
+      }, renderReadHuman);
+      return 1;
+    }
+    const pOpts = {
+      compact: view === 'body',
+      target: match.target,
+      includeHandles: directives.includeHandles ?? false,
+      budgetStrategy: directives.budgetStrategy,
+    };
+    if (match.status === 'inline' && singleWholeRawCache) {
+      projectedBudgetExceeded = false;
+      await present(projected(singleWholeRawCache), singleWholeRawCache, retainedView, {
+        ...pOpts,
+        outputBudgetLimit: budget > 0 ? budget : null,
+      });
+      return projectedBudgetExceeded ? 1 : 0;
+    }
+    return read(
+      {
+        request_id: requestId,
+        tuple: binding.tuple,
+        budget_bytes: effectiveRaw,
+        mode: 'expand',
+        selection: match.handle?.anchor?.selection ?? null,
+        handle: match.handle,
+      },
+      {
+        outputBudgetLimit: budget > 0 ? budget : null,
+        presentOpts: pOpts,
+      },
+    );
+  }
+
   if (options['--session']) {
     let code = 0;
     try {
@@ -2149,7 +2775,29 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         let request;
         try { request = parseJsonBytes(bytes); }
         catch { return await unavailable('KDNA_SESSION_JSON_INVALID', { reason: 'malformed_json_line' }, { human: humanOutput, commandName: 'read', noWrap }); }
-        if (request && typeof request === 'object' && request.handle_id !== undefined) {
+        if (!request || typeof request !== 'object' || Array.isArray(request)) {
+          code = Math.max(code, await read(request));
+          continue;
+        }
+        const extracted = extractSessionDirectives(request);
+        if (extracted.error) {
+          await emitResult(extracted.error, renderReadHuman);
+          code = Math.max(code, 1);
+          continue;
+        }
+        const directives = extracted.directives;
+        request = extracted.clean;
+        if (directives.expandTarget) {
+          const rid = typeof request.request_id === 'string' && request.request_id ? request.request_id : ('cli:' + randomUUID());
+          code = Math.max(code, await runSingleExpandTarget(directives.expandTarget, request.budget_bytes, directives, rid));
+          continue;
+        }
+        if (request.mode === 'overview') {
+          const rid = typeof request.request_id === 'string' && request.request_id ? request.request_id : ('cli:' + randomUUID());
+          code = Math.max(code, await runSingleOverview(request.budget_bytes, directives, rid));
+          continue;
+        }
+        if (request.handle_id !== undefined) {
           // A compact id from a reduced body entry resolves to the exact handle
           // this session was issued. The resolution refuses what it cannot prove
           // and grants nothing: the resolved handle still passes the complete
@@ -2181,7 +2829,18 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           delete request.handle_id;
           delete request.artifact_digest;
         }
-        code = Math.max(code, await read(request));
+        const userReqBudget = Number.isSafeInteger(request.budget_bytes) ? request.budget_bytes : null;
+        const useReqProjBudget = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || directives.target !== null) && view === 'body' && userReqBudget !== null && userReqBudget > 0;
+        const effectiveReq = useReqProjBudget ? { ...request, budget_bytes: Math.max(userReqBudget, RAW_PROJECTED_CEILING) } : request;
+        code = Math.max(code, await read(effectiveReq, {
+          outputBudgetLimit: useReqProjBudget ? userReqBudget : null,
+          presentOpts: {
+            compact: directives.compact,
+            budgetStrategy: directives.budgetStrategy,
+            includeHandles: directives.includeHandles,
+            target: directives.target ?? undefined,
+          },
+        }));
       }
     } catch (error) {
       if (error?.message === 'KDNA_SESSION_INPUT_TOO_LARGE') return unavailable(error.message, null, { human: humanOutput, commandName: 'read', noWrap });
@@ -2189,24 +2848,30 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     }
     return code;
   }
-  const mode = options['--mode'] ?? (options['--section'] !== undefined ? 'exact_selection' : 'catalog');
+  const expandTargetSpec = options['--expand-target'] !== undefined ? parseExpandTargetSpec(options['--expand-target']) : null;
+  const mode = options['--mode'] ?? (expandTargetSpec ? 'expand' : (options['--section'] !== undefined ? 'exact_selection' : 'catalog'));
   const budgetText = options['--budget'] ?? (mode === 'whole_asset' ? '4000000' : '1000000');
   if (!/^(0|[1-9][0-9]*)$/.test(budgetText) || !Number.isSafeInteger(Number(budgetText))) {
     return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--budget', value: budgetText, reason: 'invalid_budget', hint: '--budget must be a non-negative integer byte count.' }, { human: humanOutput, commandName: 'read', noWrap });
   }
   const userBudget = Number(budgetText);
-  // For projected human/compact body reads, fetch from Core under a strict DoS raw ceiling
-  // while bounding the actual projected output to the caller's budget, so large multi-judgment
-  // assets do not hit raw JCS envelope ceilings when projected text is far smaller.
-  const useProjectedBudget = (humanOutput || options['--compact'] === true) && view === 'body' && userBudget > 0;
+  // For projected human/compact/degrade/overview/expand-target body reads, fetch from Core under a
+  // strict DoS raw ceiling while bounding the actual projected output to the caller's budget.
+  const useProjectedBudget = (humanOutput || options['--compact'] === true || defaultBudgetStrategy === 'degrade' || mode === 'overview' || expandTargetSpec !== null) && view === 'body' && userBudget > 0;
   const effectiveRawBudget = useProjectedBudget ? Math.max(userBudget, RAW_PROJECTED_CEILING) : userBudget;
-  const readBudgetOpts = useProjectedBudget ? { outputBudgetLimit: userBudget } : {};
+  const readBudgetOpts = useProjectedBudget ? { outputBudgetLimit: userBudget, presentOpts: { budgetStrategy: defaultBudgetStrategy } } : { presentOpts: { budgetStrategy: defaultBudgetStrategy } };
 
+  if (expandTargetSpec) {
+    return runSingleExpandTarget(expandTargetSpec, userBudget, { budgetStrategy: defaultBudgetStrategy, includeHandles: false });
+  }
   if (mode === 'expand') return unavailable('KDNA_READ_SESSION_REQUIRED', { flag: '--mode', value: 'expand', reason: 'expand_requires_session' }, { human: humanOutput, commandName: 'read', noWrap });
   const selectionFlags = ['--asset-id', '--asset-version', '--judgment-id'];
-  const badSelFlag = ['whole_asset', 'catalog'].includes(mode) ? selectionFlags.find(k => options[k] !== undefined) : null;
+  const badSelFlag = ['whole_asset', 'catalog', 'overview'].includes(mode) ? selectionFlags.find(k => options[k] !== undefined) : null;
   if (badSelFlag) {
     return unavailable('KDNA_ARGUMENT_INVALID', { flag: badSelFlag, value: options[badSelFlag], reason: 'selection_flag_not_allowed_for_mode', hint: `${badSelFlag} only applies to --mode exact_selection.` }, { human: humanOutput, commandName: 'read', noWrap });
+  }
+  if (mode === 'overview') {
+    return runSingleOverview(userBudget, { budgetStrategy: defaultBudgetStrategy, includeHandles: true });
   }
 
   // Stateless `--section <id>` resolves `kdna.reading-sections/1` into a catalog-ordered exact_selection.

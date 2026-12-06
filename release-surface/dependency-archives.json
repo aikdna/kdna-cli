@@ -1,20 +1,20 @@
 [
   {
     "name": "@aikdna/kdna-core",
-    "version": "0.37.14",
-    "file": "aikdna-kdna-core-0.37.14.tgz",
-    "sha256": "77b58a7670ccc858cb046d1cb363d52a9a92c086d331632a5fe2b229266392c8",
-    "bytes": 768831,
-    "integrity": "sha512-AaffJAeJ0B/6sL25OGoBIegqaWYYwfcmw7/dn47b9I4Axx6EAWM73bZkXLjQ//TVAkEYbGV9dsuMhe1CwAMOVg==",
+    "version": "0.37.15",
+    "file": "aikdna-kdna-core-0.37.15.tgz",
+    "sha256": "62b4a3a2a437566aec09f48b2c90f6eef2164b9d4149f0e68cac0f8fe61b93fe",
+    "bytes": 768851,
+    "integrity": "sha512-TYXVuo7ZrpSgpFSloSN1smGPXejpQtXsXq49YQWA2fMJJ2p6ERb+8/TbW6g88g8WQbG4Jkw2f3oBGqVAplcAeg==",
     "members": 325
   },
   {
     "name": "@aikdna/kdna-read",
-    "version": "0.13.8",
-    "file": "aikdna-kdna-read-0.13.8.tgz",
-    "sha256": "6c90d2c5583cb7b2772c1884dff4a87cdacb81f675f6d8e27fcb64a33bf24252",
-    "bytes": 358843,
-    "integrity": "sha512-7oS8kHwav+71cE13bSO1/VgyU5uaMiOc020jJnPLhS6+AvWM/LIV6C55KFY3zJp2CN4BuGmneULzvfx4gEJbPg==",
+    "version": "0.13.9",
+    "file": "aikdna-kdna-read-0.13.9.tgz",
+    "sha256": "922bde7e475fe6466b28cb9ad230c83686b6c34f64c48395a45dc555422a4914",
+    "bytes": 365340,
+    "integrity": "sha512-r/+Zu5tquqWl71mKHFLpYT5H4T9oki+nVWkSlpp4LYPVl03dXPh8PoEAe3025VX8s6mC+A/ti3jLol802V54/w==",
     "members": 102
   },
   {

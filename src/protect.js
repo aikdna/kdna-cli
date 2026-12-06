@@ -348,7 +348,7 @@ function wholeRequest() {
 }
 async function admitProtectedWithPassword(bytes, passwordBytes, { now, slotIndex = 0 } = {}) {
   const clock = now || Date.now;
-  const sections = getSections();
+  const sections = getSections(), read = getRead();
   let operation = null;
   try {
     if (!(bytes instanceof Uint8Array) || !(passwordBytes instanceof Uint8Array) || passwordBytes.length === 0) return failure('KDNA_PROTECTED_INPUT_INVALID');
@@ -361,9 +361,29 @@ async function admitProtectedWithPassword(bytes, passwordBytes, { now, slotIndex
     operation = admission.operation;
     const view = sections.inspectProtectedPayloadSnapshot(admission.snapshot);
     if (!view) { sections.disposeProtectedSectionOperation(operation); return failure('READ_SNAPSHOT_UNATTESTED'); }
+    // One trusted host per admitted protected operation preserves issued expansion handles
+    // across whole_asset/exact_selection -> expand calls within the same session while
+    // keeping cross-operation / cross-process isolation intact.
+    const observe = context => {
+      const at = clock(), b = context.binding;
+      return { host_id: 'kdna-cli:local', host_epoch: 'process:' + process.pid, decision_id: 'decision:' + context.request.request_id,
+        request_id: context.request.request_id, snapshot_id: b.snapshot_id, A: b.A, C: b.C, E: b.E, scope: context.projection_scope.slice(),
+        issued_at: at, expires_at: at + 60000, decision: 'allow', policy_id: POLICY_ID, operation_id: b.operation_id,
+        capture_id: b.capture_id, request_digest: b.request_digest, read_intent_digest: b.read_intent_digest, tuple: b.tuple, asset: b.asset, current_ms: at };
+    };
+    let activeDeliver = null;
+    const trustedHost = read.createTrustedProtectedPayloadHost({
+      observe,
+      async deliver(result, prepared) {
+        const commit = await read.commitProtectedSectionTransport(operation, prepared, { observeScope: observe, commit: () => true });
+        if (activeDeliver) activeDeliver({ result, commit });
+        return commit.status === 'committed';
+      },
+    });
     let disposed = false;
     return { status: 'accepted', view, snapshot: admission.snapshot, operation, receipt: admission.receipt, clock,
-      dispose() { if (!disposed) { disposed = true; try { sections.disposeProtectedSectionOperation(operation); } catch { /* already released */ } } } };
+      trustedHost, setActiveDeliver(fn) { activeDeliver = fn; },
+      dispose() { if (!disposed) { disposed = true; activeDeliver = null; try { sections.disposeProtectedSectionOperation(operation); } catch { /* already released */ } } } };
   } catch {
     if (operation) { try { sections.disposeProtectedSectionOperation(operation); } catch { /* ignore */ } }
     return failure('KDNA_PROTECTED_UNAVAILABLE');
@@ -373,7 +393,6 @@ async function admitProtectedWithPassword(bytes, passwordBytes, { now, slotIndex
 // request: {mode, budget_bytes?, selection?: {asset_id, asset_version, judgment_ids}, handle?}
 async function readProtected(admitted, request = {}) {
   if (!admitted || admitted.status !== 'accepted') return failure('KDNA_PROTECTED_NOT_ADMITTED');
-  const clock = admitted.clock || Date.now;
   const sections = getSections(), read = getRead();
   const authority = sections.createProtectedPayloadReadAuthority(() => true);
   let delivered = null;
@@ -383,22 +402,13 @@ async function readProtected(admitted, request = {}) {
       mode: request.mode || 'whole_asset', selection: ['whole_asset', 'catalog'].includes(request.mode || 'whole_asset') ? null : request.selection,
       handle: request.handle || null });
     if (bound.channel !== 'admitted_request') return bound;
-    const observe = context => {
-      const at = clock(), b = context.binding;
-      return { host_id: 'kdna-cli:local', host_epoch: 'process:' + process.pid, decision_id: 'decision:' + context.request.request_id,
-        request_id: context.request.request_id, snapshot_id: b.snapshot_id, A: b.A, C: b.C, E: b.E, scope: context.projection_scope.slice(),
-        issued_at: at, expires_at: at + 60000, decision: 'allow', policy_id: POLICY_ID, operation_id: b.operation_id,
-        capture_id: b.capture_id, request_digest: b.request_digest, read_intent_digest: b.read_intent_digest, tuple: b.tuple, asset: b.asset, current_ms: at };
-    };
-    const host = read.createTrustedProtectedPayloadHost({
-      observe, async deliver(result, prepared) {
-        // Core requires the transport commit to happen inside the delivery callback.
-        delivered = { result };
-        const commit = await read.commitProtectedSectionTransport(admitted.operation, prepared, { observeScope: observe, commit: () => true });
-        delivered.commit = commit;
-        return commit.status === 'committed';
-      } });
-    const outcome = await read.readProtectedSectionNode(admitted.operation, bound.request, authority, host);
+    admitted.setActiveDeliver(entry => { delivered = entry; });
+    let outcome;
+    try {
+      outcome = await read.readProtectedSectionNode(admitted.operation, bound.request, authority, admitted.trustedHost);
+    } finally {
+      admitted.setActiveDeliver(null);
+    }
     if (outcome.status === 'request_failed') return outcome.result;
     if (outcome.status !== 'read_result' || !delivered) return coreFailure(outcome, 'KDNA_PROTECTED_READ_FAILED');
     return delivered.result;

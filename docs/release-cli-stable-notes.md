@@ -1,5 +1,10 @@
 # Stable CLI change notes
 
+## CLI 0.47.5
+
+- Binds Core `0.37.15` and Read `0.13.9` under the pre-`1.0` 3-package exact-pin atomic lockstep policy (`@aikdna/kdna-core`, `@aikdna/kdna-read`, `@aikdna/kdna-cli` until `1.0` ABI stabilization).
+- Adds `--mode overview` (single-call bounded `projectAssetOverview` with plaintext and unlocked protected parity), `--budget-strategy strict|degrade` delegating `read --compact` to upstream `@aikdna/kdna-read/compact-view` (`kdna.read.compact/1.2.0` with `truncation_diagnostic` and `loaded_judgment_ids`), and persistent `--session` + `--expand-target <kind>:<id>` target-scoped expansion.
+
 ## CLI 0.47.4
 
 - Binds Core `0.37.14` and Read `0.13.8` under the pre-`1.0` 3-package exact-pin atomic lockstep policy (`@aikdna/kdna-core`, `@aikdna/kdna-read`, `@aikdna/kdna-cli` until `1.0` ABI stabilization), bringing `kdna.read.compact/1.2.0` safety-floor projection, protected peer parity, indexed retained-plan closure, and optional `artifact_digest` handle disambiguation.

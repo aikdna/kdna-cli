@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { createNativeSectionByteReadAuthority, admitSectionBytesNode } = require('@aikdna/kdna-core/sections-bytes-node');
 const { admitSectionRequest, inspectWholeSectionSnapshot } = require('@aikdna/kdna-core/sections-node');
 
@@ -760,17 +760,17 @@ function rewriteStoredZipEntry(zipBytes, entryName, replacementBytes) {
   return Buffer.concat([...localParts, cdBuf, eocd]);
 }
 
-test('bundled Core 0.37.14 + Read 0.13.8 live contracts: catalog_overview, deferred_summary, preserved closure constraints, doctor tuple, and pre-schema LOADER_VERSION_UNSUPPORTED', () => {
+test('bundled Core 0.37.15 + Read 0.13.9 live contracts: catalog_overview, deferred_summary, preserved closure constraints, doctor tuple, and pre-schema LOADER_VERSION_UNSUPPORTED', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-live-contracts-'));
   try {
-    // 1. Doctor reports exact 0.47.4 / 0.37.14 / 0.13.8 tuple as ok
+    // 1. Doctor reports exact 0.47.5 / 0.37.15 / 0.13.9 tuple as ok
     const docRes = runCli(['doctor']);
     assert.equal(docRes.status, 0, docRes.stdout + docRes.stderr);
     const doc = JSON.parse(docRes.stdout);
     assert.equal(doc.status, 'ok');
-    assert.equal(doc.packages.cli.version, '0.47.4');
-    assert.equal(doc.packages.core.version, '0.37.14');
-    assert.equal(doc.packages.read.version, '0.13.8');
+    assert.equal(doc.packages.cli.version, '0.47.5');
+    assert.equal(doc.packages.core.version, '0.37.15');
+    assert.equal(doc.packages.read.version, '0.13.9');
 
     // Create a rich asset via real CLI
     const draftPath = path.join(dir, 'live.draft.json');
@@ -823,7 +823,7 @@ test('bundled Core 0.37.14 + Read 0.13.8 live contracts: catalog_overview, defer
     const valCode = valFutureJson.code ?? valFutureJson.reason ?? valFutureJson.diagnostics?.[0]?.code;
     assert.equal(valCode, 'LOADER_VERSION_UNSUPPORTED', JSON.stringify(valFutureJson));
     assert.match(valFuture.stdout, /99\.0\.0/);
-    assert.match(valFuture.stdout, /0\.37\.14/);
+    assert.match(valFuture.stdout, /0\.37\.15/);
 
     const readFuture = runCli(['read', futureAssetPath, '--mode', 'catalog', '--allow-read']);
     assert.equal(readFuture.status, 1);
@@ -983,6 +983,7 @@ test('release hygiene: changelog completeness gate passes on live repo and block
   assert.ok(live.documented.has('0.47.0'));
   assert.ok(live.documented.has('0.47.2'));
   assert.ok(live.documented.has('0.47.4'));
+  assert.ok(live.documented.has('0.47.5'));
 
   // Negative control: undocumented tag fails
   const missing = checkChangelog({ root: repoRoot, tags: ['0.46.0', '0.99.0'] });
@@ -1135,6 +1136,213 @@ test('artifact_digest disambiguates same-(asset_id, asset_version) bilingual edi
     const expandCompact = compactView.compactReadResult(single.rows[2], { target: { kind: 'example', id: 'example:j:01' } });
     assert.equal(expandCompact.compact, 'kdna.read.compact/1.2.0');
     assert.ok(Buffer.byteLength(JSON.stringify(expandCompact), 'utf8') < compactBytes);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI 0.47.5: --mode overview (plaintext & protected), --budget-strategy strict|degrade via compact-view, --expand-target, and persistent multi-request --session', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-cli-0475-'));
+  try {
+    const draftPath = path.join(dir, 'rich.draft.json');
+    const plainAsset = path.join(dir, 'rich-plain.kdna');
+    const protAsset = path.join(dir, 'rich-prot.kdna');
+    const draft = makeRichZhDraft();
+    draft.asset.summary = '用于验证 0.47.5 overview、degrade 与 persistent session 的中文测试资产。'.repeat(4);
+    draft.worldview = ['长周期稳定性优先于短期速度。'.repeat(6)];
+    draft.value_order = ['安全边界优先', '透明可追溯其次'];
+    draft.sources = [{ id: 'src:ops', name: 'Operations Runbook', identity: 'Internal runbook 2026', version: '2.0', uri: 'https://example.invalid/runbook' }];
+    draft.judgments[0].reasons.push({ statement: '非常详尽的支撑理由说明文本。'.repeat(20), role: 'support' });
+    fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2));
+    assert.equal(runCli(['create', '--draft', draftPath, '--output', plainAsset, '--allow-create', '--no-checksums']).status, 0);
+
+    const pwEnv = { ...process.env, KDNA_TEST_PW_0475: 'cli-0475-passphrase' };
+    const protRes = spawnSync(process.execPath, [CLI, 'protect', plainAsset, '--output', protAsset, '--password-env', 'KDNA_TEST_PW_0475'], { encoding: 'utf8', env: pwEnv });
+    assert.equal(protRes.status, 0, protRes.stdout + protRes.stderr);
+
+    // 1. Single-call --mode overview: plaintext & protected parity + human rendering + budget reject/degrade
+    const ovPlainRun = runCli(['read', plainAsset, '--mode', 'overview', '--allow-read']);
+    assert.equal(ovPlainRun.status, 0, ovPlainRun.stdout + ovPlainRun.stderr);
+    const ovPlain = JSON.parse(ovPlainRun.stdout);
+    assert.equal(ovPlain.overview, 'kdna.read.overview/1.0.0');
+    assert.equal(ovPlain.status, 'ready');
+    assert.equal(ovPlain.asset.asset_id, 'asset:craft-zh-suite');
+    assert.ok(ovPlain.trust);
+    assert.equal(ovPlain.sections.length, 2);
+    assert.equal(ovPlain.catalog.length, 4);
+    assert.equal(ovPlain.worldview.length, 1);
+    assert.deepEqual(ovPlain.value_order, ['安全边界优先', '透明可追溯其次']);
+    assert.ok(ovPlain.boundaries.length >= 1);
+    assert.ok(ovPlain.misuse.length >= 1);
+    assert.ok(ovPlain.sources.some(s => s.id === 'src:ops'));
+    assert.ok(ovPlain.examples.some(e => e.id === 'example:j:01' && e.adopted_judgment_ids?.includes('j:01')));
+    assert.equal(ovPlain.counts.examples, 1);
+
+    const ovProtRun = spawnSync(process.execPath, [CLI, 'read', protAsset, '--mode', 'overview', '--allow-read', '--password-env', 'KDNA_TEST_PW_0475'], { encoding: 'utf8', env: pwEnv });
+    assert.equal(ovProtRun.status, 0, ovProtRun.stdout + ovProtRun.stderr);
+    const ovProt = JSON.parse(ovProtRun.stdout);
+    assert.equal(ovProt.overview, 'kdna.read.overview/1.0.0');
+    assert.deepEqual(ovProt.worldview, ovPlain.worldview);
+    assert.deepEqual(ovProt.value_order, ovPlain.value_order);
+    assert.deepEqual(ovProt.counts, ovPlain.counts);
+    assert.deepEqual(ovProt.examples[0].adopted_judgment_ids, ovPlain.examples[0].adopted_judgment_ids);
+
+    const ovHuman = runCli(['read', plainAsset, '--mode', 'overview', '--allow-read', '--format', 'human']);
+    assert.equal(ovHuman.status, 0, ovHuman.stdout + ovHuman.stderr);
+    assert.match(ovHuman.stdout, /Read: ready \(overview\)/);
+    assert.match(ovHuman.stdout, /Value order:/);
+    assert.match(ovHuman.stdout, /Counts: judgments=4/);
+
+    const ovBytes = Buffer.byteLength(JSON.stringify(ovPlain), 'utf8');
+    const ovStrictOver = runCli(['read', plainAsset, '--mode', 'overview', '--allow-read', '--budget', String(ovBytes - 50)]);
+    assert.equal(ovStrictOver.status, 1);
+    assert.equal(JSON.parse(ovStrictOver.stdout).code, 'READ_BUDGET_INSUFFICIENT');
+
+    const ovDegradedRun = runCli(['read', plainAsset, '--mode', 'overview', '--allow-read', '--budget', String(Math.floor(ovBytes * 0.72)), '--budget-strategy', 'degrade']);
+    assert.equal(ovDegradedRun.status, 0, ovDegradedRun.stdout + ovDegradedRun.stderr);
+    const ovDegraded = JSON.parse(ovDegradedRun.stdout);
+    assert.equal(ovDegraded.truncation_diagnostic?.code, 'READ_COMPACT_DEGRADED');
+    assert.equal(ovDegraded.truncation_diagnostic?.safety_floor_preserved, true);
+    assert.deepEqual(ovDegraded.value_order, ['安全边界优先', '透明可追溯其次']);
+    assert.ok(Buffer.byteLength(JSON.stringify(ovDegraded), 'utf8') <= Math.floor(ovBytes * 0.72));
+
+    // 2. read --compact delegates to upstream @aikdna/kdna-read/compact-view (kdna.read.compact/1.2.0)
+    //    with loaded_judgment_ids and --budget-strategy strict|degrade + converged floor_bytes
+    const compRun = runCli(['read', plainAsset, '--mode', 'exact_selection', '--judgment-id', 'j:01', '--allow-read', '--compact']);
+    assert.equal(compRun.status, 0, compRun.stdout + compRun.stderr);
+    const compFull = JSON.parse(compRun.stdout);
+    assert.equal(compFull.compact, 'kdna.read.compact/1.2.0');
+    assert.deepEqual(compFull.loaded_judgment_ids, ['j:01', 'j:02', 'j:03']);
+    const compBytes = Buffer.byteLength(JSON.stringify(compFull), 'utf8');
+
+    const strictOver = runCli(['read', plainAsset, '--mode', 'exact_selection', '--judgment-id', 'j:01', '--allow-read', '--compact', '--budget', String(Math.floor(compBytes * 0.75)), '--budget-strategy', 'strict']);
+    assert.equal(strictOver.status, 1);
+    assert.equal(JSON.parse(strictOver.stdout).code, 'READ_BUDGET_INSUFFICIENT');
+
+    const degradedRun = runCli(['read', plainAsset, '--mode', 'exact_selection', '--judgment-id', 'j:01', '--allow-read', '--compact', '--budget', String(Math.floor(compBytes * 0.75)), '--budget-strategy', 'degrade']);
+    assert.equal(degradedRun.status, 0, degradedRun.stdout + degradedRun.stderr);
+    const degraded = JSON.parse(degradedRun.stdout);
+    assert.equal(degraded.compact, 'kdna.read.compact/1.2.0');
+    assert.equal(degraded.truncation_diagnostic?.code, 'READ_COMPACT_DEGRADED');
+    assert.equal(degraded.truncation_diagnostic?.safety_floor_preserved, true);
+    assert.ok(Buffer.byteLength(JSON.stringify(degraded), 'utf8') <= Math.floor(compBytes * 0.75));
+    assert.ok(degraded.loaded_judgment_ids.includes('j:01'));
+    assert.ok(degraded.judgments[0].body.boundaries?.value?.length >= 1, 'Tier-0 boundaries preserved');
+
+    // Below Tier-0 safety floor returns floor_bytes; retrying with floor_bytes succeeds
+    const belowFloor = runCli(['read', plainAsset, '--mode', 'exact_selection', '--judgment-id', 'j:01', '--allow-read', '--compact', '--budget', '100', '--budget-strategy', 'degrade']);
+    assert.equal(belowFloor.status, 1);
+    const belowFloorJson = JSON.parse(belowFloor.stdout);
+    assert.equal(belowFloorJson.code, 'READ_BUDGET_INSUFFICIENT');
+    assert.equal(belowFloorJson.truncation_diagnostic?.safety_floor_preserved, true);
+    const floorBytes = Number(belowFloorJson.budget.floor_bytes);
+    assert.ok(Number.isSafeInteger(floorBytes) && floorBytes > 100 && floorBytes < compBytes);
+    const atFloor = runCli(['read', plainAsset, '--mode', 'exact_selection', '--judgment-id', 'j:01', '--allow-read', '--compact', '--budget', String(floorBytes), '--budget-strategy', 'degrade']);
+    assert.equal(atFloor.status, 0, atFloor.stdout + atFloor.stderr);
+    assert.equal(JSON.parse(atFloor.stdout).truncation_diagnostic?.code, 'READ_COMPACT_DEGRADED');
+
+    // Invalid --budget-strategy or degrade with --view raw rejected with exit 2
+    assert.equal(runCli(['read', plainAsset, '--allow-read', '--budget-strategy', 'unknown']).status, 2);
+    assert.equal(runCli(['read', plainAsset, '--allow-read', '--view', 'raw', '--budget-strategy', 'degrade']).status, 2);
+
+    // 3. One-shot --expand-target <kind>:<id> (exact + prefix convenience, plaintext & protected, unknown target)
+    const expExact = runCli(['read', plainAsset, '--allow-read', '--expand-target', 'example:example:j:01']);
+    assert.equal(expExact.status, 0, expExact.stdout + expExact.stderr);
+    const expExactJson = JSON.parse(expExact.stdout);
+    assert.equal(expExactJson.compact, 'kdna.read.compact/1.2.0');
+    assert.deepEqual(expExactJson.expanded_target, { kind: 'example', id: 'example:j:01' });
+    assert.equal(expExactJson.examples?.length, 1);
+    assert.equal(expExactJson.judgments, undefined);
+
+    const expShort = spawnSync(process.execPath, [CLI, 'read', protAsset, '--allow-read', '--expand-target', 'example:j:01', '--password-env', 'KDNA_TEST_PW_0475'], { encoding: 'utf8', env: pwEnv });
+    assert.equal(expShort.status, 0, expShort.stdout + expShort.stderr);
+    const expShortJson = JSON.parse(expShort.stdout);
+    assert.deepEqual(expShortJson.expanded_target, { kind: 'example', id: 'example:j:01' });
+    assert.equal(expShortJson.examples?.length, 1);
+
+    const expMissing = runCli(['read', plainAsset, '--allow-read', '--expand-target', 'example:no-such-item']);
+    assert.equal(expMissing.status, 1);
+    assert.equal(JSON.parse(expMissing.stdout).code, 'READ_TARGET_NOT_FOUND');
+
+    // 4. Persistent single-asset --session serving overview + compact degrade + expand_target + error recovery in 1 process
+    const runPersistentSession = (args, requests, env = process.env) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [CLI, ...args], { stdio: ['pipe', 'pipe', 'pipe'], env });
+      let out = '', err = '';
+      const rows = [];
+      let idx = 0;
+      const sendNext = () => {
+        if (idx >= requests.length) { child.stdin.end(); return; }
+        child.stdin.write(JSON.stringify(requests[idx++]) + '\n');
+      };
+      child.stdout.on('data', chunk => {
+        out += chunk.toString('utf8');
+        let nl;
+        while ((nl = out.indexOf('\n')) >= 0) {
+          const line = out.slice(0, nl);
+          out = out.slice(nl + 1);
+          if (!line.trim()) continue;
+          rows.push(JSON.parse(line));
+          sendNext();
+        }
+      });
+      child.stderr.on('data', chunk => { err += chunk.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', status => resolve({ status, rows, stderr: err }));
+      sendNext();
+    });
+
+    const singlePersist = await runPersistentSession(
+      ['read', plainAsset, '--session', '--allow-read', '--compact', '--budget-strategy', 'degrade'],
+      [
+        { mode: 'overview', budget_bytes: 1000000, include_handles: false },
+        { request_id: 'p:sel', tuple: binding.tuple, budget_bytes: Math.floor(compBytes * 0.75), mode: 'exact_selection', selection: { asset_id: 'asset:craft-zh-suite', asset_version: '1.1.0', judgment_ids: ['j:01'] }, handle: null },
+        { expand_target: 'example:j:01' },
+        { expand_target: 'example:does-not-exist' },
+        { expand_target: { kind: 'source', id: 'src:ops' } },
+      ],
+    );
+    assert.equal(singlePersist.rows.length, 5, JSON.stringify(singlePersist.rows));
+    assert.equal(singlePersist.rows[0].overview, 'kdna.read.overview/1.0.0');
+    assert.equal(singlePersist.rows[0].examples[0].handle_id, undefined);
+    assert.equal(singlePersist.rows[1].compact, 'kdna.read.compact/1.2.0');
+    assert.equal(singlePersist.rows[1].truncation_diagnostic?.code, 'READ_COMPACT_DEGRADED');
+    assert.deepEqual(singlePersist.rows[2].expanded_target, { kind: 'example', id: 'example:j:01' });
+    assert.equal(singlePersist.rows[2].examples?.length, 1);
+    assert.equal(singlePersist.rows[3].code, 'READ_TARGET_NOT_FOUND', 'failed request must not kill persistent session');
+    assert.deepEqual(singlePersist.rows[4].expanded_target, { kind: 'source', id: 'src:ops' });
+    assert.equal(singlePersist.rows[4].sources?.[0]?.id, 'src:ops');
+
+    // 5. Persistent multi-asset --assets --session serving batch overview + targeted expand_target across 2 assets
+    const asset2Path = path.join(dir, 'asset-two.kdna');
+    const draft2 = makeRichZhDraft();
+    draft2.asset.id = 'second-work';
+    draft2.asset.title = 'Second Persistent Session Asset';
+    fs.writeFileSync(path.join(dir, 'd2.json'), JSON.stringify(draft2, null, 2));
+    assert.equal(runCli(['create', '--draft', path.join(dir, 'd2.json'), '--output', asset2Path, '--allow-create', '--no-checksums']).status, 0);
+
+    const multiOvOneShot = runCli(['read', '--assets', `${plainAsset},${asset2Path}`, '--mode', 'overview', '--allow-read']);
+    assert.equal(multiOvOneShot.status, 0, multiOvOneShot.stdout + multiOvOneShot.stderr);
+    const multiOvJson = JSON.parse(multiOvOneShot.stdout);
+    assert.equal(multiOvJson.multi_asset, 'kdna.read.multi-overview/1.0'.replace('1.0', '1'));
+    assert.equal(multiOvJson.assets.length, 2);
+    assert.equal(multiOvJson.assets[0].overview, 'kdna.read.overview/1.0.0');
+
+    const multiPersist = await runPersistentSession(
+      ['read', '--assets', `${plainAsset},${asset2Path}`, '--session', '--allow-read', '--compact', '--budget-strategy', 'degrade'],
+      [
+        { mode: 'overview' },
+        { asset_id: 'asset:second-work', mode: 'overview', include_handles: false },
+        { asset_id: 'asset:craft-zh-suite', expand_target: 'example:j:01' },
+        { asset_id: 'asset:second-work', expand_target: 'example:j:01' },
+      ],
+    );
+    assert.equal(multiPersist.rows.length, 4, JSON.stringify(multiPersist.rows));
+    assert.equal(multiPersist.rows[0].multi_asset, 'kdna.read.multi-overview/1');
+    assert.equal(multiPersist.rows[1].asset.asset_id, 'asset:second-work');
+    assert.equal(multiPersist.rows[2].asset.asset_id, 'asset:craft-zh-suite');
+    assert.equal(multiPersist.rows[2].examples?.length, 1);
+    assert.equal(multiPersist.rows[3].asset.asset_id, 'asset:second-work');
+    assert.equal(multiPersist.rows[3].examples?.length, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

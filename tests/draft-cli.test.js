@@ -246,9 +246,9 @@ test("-v, subcommand --help/-h, compile placeholder guard, validate-input on sou
 
   const topHelp = run(["--help"]);
   assert.equal(topHelp.status, 0);
-  assert.match(topHelp.stdout, /kdna read <asset\.kdna> --allow-read \[--mode catalog\|whole_asset\|exact_selection\] \[--budget <bytes>\]/);
+  assert.match(topHelp.stdout, /kdna read <asset\.kdna> --allow-read \[--mode catalog\|overview\|whole_asset\|exact_selection\] \[--budget <bytes>\]/);
   for (const [sub, flag, pattern] of [
-    ["read", "--help", /--mode defaults to catalog; --budget defaults to 1000000/],
+    ["read", "--help", /--mode defaults to catalog; overview returns a single-call bounded asset overview[\s\S]*--budget defaults[\s\S]*to 1000000/],
     ["init", "-h", /Scaffolds a 0\.6\.0 draft/],
     ["source-pack", "--help", /manifest\.version == payload\.asset\.asset_version/],
     ["protect", "-h", /Retain the unencrypted public \.kdna/],
@@ -332,11 +332,16 @@ test("-v, subcommand --help/-h, compile placeholder guard, validate-input on sou
   assert.equal(syncRow.synced_fields?.length, 1);
   assert.equal(syncRow.synced_fields[0].judgment_id, "decision:first-dilemma");
 
-  const readSynced = run(["read", syncedAsset, "--mode", "exact_selection", "--judgment-id", "decision:first-dilemma", "--allow-read", "--compact"]);
+  const readSynced = run(["read", syncedAsset, "--mode", "exact_selection", "--judgment-id", "decision:first-dilemma", "--allow-read"]);
   assert.equal(readSynced.status, 0, readSynced.stdout);
-  const syncedJ = JSON.parse(readSynced.stdout).judgments[0];
-  assert.equal(syncedJ.body.core_expression.statement, "Updated conclusion statement synced to result.");
-  assert.equal(syncedJ.body.result.value.value, "Updated conclusion statement synced to result.");
+  const syncedJ = JSON.parse(readSynced.stdout).content.closure.find((n) => n.role === "judgment").value;
+  assert.equal(syncedJ.core_expression.statement, "Updated conclusion statement synced to result.");
+  assert.equal(syncedJ.result.value.value, "Updated conclusion statement synced to result.");
+  const readSyncedCompact = run(["read", syncedAsset, "--mode", "exact_selection", "--judgment-id", "decision:first-dilemma", "--allow-read", "--compact"]);
+  assert.equal(readSyncedCompact.status, 0, readSyncedCompact.stdout);
+  const compactJ = JSON.parse(readSyncedCompact.stdout).judgments[0];
+  assert.equal(compactJ.body.core_expression.statement, "Updated conclusion statement synced to result.");
+  assert.equal(compactJ.body.result, undefined);
 
   // source-pack preserves manifest.representation_metadata from the original container when omitted in edits
   const slimEdits = JSON.parse(JSON.stringify(opened.edits));
