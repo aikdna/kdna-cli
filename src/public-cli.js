@@ -1,8 +1,21 @@
 'use strict';
 const { randomUUID, createHash } = require('node:crypto');
 const { parseJsonBytes, readAuthoredInput, readAssetBytes, readBoundedFile, saveNewAsset } = require('./authored-input.js');
-const { INIT_MODES, INIT_LANGS, DUPLICATE_ROLE_FIX_HINT, inspectMethodComponents, checkVersionPairAlignment, scaffoldDraft, compileDraft, validateInput, validateWithCore } = require('./draft.js');
-const { renderInspectHuman, renderValidateHuman, renderValidateInputHuman, renderReadHuman, renderRejectionHuman, renderProtectHuman, renderUnprotectHuman, renderCreateHuman, renderCompileHuman, renderDoctorHuman, renderExplainHuman, compactReadResult, buildReviewDocument, renderReviewHuman, ERROR_CODES, pluralJudgments, extractReadingSections, summarizeDeferredFromIndex } = require('./human.js');
+const {
+  FORMAT: DRAFT_FORMAT, INIT_MODES, INIT_LANGS, DUPLICATE_ROLE_FIX_HINT,
+  inspectMethodComponents, checkVersionPairAlignment, scaffoldDraft, compileDraft,
+  computeAdvisories, validateInput, validateWithCore, exportDraftFromSource, applyDraftPatch,
+} = require('./draft.js');
+const {
+  systemWarnings, affectedByChange, analyzeClosureCascades, scanStalenessSpans,
+} = require('./lint-core.js');
+const {
+  renderInspectHuman, renderValidateHuman, renderValidateInputHuman, renderReadHuman,
+  renderRejectionHuman, renderProtectHuman, renderUnprotectHuman, renderCreateHuman,
+  renderCompileHuman, renderDoctorHuman, renderExplainHuman, renderLintHuman,
+  renderExportDraftHuman, renderDraftPatchHuman, compactReadResult, buildReviewDocument,
+  renderReviewHuman, ERROR_CODES, pluralJudgments, extractReadingSections, summarizeDeferredFromIndex,
+} = require('./human.js');
 const { readSourceEdits, CHECKSUMS_ENTRY, classifySourceContainer, containerHasEntry } = require('./source-input.js');
 const { Readable, Writable } = require('node:stream');
 const binding = require('../public-contract-binding.json');
@@ -97,7 +110,11 @@ function authoringGuidance(input,rejected){
   }
   return guidance.length?guidance:null;
 }
-const commands = new Set(['init', 'compile', 'validate-input', 'create', 'protect', 'unprotect', 'diff', 'review', 'source-open', 'source-pack', 'convert', 'inspect', 'validate', 'read', 'doctor', 'explain', 'plan', 'load']);
+const commands = new Set([
+  'init', 'compile', 'validate-input', 'lint', 'create', 'export-draft', 'draft-patch',
+  'protect', 'unprotect', 'diff', 'review', 'source-open', 'source-pack', 'convert',
+  'inspect', 'validate', 'read', 'doctor', 'explain', 'plan', 'load',
+]);
 const RAW_PROJECTED_CEILING = 32_000_000;
 const independentStates = () => ({ writer: 'not_evaluated', confirmation: 'not_evaluated', read_permission: 'not_evaluated', action_authorization: 'not_evaluated' });
 const COMMAND_HELP = {
@@ -116,22 +133,48 @@ const COMMAND_HELP = {
     '  Checks a draft, full authored input or source-open edits JSON, names each missing or invalid',
     '  field with a hint, and reports non-blocking structural craft advisories when valid.',
   ],
+  lint: [
+    'kdna lint <file.kdna | draft.json | authored.json> [--closure|--no-closure]',
+    '  [--staleness [--as-of <YYYY-MM-DD>] [--stale-after-days <N>]]',
+    '  [--fail-on error|system|advisory] [--allow-read] [--format json|human] [--no-wrap]',
+    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
+    '  Unified read-only health check: Tier A structural errors (exit 1), Tier B 5-class system-integrity',
+    '  graph warnings + weighted craft advisories + single-snapshot mandatory closure floor & BFS cascade',
+    '  bridge-edge attribution (default exit 0 unless --fail-on system|advisory), and opt-in Tier C',
+    '  --staleness span locators (exit 0, zero synthetic diffs). Never quotes .kdna prose without --allow-read.',
+  ],
   create: [
     'kdna create --draft <draft.json> --output <new-asset.kdna> --allow-create [--format json|human] [--no-checksums]',
     '  Same as compile then create in one step, embedding checksums.json by default.',
     'kdna create <authored.json> --output <new-asset.kdna> --allow-create [--format json|human] [--no-checksums]',
     '  Input: {manifest,payload,members:[{name,type:"file",mode,bytes_base64}]}; never replaces a file.',
   ],
+  'export-draft': [
+    'kdna export-draft <asset.kdna> --output <draft.json> (--allow-source | --allow-read) [--allow-lossy]',
+    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
+    '  [--format json|human] [--no-wrap]',
+    '  Exports a controlled kdna.draft/1 JSON projection (mode 0600), round-tripping asset_uid, created_at,',
+    '  judgment_version, lifecycle, sections, and kdna.provenance.sources/1.0.0. Fails closed by default',
+    '  (KDNA_EXPORT_DRAFT_LOSSY) if unrepresentable 0.6.0 full-IR features exist unless --allow-lossy is set.',
+  ],
+  'draft-patch': [
+    'kdna draft-patch <draft.json> --patch <patch.json> --output <next.draft.json> [--format json|human] [--no-wrap]',
+    '  Applies atomic judgment add/update/withdraw/remove operations and revision history to a kdna.draft/1',
+    '  file while preserving asset_uid/created_at. Fails closed on active relationship, section, or value_order',
+    '  collisions unless explicit disposition is supplied, and reports affected_by_change.',
+  ],
   'source-open': [
     'kdna source-open <asset.kdna> --expected-a <sha256:...> --allow-source [--output <edits.json>]',
-    '  Emits an observation and edits:{manifest,payload} (or writes edits:{manifest,payload} directly to --output);',
-    '  original resource bytes stay in the asset.',
+    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
+    '  Emits an observation and edits:{manifest,payload} (or writes edits:{manifest,payload} with mode 0600 to --output);',
+    '  supports both public and password-protected 0.6.0 containers; original resource bytes stay in the asset.',
   ],
   'source-pack': [
     'kdna source-pack <asset.kdna> --edits <edits.json> --expected-a <sha256:...> --output <new-asset.kdna> --allow-source',
-    '  Edit transport: {manifest,payload} (from source-open --output or raw source-open JSON); public source only,',
-    '  old files are never replaced. Keep manifest.version == payload.asset.asset_version and',
-    '  manifest.judgment_version == payload.asset.judgment_version. On conclusion judgments whose',
+    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
+    '  Edit transport: {manifest,payload} (from source-open --output or raw source-open JSON); supports public and',
+    '  password-protected 0.6.0 containers; old files are never replaced. Keep manifest.version == payload.asset.asset_version',
+    '  and manifest.judgment_version == payload.asset.judgment_version. On conclusion judgments whose',
     '  core_expression.statement and result.value.value matched before editing, updating',
     '  core_expression.statement syncs result.value.value automatically.',
     '  A saved pack reports affected_by_change: the direct downstream (support, qualify, conflict)',
@@ -198,7 +241,7 @@ const COMMAND_HELP = {
   ],
   read: [
     'kdna read <asset.kdna> --allow-read [--mode catalog|overview|whole_asset|exact_selection] [--budget <bytes>]',
-    '  [--budget-strategy strict|degrade] [--expand-target <kind>:<id>]',
+    '  [--budget-strategy strict|degrade] [--expand-target <kind>:<id>] [--artifact-digest <sha256:...>]',
     '  [--asset-id <id> --asset-version <version>] [--judgment-id <id[,id...]>] [--section <id>]',
     '  [--view body|full|raw] [--view-accept <model-view-contract>] [--compact] [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
@@ -237,9 +280,11 @@ const COMMAND_HELP = {
     '  omits the asset index/handles. Use catalog then exact_selection for each judgment,',
     '  or one session request with multiple judgment_ids, when the task needs the bodies.',
     '  --view full shows what is inline and deferred.',
-    'kdna read --assets <a.kdna,b.kdna> --allow-read [--mode catalog|overview | --session] [--budget-strategy strict|degrade]',
-    '  [--format json|human] [--compact]',
-    '  Reads multiple explicitly listed .kdna files in a single process (no directory scanning).',
+    'kdna read --assets <a.kdna,b.kdna> --allow-read [--mode catalog|overview|exact_selection | --session]',
+    '  [--artifact-digest <sha256:...>] [--judgment-id <id[,id...]>] [--section <id>] [--expand-target <kind>:<id>]',
+    '  [--budget-strategy strict|degrade] [--format json|human] [--compact]',
+    '  Reads multiple explicitly listed .kdna files in a single process (no directory scanning); pass',
+    '  --artifact-digest <sha256:...> to disambiguate bilingual/coexisting editions for one-shot selection or expansion.',
     'kdna read <asset.kdna> --session --allow-read [--compact] [--budget-strategy strict|degrade]',
     '  [--view body|full|raw] [--view-accept <model-view-contract>] [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-fd <fd> | --password-file <path>]',
@@ -264,7 +309,10 @@ const help = [
   ...COMMAND_HELP.init,
   ...COMMAND_HELP.compile,
   ...COMMAND_HELP['validate-input'],
+  ...COMMAND_HELP.lint,
   ...COMMAND_HELP.create,
+  ...COMMAND_HELP['export-draft'],
+  ...COMMAND_HELP['draft-patch'],
   ...COMMAND_HELP['source-open'],
   ...COMMAND_HELP['source-pack'],
   ...COMMAND_HELP.convert,
@@ -302,187 +350,20 @@ function budgetNote(result) {
   return null;
 }
 
-// System-integrity warnings and change propagation. Both read only the result
-// the same admission already returned: they re-parse nothing, verify nothing
-// and refuse nothing. The relation families are the contract's own vocabulary —
-// support (supporter -> claim), qualify (qualifier -> qualified) and conflict
-// (undirected, both sides). complement carries `adds_perspective`: it neither
-// sustains nor constrains its base, so it is deliberately outside the
-// dependency warnings and outside affected_by_change.
-function normalizedRelations(source) {
-  const rows = Array.isArray(source?.relationships)
-    ? source.relationships
-    : (source?.nodes ?? []).filter(node => node.role === 'relationship').map(node => node.value ?? {});
-  const relations = [];
-  for (const row of rows) {
-    const kind = row.kind?.term;
-    if (!['support', 'qualify', 'conflict', 'complement'].includes(kind)) continue;
-    const participants = (row.participants ?? [])
-      .map(participant => ({ role: participant.role?.term ?? null, ref: typeof participant.judgment_ref === 'string' ? participant.judgment_ref : null }))
-      .filter(participant => participant.ref !== null);
-    relations.push({ id: typeof row.id === 'string' ? row.id : null, kind, participants });
-  }
-  return relations;
-}
-function dependencyEdges(relations) {
-  const edges = [];
-  for (const relation of relations) {
-    if (relation.kind === 'support' || relation.kind === 'qualify') {
-      const source = relation.participants.find(participant => participant.role === 'supporter' || participant.role === 'qualifier');
-      const target = relation.participants.find(participant => participant.role === 'claim' || participant.role === 'qualified');
-      if (source && target) edges.push({ from: source.ref, to: target.ref, role: target.role, relation_id: relation.id, kind: relation.kind });
-      continue;
-    }
-    if (relation.kind === 'conflict' && relation.participants.length === 2) {
-      const [a, b] = relation.participants;
-      edges.push({ from: a.ref, to: b.ref, role: b.role, relation_id: relation.id, kind: 'conflict' });
-      edges.push({ from: b.ref, to: a.ref, role: a.role, relation_id: relation.id, kind: 'conflict' });
-    }
-  }
-  return edges;
-}
-function lifecycleStatuses(ir) {
-  const statuses = new Map();
-  for (const node of ir.nodes) {
-    if (node.role !== 'judgment' || typeof node.value?.id !== 'string') continue;
-    const status = node.value?.lifecycle?.status;
-    statuses.set(node.value.id, typeof status === 'string' ? status : null);
-  }
-  return statuses;
-}
-const systemWarning = (code, message, detail) => ({ code, severity: 'warning', stage: 'system', subject: null, field: null, message, detail });
-const pairKey = (a, b) => (a < b ? a + '\u0000' + b : b + '\u0000' + a);
-function supportCycleWarnings(relations) {
-  const adjacency = new Map();
-  for (const edge of dependencyEdges(relations.filter(relation => relation.kind === 'support'))) {
-    if (!adjacency.has(edge.from)) adjacency.set(edge.from, []);
-    adjacency.get(edge.from).push(edge);
-  }
-  const warnings = [], reported = new Set(), state = new Map();
-  const stack = [];
-  const visit = id => {
-    state.set(id, 1); stack.push(id);
-    for (const edge of adjacency.get(id) ?? []) {
-      if (state.get(edge.to) === 1) {
-        const cycle = stack.slice(stack.indexOf(edge.to));
-        // Canonical rotation: the smallest judgment id leads, so one cycle is
-        // one warning regardless of where the traversal entered it.
-        const pivot = cycle.indexOf([...cycle].sort()[0]);
-        const rotated = [...cycle.slice(pivot), ...cycle.slice(0, pivot)];
-        const key = rotated.join('\u0000');
-        if (!reported.has(key)) {
-          reported.add(key);
-          warnings.push(systemWarning('KDNA_SYSTEM_SUPPORT_CYCLE',
-            'Support relations form a cycle; no judgment in it can rest on the others.',
-            { judgment_ids: rotated, relation_ids: [...new Set(edgesWithin(rotated, adjacency).map(edge => edge.relation_id))].filter(Boolean).sort() }));
-        }
-      } else if (state.get(edge.to) !== 2) visit(edge.to);
-    }
-    state.set(id, 2); stack.pop();
-  };
-  for (const id of [...adjacency.keys()].sort()) if (!state.has(id)) visit(id);
-  return warnings;
-}
-function edgesWithin(cycle, adjacency) {
-  const edges = [];
-  for (let i = 0; i < cycle.length; i++) {
-    const from = cycle[i], to = cycle[(i + 1) % cycle.length];
-    for (const edge of adjacency.get(from) ?? []) if (edge.to === to) edges.push(edge);
-  }
-  return edges;
-}
-function supportConflictPairWarnings(relations) {
-  const supports = new Map(), conflicts = new Map();
-  for (const relation of relations) {
-    if (relation.participants.length !== 2) continue;
-    const key = pairKey(relation.participants[0].ref, relation.participants[1].ref);
-    if (relation.kind === 'support') (supports.get(key) ?? supports.set(key, []).get(key)).push(relation.id);
-    if (relation.kind === 'conflict') (conflicts.get(key) ?? conflicts.set(key, []).get(key)).push(relation.id);
-  }
-  const warnings = [];
-  for (const key of [...supports.keys()].sort()) {
-    if (!conflicts.has(key)) continue;
-    warnings.push(systemWarning('KDNA_SYSTEM_SUPPORT_CONFLICT_PAIR',
-      'One judgment pair is both supported and in conflict; the recorded standing of each is ambiguous.',
-      { judgment_ids: key.split('\u0000').sort(), relation_ids: [...supports.get(key), ...conflicts.get(key)].filter(Boolean).sort() }));
-  }
-  return warnings;
-}
-function withdrawnUpstreamWarnings(ir, relations) {
-  const statuses = lifecycleStatuses(ir), grouped = new Map();
-  for (const edge of dependencyEdges(relations.filter(relation => relation.kind === 'support' || relation.kind === 'qualify'))) {
-    if (statuses.get(edge.from) !== 'withdrawn') continue;
-    const downstream = statuses.get(edge.to);
-    if (downstream !== null && downstream !== 'active') continue;
-    const key = edge.from + '\u0000' + edge.to;
-    if (!grouped.has(key)) grouped.set(key, { upstream: edge.from, downstream: edge.to, downstream_status: downstream ?? 'undeclared', relation_ids: new Set() });
-    if (edge.relation_id) grouped.get(key).relation_ids.add(edge.relation_id);
-  }
-  return [...grouped.keys()].sort().map(key => {
-    const entry = grouped.get(key);
-    return systemWarning('KDNA_SYSTEM_WITHDRAWN_UPSTREAM',
-      'A withdrawn judgment still carries an active downstream that depends on it.',
-      { upstream_judgment_id: entry.upstream, downstream_judgment_id: entry.downstream, downstream_status: entry.downstream_status, relation_ids: [...entry.relation_ids].sort() });
-  });
-}
-function valueOrderWarnings(ir) {
-  const warnings = [];
-  for (const node of ir.nodes) {
-    if (node.role !== 'shared_declaration' || node.value?.kind !== 'value_order') continue;
-    const declaration = node.value;
-    const entries = Array.isArray(declaration.value) ? declaration.value : [];
-    const counts = new Map();
-    for (const entry of entries) counts.set(entry, (counts.get(entry) ?? 0) + 1);
-    const duplicated = [...counts].filter(([, count]) => count > 1).map(([entry]) => entry).sort();
-    if (duplicated.length) warnings.push(systemWarning('KDNA_SYSTEM_VALUE_ORDER_DUPLICATE',
-      'The ordered declaration repeats an entry, so the ranking is not a strict order.',
-      { declaration_id: declaration.id, duplicated_entries: duplicated }));
-    const scope = declaration.applies_to;
-    if (scope?.kind === 'judgments' && Array.isArray(scope.judgment_refs)) {
-      const scoped = new Set(scope.judgment_refs);
-      if (entries.length < scoped.size) warnings.push(systemWarning('KDNA_SYSTEM_VALUE_ORDER_MISSING_ENTRIES',
-        'The ordered declaration is scoped to more judgments than it ranks; scoped items may be missing from the order.',
-        { declaration_id: declaration.id, scoped_judgment_count: scoped.size, entry_count: entries.length }));
-    }
-  }
-  return warnings;
-}
-function systemWarnings(ir) {
-  const relations = normalizedRelations(ir);
-  const warnings = [...supportCycleWarnings(relations), ...supportConflictPairWarnings(relations), ...withdrawnUpstreamWarnings(ir, relations), ...valueOrderWarnings(ir)];
-  warnings.sort((a, b) => a.code < b.code ? -1 : a.code > b.code ? 1 : JSON.stringify(a.detail) < JSON.stringify(b.detail) ? -1 : 1);
-  return { status: warnings.length ? 'warnings' : 'clean', warning_count: warnings.length, warnings };
-}
-function canonicalJson(value) {
-  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
-  if (value !== null && typeof value === 'object') return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonicalJson(value[key])).join(',') + '}';
-  return JSON.stringify(value === undefined ? null : value);
-}
-const edgeKey = edge => JSON.stringify([edge.relation_id, edge.kind, edge.from, edge.to]);
-function affectedByChange(originalPayload, editedPayload) {
-  const before = new Map((originalPayload?.judgments ?? []).map(judgment => [judgment.id, canonicalJson(judgment)]));
-  const after = new Map((editedPayload?.judgments ?? []).map(judgment => [judgment.id, canonicalJson(judgment)]));
-  const changed = new Set();
-  for (const [id, value] of after) if (!before.has(id) || before.get(id) !== value) changed.add(id);
-  for (const id of before.keys()) if (!after.has(id)) changed.add(id);
-  const producedEdges = dependencyEdges(normalizedRelations(editedPayload));
-  const producedKeys = new Set(producedEdges.map(edgeKey));
-  const grouped = new Map();
-  for (const edge of [...producedEdges, ...dependencyEdges(normalizedRelations(originalPayload))]) {
-    if (!changed.has(edge.from) || changed.has(edge.to) || edge.from === edge.to) continue;
-    const state = producedKeys.has(edgeKey(edge)) ? 'in_produced_asset' : 'changed_by_this_revision';
-    if (!grouped.has(edge.to)) grouped.set(edge.to, new Map());
-    grouped.get(edge.to).set(edgeKey(edge), { relation_id: edge.relation_id, kind: edge.kind, role: edge.role, state });
-  }
-  return {
-    changed_judgment_ids: [...changed].sort(),
-    relation_kinds: ['support', 'qualify', 'conflict'],
-    direct_downstream: [...grouped.keys()].sort().map(judgment_id => ({
-      judgment_id,
-      via: [...grouped.get(judgment_id).values()].sort((a, b) => (a.relation_id ?? '') < (b.relation_id ?? '') ? -1 : (a.relation_id ?? '') > (b.relation_id ?? '') ? 1 : a.kind < b.kind ? -1 : 1),
-    })),
-  };
-}
+// System-integrity warnings and change propagation are implemented in pure-JS
+// `./lint-core.js` so CLI, embedded runtimes, and `kdna lint` share one authority.
+const UNKNOWN_FLAG_HINTS = Object.freeze({
+  '--budget-tokens': 'Did you mean `--budget <utf8-bytes>`? KDNA budgets count UTF-8 bytes (default 1000000; omit --budget unless enforcing a strict byte ceiling).',
+  '--max-tokens': 'Did you mean `--budget <utf8-bytes>`? KDNA budgets count UTF-8 bytes, not tokens.',
+  '--tokens': 'Did you mean `--budget <utf8-bytes>`? KDNA budgets count UTF-8 bytes, not tokens.',
+  '--id': 'Did you mean `--judgment-id <id[,id...]>`?',
+  '--ids': 'Did you mean `--judgment-id <id[,id...]>`?',
+  '--judgment-ids': 'Did you mean `--judgment-id <id[,id...]>`?',
+  '--judgments': 'Did you mean `--judgment-id <id[,id...]>`?',
+  '--digest': 'Did you mean `--artifact-digest <sha256:...>` (for `kdna read`) or `--expected-a <sha256:...>` (for `kdna source-open` / `source-pack`)?',
+  '--password': 'Passwords are never accepted on the command line; use `--password-env <VAR>`, `--password-file <path>`, `--password-fd <fd>`, or `--password-prompt`.',
+  '--passphrase': 'Passwords are never accepted on the command line; use `--password-env <VAR>`, `--password-file <path>`, `--password-fd <fd>`, or `--password-prompt`.',
+});
 
 function detectHumanRequested(argv) {
   for (let i = 0; i < argv.length; i++) {
@@ -514,8 +395,9 @@ function parse(argv) {
   const options = Object.create(null);
   const valued = new Set([
     '--mode', '--lang', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--budget',
-    '--budget-strategy', '--expand-target',
-    '--output', '--expected-a', '--edits', '--view', '--view-accept', '--draft',
+    '--budget-strategy', '--expand-target', '--artifact-digest',
+    '--output', '--expected-a', '--edits', '--patch', '--view', '--view-accept', '--draft',
+    '--as-of', '--stale-after-days', '--fail-on',
     '--password-fd', '--password-file', '--password-env',
     '--left-password-fd', '--left-password-file', '--left-password-env',
     '--right-password-fd', '--right-password-file', '--right-password-env',
@@ -523,8 +405,9 @@ function parse(argv) {
     '--format',
   ]);
   const booleanFlags = new Set([
-    '--allow-create', '--allow-read', '--allow-source', '--json', '--session',
+    '--allow-create', '--allow-read', '--allow-source', '--allow-lossy', '--json', '--session',
     '--system', '--compact', '--example', '--verbose', '--metadata',
+    '--closure', '--no-closure', '--staleness',
     '--no-wrap', '--no-checksums', '--list',
     '--password-prompt', '--left-password-prompt', '--right-password-prompt',
   ]);
@@ -546,7 +429,9 @@ function parse(argv) {
       }
       options[arg] = repeatable ? options[arg] + ',' + rest[++i] : rest[++i];
     } else if (arg.startsWith('-')) {
-      return badArg(arg, undefined, 'unknown_flag', `Flag "${arg}" is not recognized. Run \`kdna ${command} --help\`.`);
+      const eqKey = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
+      const typoHint = Object.hasOwn(UNKNOWN_FLAG_HINTS, eqKey) ? UNKNOWN_FLAG_HINTS[eqKey] : null;
+      return badArg(arg, undefined, 'unknown_flag', typoHint ? `${typoHint} Run \`kdna ${command} --help\`.` : `Flag "${arg}" is not recognized. Run \`kdna ${command} --help\`.`);
     } else if (file !== undefined && !(command === 'diff' && second === undefined)) {
       return badArg(null, arg, 'unexpected_positional_argument', `Command "${command}" does not accept extra positional argument "${arg}".`);
     } else if (file === undefined) {
@@ -589,15 +474,18 @@ function parse(argv) {
   const allowed = command === 'init' ? ['--output', '--mode', '--lang', '--example', '--json']
     : command === 'compile' ? ['--output', '--format', '--no-wrap', '--json']
     : command === 'validate-input' ? ['--format', '--no-wrap', '--json']
+    : command === 'lint' ? ['--closure', '--no-closure', '--staleness', '--as-of', '--stale-after-days', '--fail-on', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'create' ? ['--output', '--allow-create', '--json', '--draft', '--format', '--no-wrap', '--no-checksums']
+    : command === 'export-draft' ? ['--output', '--allow-lossy', '--allow-source', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
+    : command === 'draft-patch' ? ['--patch', '--output', '--format', '--no-wrap', '--json']
     : command === 'protect' ? ['--output', '--format', '--no-wrap', '--json', ...sharedPw]
     : command === 'unprotect' ? ['--output', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'diff' ? ['--format', '--verbose', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
     : command === 'review' ? ['--allow-read', '--format', '--output', '--json', '--slot-index', ...sharedPw]
-    : command === 'source-open' ? ['--expected-a', '--output', '--allow-source', '--json']
-    : command === 'source-pack' ? ['--expected-a', '--edits', '--output', '--allow-source', '--json']
+    : command === 'source-open' ? ['--expected-a', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
+    : command === 'source-pack' ? ['--expected-a', '--edits', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'convert' ? ['--expected-a', '--output', '--allow-source', '--json']
-    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--budget', '--budget-strategy', '--expand-target', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', '--slot-index', ...sharedPw]
+    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--artifact-digest', '--budget', '--budget-strategy', '--expand-target', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', '--slot-index', ...sharedPw]
     : command === 'validate' ? ['--json', '--system', '--format', '--no-wrap', '--slot-index', ...sharedPw]
     : command === 'doctor' ? ['--json', '--format', '--no-wrap']
     : command === 'explain' ? ['--list', '--json', '--format', '--no-wrap']
@@ -680,15 +568,42 @@ function parse(argv) {
     if (options['--judgment-id'] !== undefined || options['--section'] !== undefined) {
       return conflict(['--expand-target', options['--judgment-id'] !== undefined ? '--judgment-id' : '--section'], 'cannot_combine_expand_target_and_selection', 'Use either --expand-target or --judgment-id / --section, not both.');
     }
-    if (options['--assets'] !== undefined) {
-      return conflict(['--expand-target', '--assets'], 'cannot_combine_section_and_assets', '--expand-target applies to a single asset; use --session with --assets.');
+    if (options['--assets'] !== undefined && options['--artifact-digest'] === undefined) {
+      return conflict(['--expand-target', '--assets'], 'cannot_combine_expand_target_and_assets', 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or use --session with --assets.');
     }
     if (options['--mode'] !== undefined && options['--mode'] !== 'expand') {
       return conflict(['--expand-target', `--mode ${options['--mode']}`], 'expand_target_conflicts_with_mode', 'Omit --mode (or pass --mode expand) when using --expand-target.');
     }
   }
+  if (options['--artifact-digest'] !== undefined && !/^sha256:[0-9a-f]{64}$/.test(options['--artifact-digest'])) {
+    return badArg('--artifact-digest', options['--artifact-digest'], 'invalid_artifact_digest', '--artifact-digest must be a lowercase sha256:<64-hex-chars> digest.');
+  }
   if ((command === 'init' || command === 'compile' || command === 'source-open') && options['--output'] !== undefined && !options['--output'].endsWith('.json')) {
     return badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command} --output\` requires a path ending in ".json".`);
+  }
+  if ((command === 'export-draft' || command === 'draft-patch') && (!options['--output'] || !options['--output'].endsWith('.json'))) {
+    return badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command}\` requires --output <path.json> ending in ".json".`);
+  }
+  if (command === 'draft-patch' && (!options['--patch'] || !options['--patch'].endsWith('.json'))) {
+    return badArg('--patch', options['--patch'], options['--patch'] ? 'invalid_patch_extension' : 'missing_required_flag', '`kdna draft-patch` requires `--patch <patch.json>` ending in ".json".');
+  }
+  if (command === 'lint') {
+    if (options['--closure'] && options['--no-closure']) {
+      return conflict(['--closure', '--no-closure'], 'conflicting_closure_flags', 'Pass either --closure or --no-closure, not both.');
+    }
+    if (options['--fail-on'] !== undefined && !['error', 'system', 'advisory'].includes(options['--fail-on'])) {
+      return badArg('--fail-on', options['--fail-on'], 'invalid_fail_on', 'Allowed --fail-on values: error, system, advisory.');
+    }
+    if ((options['--as-of'] !== undefined || options['--stale-after-days'] !== undefined) && options['--staleness'] !== true) {
+      const f = options['--as-of'] !== undefined ? '--as-of' : '--stale-after-days';
+      return badArg(f, options[f], 'staleness_flag_requires_staleness', `Pass --staleness when specifying ${f}.`);
+    }
+    if (options['--as-of'] !== undefined && (!/^\d{4}-\d{2}-\d{2}$/.test(options['--as-of']) || !Number.isFinite(Date.parse(`${options['--as-of']}T00:00:00Z`)))) {
+      return badArg('--as-of', options['--as-of'], 'invalid_as_of_date', '--as-of must be a valid YYYY-MM-DD UTC date.');
+    }
+    if (options['--stale-after-days'] !== undefined && (!/^(0|[1-9][0-9]*)$/.test(options['--stale-after-days']) || !Number.isSafeInteger(Number(options['--stale-after-days'])))) {
+      return badArg('--stale-after-days', options['--stale-after-days'], 'invalid_stale_after_days', '--stale-after-days must be a non-negative integer.');
+    }
   }
   if ((command.startsWith('source-') || command === 'convert') && !/^sha256:[0-9a-f]{64}$/.test(options['--expected-a'] || '')) {
     return badArg('--expected-a', options['--expected-a'], 'invalid_expected_a', '--expected-a must be a lowercase sha256:<64-hex-chars> digest.');
@@ -706,8 +621,8 @@ function parse(argv) {
     if (options['--judgment-id'] !== undefined) {
       return conflict(['--section', '--judgment-id'], 'cannot_combine_section_and_judgment_id', 'Select either by --section or by --judgment-id, not both.');
     }
-    if (options['--assets'] !== undefined) {
-      return conflict(['--section', '--assets'], 'cannot_combine_section_and_assets', '--section applies to a single asset; use --session with --assets.');
+    if (options['--assets'] !== undefined && options['--artifact-digest'] === undefined) {
+      return conflict(['--section', '--assets'], 'cannot_combine_section_and_assets', 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or use --session with --assets.');
     }
     if (options['--mode'] !== undefined && options['--mode'] !== 'exact_selection') {
       return conflict(['--section', `--mode ${options['--mode']}`], 'section_requires_exact_selection', 'Omit --mode or pass --mode exact_selection when using --section.');
@@ -1116,6 +1031,65 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     await emit({ status: 'unavailable', code: command === 'plan' ? 'KDNA_PLAN_ADMISSION_UNAVAILABLE' : 'KDNA_PLAN_EXECUTION_UNAVAILABLE', action_authorized: false, creation_accepted: false });
     return 2;
   }
+  const {
+    protectAsset, unprotectAsset, openProtectedSource, packProtectedSource,
+    admitProtectedWithPassword, readProtected, isProtectedBytes, readUnencryptedManifestSummary,
+    readPasswordSource, readPasswordPrompt,
+  } = getProtect();
+  // A password comes from an env var, hidden TTY prompt, inherited descriptor,
+  // or file — never from argv — is read once per side per run and is zeroed
+  // when the run ends.
+  const passwordCache = new Map();
+  const slotFor = side => Number(options[side === 'shared' ? '--slot-index' : `--${side}-slot-index`] ?? options['--slot-index'] ?? 0);
+  const passwordBytes = async (side = 'shared', { confirm = false, promptText } = {}) => {
+    const prefix = side === 'left' ? '--left-password-' : side === 'right' ? '--right-password-' : '--password-';
+    const hasSideSpecific = (side === 'left' || side === 'right')
+      && ['fd', 'file', 'env', 'prompt'].some(k => options[prefix + k] !== undefined);
+    const effectiveSide = hasSideSpecific ? side : 'shared';
+    if (passwordCache.has(effectiveSide)) return passwordCache.get(effectiveSide);
+    const p = effectiveSide === 'left' ? '--left-password-' : effectiveSide === 'right' ? '--right-password-' : '--password-';
+    const fd = options[p + 'fd'], passwordFile = options[p + 'file'], env = options[p + 'env'], prompt = options[p + 'prompt'] === true;
+    if (fd === undefined && passwordFile === undefined && env === undefined && !prompt) {
+      passwordCache.set(effectiveSide, null);
+      return null;
+    }
+    let value;
+    if (prompt) {
+      const defaultPrompt = effectiveSide === 'left'
+        ? 'Enter KDNA passphrase (left): '
+        : effectiveSide === 'right'
+          ? 'Enter KDNA passphrase (right): '
+          : 'Enter KDNA passphrase: ';
+      value = await readPasswordPrompt({ stdin: rawStdin, stderr: process.stderr, confirm, promptText: promptText ?? defaultPrompt });
+    } else {
+      value = readPasswordSource({ fd: fd === undefined ? undefined : Number(fd), file: passwordFile, env });
+    }
+    passwordCache.set(effectiveSide, value);
+    cleanups.push(() => value?.fill(0));
+    return value;
+  };
+  const passwordRefusal = error => ({ status: 'rejected', code: typeof error?.code === 'string' ? error.code : 'KDNA_PASSWORD_INVALID', action_authorized: false });
+  const buildPasswordRequiredRefusal = bytes => {
+    const meta = readUnencryptedManifestSummary(bytes);
+    const manifestHint = meta ? {
+      unencrypted_manifest: {
+        asset_id: meta.asset.asset_id,
+        version: meta.asset.asset_version,
+        title: meta.asset.title,
+        ...(meta.asset.creator ? { creator: meta.asset.creator } : {}),
+        ...(meta.protection ? { protection: meta.protection } : {}),
+      },
+    } : {};
+    return {
+      status: 'rejected',
+      code: 'KDNA_PASSWORD_REQUIRED',
+      reason: 'the asset is password-protected',
+      ...manifestHint,
+      next: 'pass --password-env <var>, --password-prompt (TTY), --password-file <path>, or --password-fd <fd> (or run `kdna inspect --metadata` for unencrypted manifest summary); passwords are never accepted on the command line',
+      action_authorized: false,
+    };
+  };
+
   if (command === 'source-open' || command === 'source-pack') {
     if (!options['--allow-source']) {
       await emit({ status: 'rejected', code: 'KDNA_SOURCE_PERMISSION_REQUIRED', action_authorized: false });
@@ -1131,6 +1105,92 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     try { bytes = await readAssetBytes(file, assertActive); }
     catch { assertActive(); return unavailable('KDNA_ASSET_INPUT_INVALID'); }
     assertActive();
+    if (isProtectedBytes(bytes)) {
+      const classified = classifySourceContainer(bytes);
+      if (command === 'source-pack' && classified.kind === 'signed') {
+        await emit({
+          status: 'rejected',
+          code: 'KDNA_SOURCE_SIGNED_CHECKSUMS_REFUSED',
+          reason: 'the original container is signed; its checksums.json is covered by the signature and cannot be regenerated',
+          next: 'revise from the public authored input with `kdna create`, then sign the new asset again',
+          action_authorized: false,
+          creation_accepted: false,
+        });
+        return 1;
+      }
+      let password;
+      try { password = await passwordBytes('shared'); }
+      catch (error) { await emit(passwordRefusal(error)); return 1; }
+      if (!password) { await emit(buildPasswordRequiredRefusal(bytes)); return 1; }
+      if (command === 'source-open') {
+        const opened = await openProtectedSource(bytes, password, { expectedA: options['--expected-a'], now, slotIndex: slotFor('shared') });
+        assertActive();
+        if (opened.status !== 'source_opened') { await emit(opened); return 1; }
+        const innerEdits = { manifest: opened.source.manifest, payload: opened.source.payload };
+        if (options['--output'] !== undefined) {
+          const editsBytes = Buffer.from(JSON.stringify(innerEdits, null, 2) + '\n');
+          let savedEdits;
+          try { savedEdits = await saveNewAsset(options['--output'], editsBytes, assertActive, { mode: 0o600 }); }
+          catch (error) { assertActive(); await emit({ status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false }); return 1; }
+          assertActive();
+          await emit({
+            status: 'source_opened',
+            observation: opened.source.observation,
+            output: { file: options['--output'], bytes: editsBytes.length, sha256: createHash('sha256').update(editsBytes).digest('hex'), mode: '0600', cleanup: savedEdits.cleanup },
+            transport: { format: 'kdna.source-edits-json/1', original_asset_required: true, protected_source: true, original_members: 'retained_by_native_source', logical_payload: 'original_decrypted_cbor' },
+            states: independentStates(),
+            action_authorized: false,
+            adoption: 'not_observed',
+          });
+          return 0;
+        }
+        await emit({
+          status: 'source_opened',
+          observation: opened.source.observation,
+          edits: innerEdits,
+          transport: { format: 'kdna.source-edits-json/1', original_asset_required: true, protected_source: true, original_members: 'retained_by_native_source', logical_payload: 'original_decrypted_cbor' },
+          states: independentStates(),
+          action_authorized: false,
+          adoption: 'not_observed',
+        });
+        return 0;
+      }
+      const packed = await packProtectedSource(bytes, password, edits, {
+        expectedA: options['--expected-a'],
+        now,
+        slotIndex: slotFor('shared'),
+        prepareEdits(origPayload, effEdits) {
+          const synced = reconcileConclusionResults(origPayload, effEdits.payload);
+          return { synced, edits: effEdits };
+        },
+      });
+      assertActive();
+      if (packed.status !== 'produced') {
+        const guidance = sourcePackGuidance(edits, packed);
+        let inputDiagnostics = null;
+        try { const checked = validateInput(edits, { sourceEdits: true }); if (checked.status === 'invalid') inputDiagnostics = checked.diagnostics; } catch { inputDiagnostics = null; }
+        await emit({ ...packed, ...(guidance ? { guidance } : {}), ...(inputDiagnostics ? { input_diagnostics: inputDiagnostics } : {}) });
+        return 1;
+      }
+      let savedProt;
+      try { savedProt = await saveNewAsset(options['--output'], packed.bytes, assertActive, { mode: 0o600 }); }
+      catch (error) { assertActive(); await emit({ status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false }); return 1; }
+      assertActive();
+      const protSynced = packed.prepared_meta?.synced ?? [];
+      await emit({
+        status: 'saved',
+        output: { file: options['--output'], bytes: packed.bytes.length, sha256: createHash('sha256').update(packed.bytes).digest('hex'), cleanup: savedProt.cleanup },
+        ...(packed.original_payload ? { affected_by_change: affectedByChange(packed.original_payload, (packed.prepared_meta?.edits ?? edits).payload) } : {}),
+        ...(protSynced.length ? { synced_fields: protSynced } : {}),
+        protection: { kind: 'password', profile: 'password', encrypted_entries: ['payload.kdnab'], offline: true },
+        evidence: packed.evidence,
+        states: independentStates(),
+        action_authorized: false,
+        creation_accepted: false,
+        adoption: 'not_observed',
+      });
+      return 0;
+    }
     const { admitSourceOperationRequest, createNativeSourceOperationAuthority, openSectionSourceNode, packSectionSourceNode } = getSourceNode();
     const request = admitSourceOperationRequest({ request_id: 'cli:' + randomUUID(), tuple: binding.tuple,
       operation: command === 'source-open' ? 'open_source' : 'pack_source', expected_A: options['--expected-a'], timeout_ms: 60000,
@@ -1229,7 +1289,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       if (options['--output'] !== undefined) {
         const editsBytes = Buffer.from(JSON.stringify(innerEdits, null, 2) + '\n');
         let savedEdits;
-        try { savedEdits = await saveNewAsset(options['--output'], editsBytes, assertActive); }
+        try { savedEdits = await saveNewAsset(options['--output'], editsBytes, assertActive, { mode: 0o600 }); }
         catch (error) { assertActive(); await emit({ status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false }); return 1; }
         assertActive();
         await emit({ status: 'source_opened', observation: result.source.observation,
@@ -1439,45 +1499,125 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     });
     return 0;
   }
-  const {
-    protectAsset, unprotectAsset, admitProtectedWithPassword, readProtected,
-    isProtectedBytes, readUnencryptedManifestSummary, readPasswordSource, readPasswordPrompt,
-  } = getProtect();
+  if (command === 'draft-patch') {
+    const patchHuman = options['--format'] === 'human';
+    const emitPatch = async (obj, renderer = renderDraftPatchHuman) => (
+      patchHuman ? write(renderer(obj, { noWrap }) + '\n') : emit(obj)
+    );
+    const loadedDraft = await readJson(file);
+    if (loadedDraft.error) return loadedDraft.error;
+    const loadedPatch = await readJson(options['--patch']);
+    if (loadedPatch.error) return loadedPatch.error;
+    const patched = applyDraftPatch(loadedDraft.value, loadedPatch.value);
+    if (patched.status !== 'ready') {
+      const rej = { ...patched, action_authorized: false, creation_accepted: false };
+      await emitPatch(rej, r => renderRejectionHuman('draft-patch', r, { noWrap }).trimEnd());
+      return 1;
+    }
+    const outBytes = Buffer.from(JSON.stringify(patched.draft, null, 2) + '\n');
+    let saved;
+    try { saved = await saveNewAsset(options['--output'], outBytes, assertActive, { mode: 0o600 }); }
+    catch (error) {
+      assertActive();
+      const failObj = { status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false };
+      await emitPatch(failObj, r => renderRejectionHuman('draft-patch', r, { noWrap }).trimEnd());
+      return 1;
+    }
+    const resultObj = {
+      status: 'saved',
+      format: DRAFT_FORMAT,
+      output: { file: options['--output'], bytes: outBytes.length, sha256: createHash('sha256').update(outBytes).digest('hex'), cleanup: saved.cleanup },
+      judgment_count: patched.draft.judgments.length,
+      changed_judgment_ids: patched.changed_judgment_ids,
+      affected_by_change: patched.affected_by_change,
+      advisories: patched.advisories,
+      action_authorized: false,
+      creation_accepted: false,
+    };
+    await emitPatch(resultObj);
+    return 0;
+  }
+  if (command === 'export-draft') {
+    const expHuman = options['--format'] === 'human';
+    const emitExport = async (obj, renderer = renderExportDraftHuman) => (
+      expHuman ? write(renderer(obj, { noWrap }) + '\n') : emit(obj)
+    );
+    if (!options['--allow-source'] && !options['--allow-read']) {
+      await emitExport({ status: 'rejected', code: 'KDNA_SOURCE_PERMISSION_REQUIRED', next: 'Pass --allow-source (or --allow-read) to authorize exporting a draft from this local .kdna asset.', action_authorized: false }, r => renderRejectionHuman('export-draft', r, { noWrap }).trimEnd());
+      return 1;
+    }
+    let bytes;
+    try { bytes = await readAssetBytes(file, assertActive); }
+    catch { assertActive(); return unavailable('KDNA_ASSET_INPUT_INVALID', { value: file, reason: 'unreadable_or_not_regular_file' }, { human: expHuman, commandName: 'export-draft', noWrap }); }
+    assertActive();
+    const classified = classifySourceContainer(bytes);
+    let sourceBundle = null;
+    if (isProtectedBytes(bytes)) {
+      let password;
+      try { password = await passwordBytes('shared'); }
+      catch (error) { await emitExport(passwordRefusal(error), r => renderRejectionHuman('export-draft', r, { noWrap }).trimEnd()); return 1; }
+      if (!password) { await emitExport(buildPasswordRequiredRefusal(bytes), r => renderRejectionHuman('export-draft', r, { noWrap }).trimEnd()); return 1; }
+      const opened = await openProtectedSource(bytes, password, { now, slotIndex: slotFor('shared') });
+      assertActive();
+      if (opened.status !== 'source_opened') {
+        await emitExport({ status: 'rejected', code: opened.diagnostic?.code ?? opened.code ?? 'KDNA_PROTECTED_ADMISSION_FAILED', ...opened, action_authorized: false }, r => renderRejectionHuman('export-draft', r, { noWrap }).trimEnd());
+        return 1;
+      }
+      sourceBundle = { ...opened.source, has_signature: classified.kind === 'signed' };
+    } else {
+      const { admitSourceOperationRequest, createNativeSourceOperationAuthority, openSectionSourceNode } = getSourceNode();
+      const expectedA = 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+      const req = admitSourceOperationRequest({
+        request_id: 'cli:' + randomUUID(),
+        tuple: binding.tuple,
+        operation: 'open_source',
+        expected_A: expectedA,
+        timeout_ms: 60000,
+        signature_policy: { requireSignature: false, expectedPublicKeyHex: null },
+      });
+      if (req.status !== 'admitted_request') { await emitExport(req, r => renderRejectionHuman('export-draft', r, { noWrap }).trimEnd()); return 1; }
+      const opened = await openSectionSourceNode(bytes, req.request, createNativeSourceOperationAuthority(() => { assertActive(); return true; }));
+      assertActive();
+      if (opened.status !== 'source_opened') {
+        await emitExport({ ...opened, action_authorized: false }, r => renderRejectionHuman('export-draft', r, { noWrap }).trimEnd());
+        return 1;
+      }
+      sourceBundle = { ...opened.source, has_signature: classified.kind === 'signed' };
+    }
+    const projectedDraft = exportDraftFromSource(sourceBundle, { allowLossy: options['--allow-lossy'] === true });
+    if (projectedDraft.status !== 'ready') {
+      const rej = {
+        ...projectedDraft,
+        hint: 'Use `kdna source-open` + `kdna source-pack` for 100% lossless full-IR editing, or pass `--allow-lossy` to export a controlled kdna.draft/1 projection.',
+        action_authorized: false,
+      };
+      await emitExport(rej, r => renderRejectionHuman('export-draft', r, { noWrap }).trimEnd());
+      return 1;
+    }
+    const draftBytes = Buffer.from(JSON.stringify(projectedDraft.draft, null, 2) + '\n');
+    let saved;
+    try { saved = await saveNewAsset(options['--output'], draftBytes, assertActive, { mode: 0o600 }); }
+    catch (error) {
+      assertActive();
+      const failObj = { status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false };
+      await emitExport(failObj, r => renderRejectionHuman('export-draft', r, { noWrap }).trimEnd());
+      return 1;
+    }
+    const outObj = {
+      status: 'saved',
+      format: DRAFT_FORMAT,
+      lossy: projectedDraft.lossy,
+      unrepresentable_features: projectedDraft.unrepresentable_features,
+      output: { file: options['--output'], bytes: draftBytes.length, sha256: createHash('sha256').update(draftBytes).digest('hex'), mode: '0600', cleanup: saved.cleanup },
+      judgment_count: projectedDraft.draft.judgments.length,
+      action_authorized: false,
+      creation_accepted: false,
+    };
+    await emitExport(outObj);
+    return 0;
+  }
   const { admitSectionRequest, createSectionReadAuthority, admitSectionNode, inspectWholeSectionSnapshot, inspectSectionSnapshot } = getSectionsNode();
   const { createNativeSectionByteReadAuthority, admitSectionBytesNode } = getSectionsBytesNode();
-  // A password comes from an env var, hidden TTY prompt, inherited descriptor,
-  // or file — never from argv — is read once per side per run and is zeroed
-  // when the run ends.
-  const passwordCache = new Map();
-  const slotFor = side => Number(options[side === 'shared' ? '--slot-index' : `--${side}-slot-index`] ?? options['--slot-index'] ?? 0);
-  const passwordBytes = async (side = 'shared', { confirm = false, promptText } = {}) => {
-    const prefix = side === 'left' ? '--left-password-' : side === 'right' ? '--right-password-' : '--password-';
-    const hasSideSpecific = (side === 'left' || side === 'right')
-      && ['fd', 'file', 'env', 'prompt'].some(k => options[prefix + k] !== undefined);
-    const effectiveSide = hasSideSpecific ? side : 'shared';
-    if (passwordCache.has(effectiveSide)) return passwordCache.get(effectiveSide);
-    const p = effectiveSide === 'left' ? '--left-password-' : effectiveSide === 'right' ? '--right-password-' : '--password-';
-    const fd = options[p + 'fd'], passwordFile = options[p + 'file'], env = options[p + 'env'], prompt = options[p + 'prompt'] === true;
-    if (fd === undefined && passwordFile === undefined && env === undefined && !prompt) {
-      passwordCache.set(effectiveSide, null);
-      return null;
-    }
-    let value;
-    if (prompt) {
-      const defaultPrompt = effectiveSide === 'left'
-        ? 'Enter KDNA passphrase (left): '
-        : effectiveSide === 'right'
-          ? 'Enter KDNA passphrase (right): '
-          : 'Enter KDNA passphrase: ';
-      value = await readPasswordPrompt({ stdin: rawStdin, stderr: process.stderr, confirm, promptText: promptText ?? defaultPrompt });
-    } else {
-      value = readPasswordSource({ fd: fd === undefined ? undefined : Number(fd), file: passwordFile, env });
-    }
-    passwordCache.set(effectiveSide, value);
-    cleanups.push(() => value?.fill(0));
-    return value;
-  };
-  const passwordRefusal = error => ({ status: 'rejected', code: typeof error?.code === 'string' ? error.code : 'KDNA_PASSWORD_INVALID', action_authorized: false });
   // The asset is admitted either as a public asset or, for a password-protected
   // one, through the protected route with the password the caller supplied.
   async function whole(target = file, sectionMode = 'whole_asset', side = 'shared') {
@@ -1488,26 +1628,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     if (isProtectedBytes(bytes)) {
       let password;
       try { password = await passwordBytes(side); } catch (error) { return passwordRefusal(error); }
-      if (!password) {
-        const meta = readUnencryptedManifestSummary(bytes);
-        const manifestHint = meta ? {
-          unencrypted_manifest: {
-            asset_id: meta.asset.asset_id,
-            version: meta.asset.asset_version,
-            title: meta.asset.title,
-            ...(meta.asset.creator ? { creator: meta.asset.creator } : {}),
-            ...(meta.protection ? { protection: meta.protection } : {}),
-          },
-        } : {};
-        return {
-          status: 'rejected',
-          code: 'KDNA_PASSWORD_REQUIRED',
-          reason: 'the asset is password-protected',
-          ...manifestHint,
-          next: 'pass --password-env <var>, --password-prompt (TTY), --password-file <path>, or --password-fd <fd> (or run `kdna inspect --metadata` for unencrypted manifest summary); passwords are never accepted on the command line',
-          action_authorized: false,
-        };
-      }
+      if (!password) return buildPasswordRequiredRefusal(bytes);
       const admitted = await admitProtectedWithPassword(bytes, password, { now, slotIndex: slotFor(side) });
       assertActive();
       if (admitted.status !== 'accepted') return { status: 'rejected', code: admitted.code, stage: 'protected_admission', action_authorized: false };
@@ -1667,6 +1788,191 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     await emitResult(result, renderInspectHuman);
     return 0;
   }
+  if (command === 'lint') {
+    const runClosure = options['--no-closure'] !== true;
+    const runStaleness = options['--staleness'] === true;
+    const failOn = options['--fail-on'] ?? 'error';
+    const allowReadLint = options['--allow-read'] === true;
+    const staleAfterDays = options['--stale-after-days'] !== undefined ? Number(options['--stale-after-days']) : 365;
+    const asOf = options['--as-of'] ?? new Date(now()).toISOString().slice(0, 10);
+
+    let probeBytes;
+    try { probeBytes = await readBoundedFile(file, 25 * 1024 * 1024, 'KDNA_ASSET_INPUT_INVALID', assertActive); }
+    catch {
+      assertActive();
+      return unavailable('KDNA_ASSET_INPUT_INVALID', { value: file, reason: 'unreadable_or_over_limit' }, { human: humanOutput, commandName: 'lint', noWrap });
+    }
+    assertActive();
+    const isKdnaContainer = file.endsWith('.kdna') || (probeBytes.length >= 4 && probeBytes[0] === 0x50 && probeBytes[1] === 0x4b);
+
+    const decideLintExit = (errors, sysWarns, closureInfo, craftAdvisories) => {
+      if (errors.length > 0) return 1;
+      const hasSystem = (sysWarns?.warning_count ?? 0) > 0 || ((closureInfo?.cascade_warnings?.length ?? 0) > 0);
+      const hasAdvisory = craftAdvisories.length > 0;
+      if (failOn === 'system' && hasSystem) return 1;
+      if (failOn === 'advisory' && (hasSystem || hasAdvisory)) return 1;
+      return 0;
+    };
+
+    if (isKdnaContainer) {
+      const admission = await whole(file, 'whole_asset');
+      if (admission.status !== 'accepted') {
+        if (admission.code === 'KDNA_PASSWORD_REQUIRED' || String(admission.code || '').startsWith('KDNA_PASSWORD_')) {
+          await emitResult(admission, r => renderRejectionHuman('lint', r, { noWrap }));
+          return 1;
+        }
+        const rawDiags = Array.isArray(admission.core?.diagnostics) && admission.core.diagnostics.length
+          ? admission.core.diagnostics.map(d => ({ field: d.field ?? '/', code: d.code ?? d.reason ?? 'core_rejected', message: `Container failed Core admission (${d.code ?? d.reason ?? admission.status}).` }))
+          : [{ field: '/', code: admission.code ?? admission.reason ?? 'core_rejected', message: 'Container failed Core admission.' }];
+        const errReport = {
+          format: 'kdna.lint/1',
+          status: 'errors',
+          target_kind: 'container',
+          judgment_count: 0,
+          fail_on: failOn,
+          read_disclosed: false,
+          errors: rawDiags,
+          system_warnings: { status: 'clean', warning_count: 0, warnings: [] },
+          craft_advisories: [],
+          ...(runClosure ? { closure: null } : {}),
+          ...(runStaleness ? { staleness: null } : {}),
+          action_authorized: false,
+        };
+        await emitResult(errReport, renderLintHuman);
+        return 1;
+      }
+      const view = viewOf(admission);
+      if (!view) {
+        await emitResult({ status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED', action_authorized: false }, r => renderRejectionHuman('lint', r, { noWrap }));
+        return 1;
+      }
+      // Reconstruct lightweight {manifest, payload} from already-admitted view.ir in memory
+      // so craft advisories run in < 5 ms without a second decryption pass or prose leak.
+      const outerSummary = readUnencryptedManifestSummary(probeBytes);
+      let outerManifest = null;
+      try {
+        const { readStoredContainer } = require('./source-input.js');
+        const sc = readStoredContainer(probeBytes);
+        const mEntry = sc?.entries?.find(e => e.name === 'kdna.json');
+        if (mEntry) outerManifest = JSON.parse(mEntry.data.toString('utf8'));
+      } catch { outerManifest = null; }
+      const nodes = Array.isArray(view.ir?.nodes) ? view.ir.nodes : [];
+      const decl = nodes.find(n => n.role === 'asset_declaration')?.value ?? {};
+      const syntheticInput = {
+        manifest: {
+          asset_id: view.asset?.asset_id ?? outerSummary?.asset?.asset_id ?? null,
+          version: view.asset?.asset_version ?? outerSummary?.asset?.asset_version ?? null,
+          title: outerSummary?.asset?.title ?? decl.title ?? null,
+          languages: view.asset?.languages ?? outerSummary?.asset?.languages ?? [],
+          lineage: Array.isArray(outerManifest?.lineage) ? outerManifest.lineage : [],
+          updated_at: outerSummary?.asset?.updated_at ?? outerManifest?.updated_at ?? null,
+        },
+        payload: {
+          declarations: decl.declarations ?? {},
+          conditions: nodes.filter(n => n.role === 'condition' && n.value).map(n => n.value),
+          exceptions: Array.isArray(decl.exceptions) ? decl.exceptions : [],
+          sources: nodes.filter(n => n.role === 'source' && n.value).map(n => n.value),
+          source_uses: nodes.filter(n => n.role === 'source_use' && n.value).map(n => n.value),
+          relationships: Array.isArray(view.ir?.relationships) ? view.ir.relationships : [],
+          judgments: nodes.filter(n => n.role === 'judgment' && n.value).map(n => n.value),
+        },
+      };
+      const sys = systemWarnings(view.ir);
+      const rawAdvisories = computeAdvisories(syntheticInput, false);
+      // Enforce zero prose disclosure on .kdna when --allow-read is omitted:
+      // keep only structural codes, JSON pointer paths, and non-prose structural metrics.
+      const safeAdvisories = allowReadLint
+        ? rawAdvisories
+        : rawAdvisories.map(a => ({ code: a.code, path: a.path }));
+      const closure = runClosure ? analyzeClosureCascades(view.ir) : null;
+      const staleness = runStaleness
+        ? scanStalenessSpans(
+            { manifest: syntheticInput.manifest, ir: view.ir },
+            { asOf, staleAfterDays, allowRead: allowReadLint },
+          )
+        : null;
+      const exitCode = decideLintExit([], sys, closure, safeAdvisories);
+      const hasWarnings = sys.warning_count > 0 || safeAdvisories.length > 0 || (closure?.cascade_warnings?.length ?? 0) > 0;
+      const report = {
+        format: 'kdna.lint/1',
+        status: hasWarnings ? 'warnings' : 'clean',
+        target_kind: 'container',
+        asset: {
+          asset_id: view.asset?.asset_id ?? null,
+          asset_version: view.asset?.asset_version ?? null,
+          ...(view.digests?.A?.observed ? { artifact_digest: view.digests.A.observed } : {}),
+        },
+        judgment_count: Array.isArray(view.ir?.catalog) ? view.ir.catalog.length : 0,
+        fail_on: failOn,
+        threshold_exceeded: exitCode !== 0,
+        read_disclosed: allowReadLint,
+        errors: [],
+        system_warnings: sys,
+        craft_advisories: safeAdvisories,
+        ...(runClosure ? { closure } : {}),
+        ...(runStaleness ? { staleness } : {}),
+        action_authorized: false,
+      };
+      await emitResult(report, renderLintHuman);
+      return exitCode;
+    }
+
+    let parsedInput;
+    try { parsedInput = parseJsonBytes(probeBytes); }
+    catch (error) {
+      return unavailable('KDNA_AUTHORED_INPUT_INVALID', error?.diagnostic ?? { field: '/', reason: 'not_json', expected: 'one UTF-8 JSON object' }, { human: humanOutput, commandName: 'lint', noWrap });
+    }
+    const checked = await validateWithCore(parsedInput);
+    if (checked.status !== 'valid') {
+      const errReport = {
+        format: 'kdna.lint/1',
+        status: 'errors',
+        target_kind: parsedInput?.format === DRAFT_FORMAT ? 'draft' : 'authored',
+        judgment_count: 0,
+        fail_on: failOn,
+        threshold_exceeded: true,
+        errors: checked.diagnostics ?? [],
+        system_warnings: { status: 'clean', warning_count: 0, warnings: [] },
+        craft_advisories: [],
+        ...(runClosure ? { closure: null } : {}),
+        ...(runStaleness ? { staleness: null } : {}),
+        action_authorized: false,
+      };
+      await emitResult(errReport, renderLintHuman);
+      return 1;
+    }
+    const unwrapped = parsedInput?.status === 'source_opened' && parsedInput?.edits ? parsedInput.edits : parsedInput;
+    const compiled = unwrapped?.format === DRAFT_FORMAT ? compileDraft(unwrapped) : unwrapped;
+    const sys = systemWarnings(compiled.payload);
+    const advisories = checked.advisories ?? [];
+    const closure = runClosure ? analyzeClosureCascades(compiled.payload) : null;
+    const staleness = runStaleness
+      ? scanStalenessSpans(unwrapped, { asOf, staleAfterDays, allowRead: true })
+      : null;
+    const exitCode = decideLintExit([], sys, closure, advisories);
+    const hasWarnings = sys.warning_count > 0 || advisories.length > 0 || (closure?.cascade_warnings?.length ?? 0) > 0;
+    const report = {
+      format: 'kdna.lint/1',
+      status: hasWarnings ? 'warnings' : 'clean',
+      target_kind: checked.input_kind ?? 'draft',
+      asset: {
+        asset_id: compiled.manifest?.asset_id ?? null,
+        asset_version: compiled.manifest?.version ?? null,
+      },
+      judgment_count: checked.judgment_count ?? 0,
+      fail_on: failOn,
+      threshold_exceeded: exitCode !== 0,
+      errors: [],
+      system_warnings: sys,
+      craft_advisories: advisories,
+      ...(runClosure ? { closure } : {}),
+      ...(runStaleness ? { staleness } : {}),
+      action_authorized: false,
+    };
+    await emitResult(report, renderLintHuman);
+    return exitCode;
+  }
+
   if (command === 'inspect' || command === 'validate') {
     const admission = await whole();
     if (admission.status !== 'accepted') { await emitResult(admission, result => renderRejectionHuman(command, result, { noWrap })); return 1; }
@@ -1696,7 +2002,11 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   const authority = createRetainedSectionReadAuthority(() => allow);
   const viewOption = options['--view'];
   if (viewOption !== undefined && !['body', 'full', 'raw'].includes(viewOption)) {
-    return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--view', value: viewOption, reason: 'invalid_view', hint: 'Allowed --view values: body, full, raw.' }, { human: humanOutput, commandName: 'read', noWrap });
+    const modeLike = ['catalog', 'overview', 'exact_selection', 'whole_asset', 'expand'].includes(viewOption);
+    const hint = modeLike
+      ? `Did you mean \`--mode ${viewOption}\`? Allowed --view values are: body, full, raw.`
+      : 'Allowed --view values: body, full, raw.';
+    return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--view', value: viewOption, reason: 'invalid_view', hint }, { human: humanOutput, commandName: 'read', noWrap });
   }
   const modelView = loadModelView();
   const view = viewOption ?? 'body';
@@ -2230,7 +2540,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             budgetStrategy: budgetStrategy === 'degrade' ? 'degrade' : 'reject',
             includeHandles,
           });
-          items.push({ file: slot.file, ...ov });
+          const observedDigest = slot.artifactDigest ?? artifactDigestOf(slot.view, res.raw);
+          if (observedDigest && !slot.artifactDigest) slot.artifactDigest = observedDigest;
+          items.push({ file: slot.file, ...(observedDigest ? { artifact_digest: observedDigest } : {}), ...ov });
         } catch (err) {
           anyFailed = true;
           items.push({ file: slot.file, ...buildProjectedBudgetRejection(err, budgetBytes, budgetStrategy, 'overview') });
@@ -2413,7 +2725,11 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             }
             const cleanReq = {
               ...req,
-              ...(useReqProjBudget ? { budget_bytes: Math.max(userReqBudget, RAW_PROJECTED_CEILING) } : {}),
+              request_id: typeof req.request_id === 'string' && req.request_id ? req.request_id : ('cli:' + randomUUID()),
+              tuple: req.tuple ?? binding.tuple,
+              budget_bytes: useReqProjBudget
+                ? Math.max(userReqBudget, RAW_PROJECTED_CEILING)
+                : (Number.isSafeInteger(req.budget_bytes) ? req.budget_bytes : (directives.compact && view === 'body' ? RAW_PROJECTED_CEILING : 1000000)),
               selection: req.selection !== undefined ? req.selection : (resolution.handle?.anchor?.selection ?? null),
               handle: resolution.handle,
             };
@@ -2422,12 +2738,13 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             delete cleanReq.asset_version;
             delete cleanReq.artifact_digest;
             const res = await runSlotRead(matchedSlot, cleanReq);
+            const effectiveTarget = directives.target ?? (directives.compact ? (resolution.handle?.target ?? undefined) : undefined);
             projectedBudgetExceeded = false;
             await present(res.result, res.raw, matchedSlot.view, {
               compact: directives.compact,
               budgetStrategy: directives.budgetStrategy,
-              includeHandles: directives.includeHandles,
-              target: directives.target ?? undefined,
+              includeHandles: directives.includeHandles ?? (effectiveTarget ? false : undefined),
+              target: effectiveTarget,
               outputBudgetLimit: useReqProjBudget ? userReqBudget : null,
             });
             code = Math.max(code, projectedBudgetExceeded ? Math.max(res.code, 1) : res.code);
@@ -2582,22 +2899,95 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       return code;
     }
 
-    const multiMode = options['--mode'] ?? 'catalog';
-    if (!['catalog', 'overview'].includes(multiMode)) {
-      return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--mode', value: multiMode, reason: 'multi_asset_oneshot_supports_catalog_only', hint: 'Use `--mode catalog` or `--mode overview` for one-shot multi-asset reads, or `--session` for multi-asset selection/expansion.' }, { human: humanOutput, commandName: 'read', noWrap });
+    if (options['--artifact-digest'] === undefined) {
+      if (options['--judgment-id'] !== undefined) {
+        return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--judgment-id', value: options['--judgment-id'], reason: 'multi_asset_selection_requires_artifact_digest', hint: 'Pass --artifact-digest <sha256:...> to select from one disambiguated asset in --assets, or use --session.' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      const multiMode = options['--mode'] ?? 'catalog';
+      if (!['catalog', 'overview'].includes(multiMode)) {
+        return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--mode', value: multiMode, reason: 'multi_asset_oneshot_supports_catalog_only', hint: 'Use `--mode catalog` or `--mode overview` for one-shot multi-asset reads, or pass `--artifact-digest <sha256:...>` / `--session` for selection and expansion.' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      const multiBudgetText = options['--budget'] ?? '1000000';
+      if (!/^(0|[1-9][0-9]*)$/.test(multiBudgetText) || !Number.isSafeInteger(Number(multiBudgetText))) {
+        return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--budget', value: multiBudgetText, reason: 'invalid_budget', hint: '--budget must be a non-negative integer byte count.' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      const slots = [];
+      for (const p of assetFiles) slots.push(await loadAssetSlot(p));
+      const batch = multiMode === 'overview'
+        ? await buildBatchOverview(slots, Number(multiBudgetText), defaultBudgetStrategy, true)
+        : await buildBatchCatalog(slots, Number(multiBudgetText));
+      if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap }) + '\n');
+      else await emit(batch.payload);
+      return batch.code;
     }
-    const multiBudgetText = options['--budget'] ?? '1000000';
-    if (!/^(0|[1-9][0-9]*)$/.test(multiBudgetText) || !Number.isSafeInteger(Number(multiBudgetText))) {
-      return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--budget', value: multiBudgetText, reason: 'invalid_budget', hint: '--budget must be a non-negative integer byte count.' }, { human: humanOutput, commandName: 'read', noWrap });
+  }
+
+  let activeReadFile = file;
+  if (options['--assets'] !== undefined && options['--artifact-digest'] !== undefined) {
+    const assetFiles = options['--assets'].split(',').map(p => p.trim());
+    const admittedCandidates = [];
+    let firstLoadError = null;
+    for (const candidatePath of assetFiles) {
+      const adm = await whole(candidatePath, 'whole_asset');
+      if (adm.status !== 'accepted') {
+        if (!firstLoadError) firstLoadError = adm;
+        continue;
+      }
+      const cView = adm.protectedAdmission ? adm.protectedAdmission.view : inspectWholeSectionSnapshot(adm.snapshot);
+      if (!cView) continue;
+      admittedCandidates.push({
+        file: candidatePath,
+        admission: adm,
+        view: cView,
+        artifactDigest: artifactDigestOf(cView),
+      });
     }
-    const slots = [];
-    for (const p of assetFiles) slots.push(await loadAssetSlot(p));
-    const batch = multiMode === 'overview'
-      ? await buildBatchOverview(slots, Number(multiBudgetText), defaultBudgetStrategy, true)
-      : await buildBatchCatalog(slots, Number(multiBudgetText));
-    if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap }) + '\n');
-    else await emit(batch.payload);
-    return batch.code;
+    const matching = admittedCandidates.filter(c => c.artifactDigest === options['--artifact-digest']);
+    if (matching.length === 0) {
+      if (admittedCandidates.length === 0 && firstLoadError) {
+        await emitResult(firstLoadError, renderReadHuman);
+        return 1;
+      }
+      await emitResult({
+        status: 'rejected',
+        code: 'KDNA_ASSET_ID_UNKNOWN',
+        requested_artifact_digest: options['--artifact-digest'],
+        available_artifact_digests: [...new Set(admittedCandidates.map(c => c.artifactDigest).filter(Boolean))],
+        action_authorized: false,
+      }, renderReadHuman);
+      return 1;
+    }
+    const chosen = matching[0];
+    if (options['--asset-id'] !== undefined && chosen.view?.asset?.asset_id !== options['--asset-id']) {
+      await emitResult({
+        status: 'rejected',
+        code: 'KDNA_ASSET_ID_UNKNOWN',
+        requested_asset_id: options['--asset-id'],
+        requested_artifact_digest: options['--artifact-digest'],
+        observed_asset_id: chosen.view?.asset?.asset_id ?? null,
+        action_authorized: false,
+      }, renderReadHuman);
+      return 1;
+    }
+    if (options['--asset-version'] !== undefined && chosen.view?.asset?.asset_version !== options['--asset-version']) {
+      await emitResult({
+        status: 'rejected',
+        code: 'KDNA_ASSET_ID_UNKNOWN',
+        requested_asset_version: options['--asset-version'],
+        requested_artifact_digest: options['--artifact-digest'],
+        observed_asset_version: chosen.view?.asset?.asset_version ?? null,
+        action_authorized: false,
+      }, renderReadHuman);
+      return 1;
+    }
+    activeReadFile = chosen.file;
+    if (chosen.admission.protectedAdmission) {
+      retainedProtected = chosen.admission.protectedAdmission;
+      retainedView = chosen.view;
+    } else {
+      retainedSnapshot = chosen.admission.snapshot;
+      retainedView = chosen.view;
+    }
   }
 
   const needSessionHandles = (options['--session'] === true || options['--expand-target'] !== undefined) && modelView && typeof modelView.collectExpansionHandles === 'function';
@@ -2623,17 +3013,31 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   // Loads and retains the admitted snapshot once; null means it is available,
   // anything else is the exit code of an already-emitted refusal.
   async function ensureRetained(sectionMode = 'whole_asset') {
-    if (retainedSnapshot || retainedProtected) return null;
-    const admission = await whole(file, sectionMode);
-    if (admission.status !== 'accepted') { await emitResult(admission, renderReadHuman); return 1; }
-    if (admission.protectedAdmission) {
-      retainedProtected = admission.protectedAdmission;
-      retainedView = admission.protectedAdmission.view;
-      return null;
+    if (!retainedSnapshot && !retainedProtected) {
+      const admission = await whole(activeReadFile, sectionMode);
+      if (admission.status !== 'accepted') { await emitResult(admission, renderReadHuman); return 1; }
+      if (admission.protectedAdmission) {
+        retainedProtected = admission.protectedAdmission;
+        retainedView = admission.protectedAdmission.view;
+      } else {
+        retainedSnapshot = admission.snapshot;
+        retainedView = inspectWholeSectionSnapshot(retainedSnapshot) ?? (sectionMode === 'catalog' ? inspectSectionSnapshot(retainedSnapshot) : null);
+        if (!retainedView) { await emitResult({ status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' }, renderReadHuman); return 1; }
+      }
     }
-    retainedSnapshot = admission.snapshot;
-    retainedView = inspectWholeSectionSnapshot(retainedSnapshot) ?? (sectionMode === 'catalog' ? inspectSectionSnapshot(retainedSnapshot) : null);
-    if (!retainedView) { await emitResult({ status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' }, renderReadHuman); return 1; }
+    if (options['--artifact-digest'] !== undefined) {
+      const observedDigest = artifactDigestOf(retainedView);
+      if (observedDigest !== options['--artifact-digest']) {
+        await emitResult({
+          status: 'rejected',
+          code: 'KDNA_ARTIFACT_DIGEST_MISMATCH',
+          expected_artifact_digest: options['--artifact-digest'],
+          observed_artifact_digest: observedDigest,
+          action_authorized: false,
+        }, renderReadHuman);
+        return 1;
+      }
+    }
     return null;
   }
   async function read(request, { outputBudgetLimit = null, presentOpts = null, silent = false } = {}) {
@@ -2797,6 +3201,8 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           code = Math.max(code, await runSingleOverview(request.budget_bytes, directives, rid));
           continue;
         }
+        let expandedByHandleId = false;
+        let resolvedHandleTarget = null;
         if (request.handle_id !== undefined) {
           // A compact id from a reduced body entry resolves to the exact handle
           // this session was issued. The resolution refuses what it cannot prove
@@ -2821,24 +3227,30 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
               })
             : { status: 'unavailable', code: 'READ_HANDLE_UNKNOWN', message: 'the id does not name an expansion handle this session was issued', guidance: { action: 'request a fresh read and use one of the handle ids that answer returned' } };
           if (resolution.status !== 'ready') { await emitResult(resolution, renderReadHuman); code = Math.max(code, 2); continue; }
+          expandedByHandleId = true;
+          resolvedHandleTarget = resolution.handle?.target ?? null;
           request = {
             ...request,
+            request_id: typeof request.request_id === 'string' && request.request_id ? request.request_id : ('cli:' + randomUUID()),
+            tuple: request.tuple ?? binding.tuple,
+            budget_bytes: Number.isSafeInteger(request.budget_bytes) ? request.budget_bytes : 1000000,
             selection: request.selection !== undefined ? request.selection : (resolution.handle?.anchor?.selection ?? null),
             handle: resolution.handle,
           };
           delete request.handle_id;
           delete request.artifact_digest;
         }
+        const effectiveTarget = directives.target ?? ((expandedByHandleId && directives.compact) ? (resolvedHandleTarget ?? undefined) : undefined);
         const userReqBudget = Number.isSafeInteger(request.budget_bytes) ? request.budget_bytes : null;
-        const useReqProjBudget = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || directives.target !== null) && view === 'body' && userReqBudget !== null && userReqBudget > 0;
+        const useReqProjBudget = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || effectiveTarget !== undefined) && view === 'body' && userReqBudget !== null && userReqBudget > 0;
         const effectiveReq = useReqProjBudget ? { ...request, budget_bytes: Math.max(userReqBudget, RAW_PROJECTED_CEILING) } : request;
         code = Math.max(code, await read(effectiveReq, {
           outputBudgetLimit: useReqProjBudget ? userReqBudget : null,
           presentOpts: {
             compact: directives.compact,
             budgetStrategy: directives.budgetStrategy,
-            includeHandles: directives.includeHandles,
-            target: directives.target ?? undefined,
+            includeHandles: directives.includeHandles ?? (effectiveTarget ? false : undefined),
+            target: effectiveTarget,
           },
         }));
       }

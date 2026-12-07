@@ -2,14 +2,14 @@
 
 ## Supported versions
 
-The current `@aikdna/kdna-cli` `0.47.x` line (`0.47.5`, `0.47.4`, `0.47.3`, `0.47.2`, `0.47.1`, `0.47.0`), `0.46.x` line (`0.46.0`), `0.45.x` line (`0.45.2`, `0.45.1`, `0.45.0`), `0.44.x` line (`0.44.0`), and `0.43.x` line (`0.43.5`) are supported; earlier
+The current `@aikdna/kdna-cli` `0.47.x` line (`0.47.6`, `0.47.5`, `0.47.4`, `0.47.3`, `0.47.2`, `0.47.1`, `0.47.0`), `0.46.x` line (`0.46.0`), `0.45.x` line (`0.45.2`, `0.45.1`, `0.45.0`), `0.44.x` line (`0.44.0`), and `0.43.x` line (`0.43.5`) are supported; earlier
 pre-`0.6.0` (`<= 0.36.1`) and `0.40.x`–`0.42.x` releases are unsupported.
 Reports should identify the exact package version or source commit affected.
 
 ## Current source boundary
 
-`@aikdna/kdna-cli@0.47.5` supports local offline `init`, `compile`,
-`validate-input`, `create`, `protect`, `unprotect`, `diff`, `review`, `convert`, `source-open`,
+`@aikdna/kdna-cli@0.47.6` supports local offline `init`, `compile`,
+`validate-input`, `lint`, `create`, `export-draft`, `draft-patch`, `protect`, `unprotect`, `diff`, `review`, `convert`, `source-open`,
 `source-pack`, `inspect`, `validate`, `read`, `doctor`, and `explain`, including a process-local
 retained Read session (`read --session`). It delegates native container
 production, admission, disclosure, migration, and Source operations to the exact
@@ -35,9 +35,10 @@ Passwords are read once per side per invocation from `--password-env <var>`,
 or an inherited file descriptor `--password-fd <fd>` (`>= 3`), never from command-line
 arguments, and secret buffers are zeroed when the invocation completes. Outer `kdna.json`
 manifest fields (`title`, `summary`, `creator`, `keywords`, `version`) remain unencrypted
-for file identification while `payload.kdnab` is AEAD-encrypted. Keep an unencrypted
-authoring draft or public `.kdna` copy (or use `kdna unprotect`) for future
-`source-open` / `source-pack` revisions, as Source operations accept public containers only.
+for file identification while `payload.kdnab` is AEAD-encrypted. `source-open` and
+`source-pack` support both public and password-protected `0.6.0` containers (preserving
+key-slot KDF parameters on repack and writing extracted `source-open` JSON and
+`export-draft` JSON with owner-only `0600` file permissions).
 
 Session input must be valid UTF-8, with at most 1 MiB per line. Expansion
 handles are valid only for their original process-local snapshot and issuing
@@ -49,8 +50,8 @@ local write completion; they do not prove remote consumption.
 `--allow-create` permits encoding the supplied authored JSON or compiled draft
 into a new file. `--allow-source` permits opening, migrating (`0.5.0` -> `0.6.0`
 via `convert`), or repacking the explicitly named public asset when paired with
-its exact SHA-256 (`--expected-a`). All file-writing routes (`init --output`,
-`compile --output`, `source-open --output`, `review --output`, `create`, `protect`, `unprotect`, `source-pack`, `convert`) refuse
+its exact SHA-256 (`--expected-a`, plus a password source when protected). All file-writing routes (`init --output`,
+`compile --output`, `source-open --output`, `export-draft --output`, `draft-patch --output`, `review --output`, `create`, `protect`, `unprotect`, `source-pack`, `convert`) refuse
 existing files and symlinks (`wx`). Source edits are complete Manifest and
 Payload replacements; original resource members are retained and reverified.
 These flags do not confer human confirmation or action authority.

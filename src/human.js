@@ -524,6 +524,42 @@ const ERROR_CODES = Object.freeze({
     summary: 'The requested expand target (`<kind>:<id>`) does not exist in this asset.',
     next: 'Run `kdna read <file> --mode overview --allow-read` to list available target kinds and IDs.',
   },
+  KDNA_ARTIFACT_DIGEST_MISMATCH: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'The admitted asset container SHA-256 digest does not match --artifact-digest.',
+    next: 'Run `kdna inspect <file>` (or `kdna read --assets ... --mode catalog --allow-read`) and pass the exact sha256:<64-hex> digest.',
+  },
+  KDNA_EXPORT_DRAFT_LOSSY: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'The 0.6.0 container uses full-IR features outside kdna.draft/1, so exporting a draft would be lossy.',
+    next: 'Use `kdna source-open` + `kdna source-pack` for lossless full-IR editing, or pass `--allow-lossy` to export a controlled draft projection.',
+  },
+  KDNA_DRAFT_PATCH_INVALID: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'The patch file passed to `kdna draft-patch` failed schema or reference validation.',
+    next: 'Inspect the reported patch diagnostic fields and compare against `kdna draft-patch --help`.',
+  },
+  KDNA_DRAFT_PATCH_GRAPH_COLLISION: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'Withdrawing, removing, or adding a judgment collided with active relationships, reading sections, or value_order.',
+    next: 'Supply explicit disposition flags (edge_disposition, section_disposition, value_order_disposition) or update relationships/sections/value_order in the patch.',
+  },
+  KDNA_DERIVATION_LICENSE_ND: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'An upstream asset or cited source declares a NoDerivatives (-ND) license prohibiting adaptation.',
+    next: 'Obtain explicit written authorization from the rights holder or remove the NoDerivatives material.',
+  },
+  KDNA_LINT_THRESHOLD_EXCEEDED: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: '`kdna lint` detected findings at or above the configured `--fail-on` severity threshold.',
+    next: 'Inspect the reported errors, system_warnings, or craft_advisories and resolve them (or adjust --fail-on).',
+  },
   KDNA_CLI_UNAVAILABLE: {
     category: 'cli',
     exit_code: 1,
@@ -541,7 +577,8 @@ const CONFLICT_REASON_NEXT_STEPS = Object.freeze({
   metadata_conflicts_with_password: '`--metadata` reads only the unencrypted outer manifest and takes no password source.',
   compact_conflicts_with_human_format: 'Use `--compact` for lean JSON output, OR `--format human` for human-readable text; do not combine both.',
   cannot_combine_section_and_judgment_id: 'Select either by --section or by --judgment-id, not both.',
-  cannot_combine_section_and_assets: '--section applies to a single asset; use --session with --assets.',
+  cannot_combine_section_and_assets: 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or use --session with --assets.',
+  cannot_combine_expand_target_and_assets: 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or use --session with --assets.',
   section_requires_exact_selection: 'Omit --mode or pass --mode exact_selection when using --section.',
   expand_target_conflicts_with_mode: 'Omit --mode (or pass --mode expand) when using --expand-target.',
   cannot_combine_expand_target_and_selection: 'Use either --expand-target or --judgment-id / --section, not both.',
@@ -1155,6 +1192,14 @@ function conditionStatement(cond, fallbackId = null) {
   return fallbackId;
 }
 
+const TRAILING_SENTENCE_PUNCT = new Set([...'。！？；，、.!?;,:']);
+function stripTrailingPunct(text) {
+  const trimmed = String(text ?? '').trim();
+  let end = trimmed.length;
+  while (end > 0 && TRAILING_SENTENCE_PUNCT.has(trimmed[end - 1])) end -= 1;
+  return trimmed.slice(0, end);
+}
+
 function exceptionParts(exc, conditionsById, isZh) {
   if (!isObject(exc)) return { stmt: String(exc ?? ''), when: null, effectText: null };
   const rawRefs = [];
@@ -1170,17 +1215,35 @@ function exceptionParts(exc, conditionsById, isZh) {
     const text = conditionStatement(cond, id);
     if (text) condTexts.push(text);
   }
-  const when = condTexts.length
+  const stmt = typeof exc.statement === 'string' && exc.statement.trim() ? exc.statement.trim() : null;
+  const whenRedundant = Boolean(
+    stmt
+    && condTexts.length > 0
+    && condTexts.every(ct => {
+      const core = stripTrailingPunct(ct);
+      return core.length > 0 && stmt.includes(core);
+    }),
+  );
+  const when = condTexts.length && !whenRedundant
     ? (isZh ? `触发条件：${condTexts.join('；')}` : `When: ${condTexts.join('; ')}`)
     : null;
   let effectText = null;
   if (isObject(exc.effect)) {
     if (exc.effect.kind === 'replace_limit' && typeof exc.effect.replacement?.statement === 'string') {
-      effectText = isZh
-        ? `替代限制：${exc.effect.replacement.statement}`
-        : `Replacement limit: ${exc.effect.replacement.statement}`;
+      const repCore = stripTrailingPunct(exc.effect.replacement.statement);
+      const repRedundant = Boolean(stmt && repCore.length > 0 && stmt.includes(repCore));
+      if (!repRedundant) {
+        effectText = isZh
+          ? `替代限制：${exc.effect.replacement.statement}`
+          : `Replacement limit: ${exc.effect.replacement.statement}`;
+      }
     } else if (exc.effect.kind === 'waive') {
-      effectText = isZh ? '效果：豁免原限制' : 'Effect: waive';
+      const waiveRedundant = Boolean(
+        stmt && (stmt.includes('豁免原边界限制') || stmt.includes('豁免原限制') || /\bwaive the stated boundary\b/i.test(stmt)),
+      );
+      if (!waiveRedundant) {
+        effectText = isZh ? '效果：豁免原限制' : 'Effect: waive';
+      }
     } else if (exc.effect.kind === 'suspend' || exc.effect.kind === 'exempt') {
       effectText = isZh ? '效果：暂缓/豁免原限制' : `Effect: ${exc.effect.kind}`;
     } else if (typeof exc.effect.statement === 'string') {
@@ -1189,7 +1252,6 @@ function exceptionParts(exc, conditionsById, isZh) {
       effectText = isZh ? `效果：${exc.effect.kind}` : `Effect: ${exc.effect.kind}`;
     }
   }
-  const stmt = typeof exc.statement === 'string' && exc.statement.trim() ? exc.statement.trim() : null;
   return { stmt, when, effectText };
 }
 
@@ -2661,9 +2723,80 @@ function renderReviewMarkdown(review) {
   return out.join('\n') + '\n';
 }
 
+function renderLint(report, options = {}) {
+  if (!isObject(report) || report.format !== 'kdna.lint/1') return renderRejection('lint', report, options).trimEnd();
+  const wrapOpts = { noWrap: options?.noWrap === true };
+  const lines = [];
+  const targetLabel = `${report.target_kind ?? 'asset'}${report.asset?.asset_id ? ` (${report.asset.asset_id}@${report.asset.asset_version ?? '?'})` : ''}`;
+  lines.push(`KDNA Lint [${report.status.toUpperCase()}] — ${targetLabel} (${pluralJudgments(report.judgment_count ?? 0)})`);
+  if (Array.isArray(report.errors) && report.errors.length > 0) {
+    lines.push(`  Tier A · Errors (${report.errors.length}):`);
+    for (const err of report.errors) {
+      lines.push(wrap(`- [${err.code ?? 'error'}] ${err.field || '/'}: ${err.message ?? ''}`, '    ', WIDTH, wrapOpts));
+      if (err.hint) lines.push(wrap(`Hint: ${err.hint}`, '      ', WIDTH, wrapOpts));
+    }
+  }
+  const sysList = report.system_warnings?.warnings ?? [];
+  lines.push(`  Tier B · System Warnings (${sysList.length}):${sysList.length === 0 ? ' clean' : ''}`);
+  for (const w of sysList) {
+    lines.push(wrap(`- [${w.code}] ${w.message}`, '    ', WIDTH, wrapOpts));
+  }
+  const advList = Array.isArray(report.craft_advisories) ? report.craft_advisories : [];
+  lines.push(`  Tier B · Craft Advisories (${advList.length}):${advList.length === 0 ? ' clean' : ''}`);
+  for (const a of advList) {
+    lines.push(wrap(`- [${a.code}] ${a.path}: ${a.message ?? 'craft advisory'}`, '    ', WIDTH, wrapOpts));
+  }
+  if (isObject(report.closure)) {
+    const c = report.closure;
+    lines.push(`  Tier B · Mandatory Closure: max ${c.max_closure_judgment_count}/${c.total_judgments} judgments (${Math.round((c.max_catalog_ratio ?? 0) * 100)}%), max hops ${c.max_brake_hops}, max compact floor ~${c.max_estimated_floor_bytes} B (${c.status})`);
+    for (const cw of c.cascade_warnings ?? []) {
+      lines.push(wrap(`- [${cw.code}] ${cw.message}`, '    ', WIDTH, wrapOpts));
+    }
+  }
+  if (isObject(report.staleness)) {
+    const st = report.staleness;
+    lines.push(`  Tier C · Staleness Spans (as of ${st.as_of}, >=${st.stale_after_days}d): ${st.signal_count} signal(s)`);
+    for (const sig of st.signals ?? []) {
+      const spanInfo = Array.isArray(sig.span) ? ` [${sig.span[0]}..${sig.span[1]}]` : (sig.age_days !== undefined ? ` (${sig.age_days}d)` : '');
+      lines.push(wrap(`- [${sig.code}] ${sig.field}${spanInfo}${sig.matched_token ? ` -> "${sig.matched_token}"` : ''}`, '    ', WIDTH, wrapOpts));
+    }
+  }
+  return lines.join('\n');
+}
+
+function renderExportDraft(result, options = {}) {
+  if (!isObject(result) || result.status !== 'saved') return renderRejection('export-draft', result, options).trimEnd();
+  const lines = [
+    `Exported kdna.draft/1 (${pluralJudgments(result.judgment_count ?? 0)}, lossy=${Boolean(result.lossy)}, mode=0600) -> ${result.output?.file ?? '?'}`,
+  ];
+  if (Array.isArray(result.unrepresentable_features) && result.unrepresentable_features.length > 0) {
+    lines.push(`  Lossy features omitted/projected (${result.unrepresentable_features.length}):`);
+    for (const u of result.unrepresentable_features) {
+      lines.push(wrap(`- [${u.feature}] ${u.field}: ${u.detail}`, '    ', WIDTH, { noWrap: options?.noWrap === true }));
+    }
+  }
+  return lines.join('\n');
+}
+
+function renderDraftPatch(result, options = {}) {
+  if (!isObject(result) || result.status !== 'saved') return renderRejection('draft-patch', result, options).trimEnd();
+  const changed = Array.isArray(result.changed_judgment_ids) ? result.changed_judgment_ids : [];
+  const downstream = Array.isArray(result.affected_by_change?.direct_downstream) ? result.affected_by_change.direct_downstream : [];
+  const lines = [
+    `Patched kdna.draft/1 (${pluralJudgments(result.judgment_count ?? 0)}, changed=${changed.length}, downstream_affected=${downstream.length}) -> ${result.output?.file ?? '?'}`,
+  ];
+  for (const d of downstream) {
+    lines.push(`  - downstream ${d.judgment_id} via ${(d.via ?? []).map(v => v.kind).join(', ')}`);
+  }
+  return lines.join('\n');
+}
+
 function renderProtectHuman(result, options) { return safe(r => renderProtect(r, options), result, 'protect'); }
 function renderUnprotectHuman(result, options) { return safe(r => renderUnprotect(r, options), result, 'unprotect'); }
 function renderReviewHuman(review) { return safe(renderReviewMarkdown, review, 'review'); }
+function renderLintHuman(report, options) { return safe(r => renderLint(r, options), report, 'lint'); }
+function renderExportDraftHuman(result, options) { return safe(r => renderExportDraft(r, options), result, 'export-draft'); }
+function renderDraftPatchHuman(result, options) { return safe(r => renderDraftPatch(r, options), result, 'draft-patch'); }
 
 module.exports = {
   wrap,
@@ -2683,6 +2816,9 @@ module.exports = {
   renderCompileHuman,
   renderDoctorHuman,
   renderExplainHuman,
+  renderLintHuman,
+  renderExportDraftHuman,
+  renderDraftPatchHuman,
   compactReadResult,
   buildReviewDocument,
   renderReviewMarkdown,

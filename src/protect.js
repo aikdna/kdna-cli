@@ -342,6 +342,204 @@ async function unprotectAsset(protectedBytes, passwordBytes, { expectedA, now, s
   } catch { return failure('KDNA_UNPROTECT_UNAVAILABLE'); }
 }
 
+function readEnvelopeSlotDescriptor(protectedBytes, slotIndex = 0) {
+  try {
+    const zip = zipEntries(protectedBytes);
+    const raw = zip ? entryBytes(zip, 'payload.kdnab') : null;
+    if (!raw || raw.length === 0) return { slot: 'primary', kdf_profile: 'scrypt-sha256' };
+    const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let offset = 0, count = 0;
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const decode = (depth) => {
+      if (++count > 50000 || depth > 12 || offset >= bytes.length) throw new Error('cbor');
+      const first = bytes[offset++], major = first >> 5, add = first & 31;
+      if (![0, 3, 4, 5].includes(major) || add > 27) throw new Error('cbor');
+      let n = add;
+      if (add >= 24) {
+        const w = 2 ** (add - 24);
+        if (offset + w > bytes.length) throw new Error('cbor');
+        n = w === 8 ? Number(view.getBigUint64(offset, false)) : w === 4 ? view.getUint32(offset, false) : w === 2 ? view.getUint16(offset, false) : bytes[offset];
+        offset += w;
+      }
+      if (major === 0) return n;
+      if (major === 3) {
+        const s = decoder.decode(bytes.subarray(offset, offset + n));
+        offset += n;
+        return s;
+      }
+      if (major === 4) return Array.from({ length: n }, () => decode(depth + 1));
+      const obj = {};
+      for (let i = 0; i < n; i++) {
+        const k = decode(depth + 1);
+        obj[k] = decode(depth + 1);
+      }
+      return obj;
+    };
+    const env = decode(0);
+    const entry = Array.isArray(env?.key_slots) ? env.key_slots[slotIndex] : null;
+    if (entry && typeof entry.slot === 'string' && ['scrypt-sha256', 'argon2id'].includes(entry.kdf_profile)) {
+      return { slot: entry.slot, kdf_profile: entry.kdf_profile };
+    }
+  } catch { /* default below */ }
+  return { slot: 'primary', kdf_profile: 'scrypt-sha256' };
+}
+
+async function openProtectedSource(protectedBytes, passwordBytes, { expectedA, now, slotIndex = 0 } = {}) {
+  const clock = now || Date.now;
+  try {
+    if (!(protectedBytes instanceof Uint8Array) || !(passwordBytes instanceof Uint8Array) || passwordBytes.length === 0) {
+      return failure('KDNA_PROTECTED_INPUT_INVALID');
+    }
+    if (!isProtectedBytes(protectedBytes)) return failure('KDNA_NOT_PROTECTED');
+    const source = getSource();
+    const A = expectedA || digestOf(protectedBytes);
+    const authority = source.createNativeSourceOperationAuthority(() => true);
+    const openReq = source.admitSourceOperationRequest({
+      request_id: 'cli:' + randomUUID(),
+      tuple: binding.tuple,
+      operation: 'open_protected_source',
+      expected_A: A,
+      timeout_ms: 60000,
+      signature_policy: NO_SIGNATURE,
+    });
+    if (openReq.status !== 'admitted_request') return openReq;
+    const contextId = 'ctx:' + randomUUID(), epoch = 'process:' + process.pid;
+    let unlocked = null, expiresAt = null, lastMs = 0;
+    const host = source.createTrustedProtectedSectionSourceHost({
+      observe() {
+        const at = Math.max(clock(), lastMs);
+        lastMs = at;
+        if (expiresAt === null) expiresAt = at + 60000;
+        return {
+          context_id: contextId,
+          epoch,
+          asset_digest: A,
+          permission: 'allowed',
+          scope: 'complete_source',
+          current_ms: at,
+          expires_at_ms: expiresAt,
+          revoked: false,
+        };
+      },
+      async deliver(bundle) {
+        unlocked = bundle;
+        return true;
+      },
+    });
+    const opened = await source.withProtectedSectionSourceNode(
+      protectedBytes,
+      openReq.request,
+      authority,
+      { credential: { kind: 'password', password: new Uint8Array(passwordBytes), slotIndex }, signaturePolicy: NO_SIGNATURE },
+      { kind: 'local', clock },
+      host,
+    );
+    if (opened.status !== 'source_delivered' || !unlocked) return opened;
+    return { status: 'source_opened', source: unlocked, receipt: opened.receipt, source_identity: opened.source_identity };
+  } catch {
+    return failure('KDNA_PROTECTED_UNAVAILABLE');
+  }
+}
+
+async function packProtectedSource(protectedBytes, passwordBytes, editsInput, { expectedA, now, slotIndex = 0, prepareEdits = null } = {}) {
+  const clock = now || Date.now;
+  try {
+    if (!(protectedBytes instanceof Uint8Array) || !(passwordBytes instanceof Uint8Array) || passwordBytes.length === 0) {
+      return failure('KDNA_PROTECTED_INPUT_INVALID');
+    }
+    if (!isProtectedBytes(protectedBytes)) return failure('KDNA_NOT_PROTECTED');
+    const source = getSource();
+    const A = expectedA || digestOf(protectedBytes);
+    const authority = source.createNativeSourceOperationAuthority(() => true);
+    const openReq = source.admitSourceOperationRequest({
+      request_id: 'cli:' + randomUUID(),
+      tuple: binding.tuple,
+      operation: 'open_protected_source',
+      expected_A: A,
+      timeout_ms: 60000,
+      signature_policy: NO_SIGNATURE,
+    });
+    if (openReq.status !== 'admitted_request') return openReq;
+    const slotDesc = readEnvelopeSlotDescriptor(protectedBytes, slotIndex);
+    const contextId = 'ctx:' + randomUUID(), epoch = 'process:' + process.pid;
+    let expiresAt = null, lastMs = 0, revisionOutcome = null, originalPayload = null, preparedMeta = null;
+    const host = source.createTrustedProtectedSectionSourceHost({
+      observe() {
+        const at = Math.max(clock(), lastMs);
+        lastMs = at;
+        if (expiresAt === null) expiresAt = at + 60000;
+        return {
+          context_id: contextId,
+          epoch,
+          asset_digest: A,
+          permission: 'allowed',
+          scope: 'complete_source',
+          current_ms: at,
+          expires_at_ms: expiresAt,
+          revoked: false,
+        };
+      },
+      async deliver(bundle, _token, revisionContext) {
+        originalPayload = structuredClone(bundle.payload);
+        let effectiveEdits = structuredClone(editsInput);
+        // Preserve protected manifest wrapper keys if the caller edited a subset or left them intact.
+        if (effectiveEdits?.manifest && bundle?.manifest) {
+          for (const k of ['format_version', 'payload', 'representation_profile', 'encryption', 'entitlement', 'access', 'runtime']) {
+            if (!Object.hasOwn(effectiveEdits.manifest, k) && Object.hasOwn(bundle.manifest, k)) {
+              effectiveEdits.manifest[k] = structuredClone(bundle.manifest[k]);
+            }
+          }
+        }
+        if (typeof prepareEdits === 'function') {
+          preparedMeta = prepareEdits(originalPayload, effectiveEdits, bundle);
+          if (preparedMeta?.edits) effectiveEdits = preparedMeta.edits;
+        }
+        const hasChecksums = Boolean(
+          (Array.isArray(bundle.original_inventory) && bundle.original_inventory.some(r => r?.name === 'checksums.json'))
+          || (Array.isArray(bundle.original_members) && bundle.original_members.some(r => r?.name === 'checksums.json')),
+        );
+        const policy = {
+          kind: 'password',
+          asset_uid: (effectiveEdits?.manifest ?? bundle.manifest).asset_uid,
+          entitlement: { profile: 'password', offline: true },
+          slots: [slotDesc],
+          checksums: hasChecksums,
+          signature: 'none',
+        };
+        revisionOutcome = await source.produceProtectedSectionSourceRevision(
+          revisionContext,
+          effectiveEdits,
+          policy,
+          () => ({ passwords: [{ slot: slotDesc.slot, password: new Uint8Array(passwordBytes) }] }),
+        );
+        return true;
+      },
+    });
+    const opened = await source.withProtectedSectionSourceNode(
+      protectedBytes,
+      openReq.request,
+      authority,
+      { credential: { kind: 'password', password: new Uint8Array(passwordBytes), slotIndex }, signaturePolicy: NO_SIGNATURE },
+      { kind: 'local', clock },
+      host,
+    );
+    if (opened.status !== 'source_delivered') return opened;
+    if (!revisionOutcome || revisionOutcome.status !== 'revision_produced') {
+      return revisionOutcome ?? failure('KDNA_PROTECTED_REVISION_FAILED');
+    }
+    return {
+      status: 'produced',
+      bytes: revisionOutcome.bytes,
+      evidence: revisionOutcome.evidence,
+      original_payload: originalPayload,
+      prepared_meta: preparedMeta,
+    };
+  } catch {
+    return failure('KDNA_PROTECTED_UNAVAILABLE');
+  }
+}
+
 // ---- admit + read ------------------------------------------------------------------
 function wholeRequest() {
   return getSections().admitProtectedPayloadRequest({ request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: 1048576, mode: 'whole_asset', selection: null, handle: null });
@@ -418,6 +616,8 @@ async function readProtected(admitted, request = {}) {
 module.exports = {
   protectAsset,
   unprotectAsset,
+  openProtectedSource,
+  packProtectedSource,
   admitProtectedWithPassword,
   readProtected,
   isProtectedBytes,

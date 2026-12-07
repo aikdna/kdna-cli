@@ -1,6 +1,6 @@
 # Exact stable CLI publication
 
-The stable candidate is `@aikdna/kdna-cli@0.47.5`, Git tag `0.47.5`,
+The stable candidate is `@aikdna/kdna-cli@0.47.6`, Git tag `0.47.6`,
 repository `aikdna/kdna-cli` and npm dist-tag `latest`. Until `1.0` ABI
 stabilization, `@aikdna/kdna-core`, `@aikdna/kdna-read`, and `@aikdna/kdna-cli`
 use **3-package exact-pin atomic lockstep releases**; this channel binds exact
@@ -34,7 +34,7 @@ The workflow verifies the publicly released Core and Read companions before
 publication. Duplicate version handling compares exact registry metadata and
 archive identity; missing bytes or a conflict fail closed. Publication rebinds
 the retained artifact immediately before the audited publisher receives it.
-The job may move `latest` to `0.47.5` and must preserve the complete
+The job may move `latest` to `0.47.6` and must preserve the complete
 pre-publication map of the other dist-tags. Final verification downloads the
 published bytes again and creates a fresh public-registry consumer. A local
 candidate or successful upload without this acquisition check is not a completed

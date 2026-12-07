@@ -763,12 +763,12 @@ function rewriteStoredZipEntry(zipBytes, entryName, replacementBytes) {
 test('bundled Core 0.37.15 + Read 0.13.9 live contracts: catalog_overview, deferred_summary, preserved closure constraints, doctor tuple, and pre-schema LOADER_VERSION_UNSUPPORTED', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-live-contracts-'));
   try {
-    // 1. Doctor reports exact 0.47.5 / 0.37.15 / 0.13.9 tuple as ok
+    // 1. Doctor reports exact 0.47.6 / 0.37.15 / 0.13.9 tuple as ok
     const docRes = runCli(['doctor']);
     assert.equal(docRes.status, 0, docRes.stdout + docRes.stderr);
     const doc = JSON.parse(docRes.stdout);
     assert.equal(doc.status, 'ok');
-    assert.equal(doc.packages.cli.version, '0.47.5');
+    assert.equal(doc.packages.cli.version, '0.47.6');
     assert.equal(doc.packages.core.version, '0.37.15');
     assert.equal(doc.packages.read.version, '0.13.9');
 
@@ -916,7 +916,14 @@ test('KDNA_ARGUMENT_CONFLICT renders conflict-specific Next: remediation across 
       reason: 'cannot_combine_section_and_assets',
       command: 'read',
       args: ['read', '--assets', 'a.kdna,b.kdna', '--section', 'sec:1', '--allow-read', '--format', 'human'],
-      expectNext: /--section applies to a single asset; use --session with --assets\./,
+      expectNext: /Pass --artifact-digest <sha256:\.\.\.> to target one asset in --assets, or use --session with --assets\./,
+      allowCompact: false,
+    },
+    {
+      reason: 'cannot_combine_expand_target_and_assets',
+      command: 'read',
+      args: ['read', '--assets', 'a.kdna,b.kdna', '--expand-target', 'example:ex-1', '--allow-read', '--format', 'human'],
+      expectNext: /Pass --artifact-digest <sha256:\.\.\.> to target one asset in --assets, or use --session with --assets\./,
       allowCompact: false,
     },
     {
@@ -984,6 +991,7 @@ test('release hygiene: changelog completeness gate passes on live repo and block
   assert.ok(live.documented.has('0.47.2'));
   assert.ok(live.documented.has('0.47.4'));
   assert.ok(live.documented.has('0.47.5'));
+  assert.ok(live.documented.has('0.47.6'));
 
   // Negative control: undocumented tag fails
   const missing = checkChangelog({ root: repoRoot, tags: ['0.46.0', '0.99.0'] });

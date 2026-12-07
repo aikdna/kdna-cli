@@ -55,6 +55,7 @@ const SOURCE_FILES = Object.freeze([
   'src/authored-input.js',
   'src/source-input.js',
   'src/draft.js',
+  'src/lint-core.js',
   'src/protect.js',
   'src/diff.js',
   'src/human.js',
