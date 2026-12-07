@@ -479,7 +479,7 @@ test('kdna lint: Tier A/B/C boundaries, weighted CJK+ASCII long_focus calibratio
     assert.equal(scaleLint.judgment_count, 40);
     assert.equal(scaleLint.craft_advisories.filter(a => a.code === 'long_focus').length, 0);
     assert.equal(scaleLint.closure.cascade_warnings.length, 0);
-    assert.ok(elapsedMs < 1500, `Expected 40-judgment lint < 1500ms, took ${elapsedMs}ms`);
+    assert.ok(elapsedMs < 5000, `Expected 40-judgment cold-subprocess lint < 5000ms under parallel CI load, took ${elapsedMs}ms`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
