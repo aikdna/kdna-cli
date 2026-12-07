@@ -7,8 +7,8 @@ const pkg = require('../package.json');
 const allow = require('../release-surface/npm-file-allowlist.json').files;
 assert.deepEqual([...pkg.files, 'package.json'].sort(), [...allow].sort());
 assert.notEqual(pkg.private, true, 'stable artifact path: package must not be private');
-assert.deepEqual(pkg.dependencies, {'@aikdna/kdna-core':'0.37.15','@aikdna/kdna-read':'0.13.9'});
-assert.deepEqual(pkg.exports, {'.':'./src/public-cli.js','./draft':'./src/draft.js','./diff':'./src/diff.js','./lint-core':'./src/lint-core.js','./package.json':'./package.json'});
+assert.deepEqual(pkg.dependencies, {'@aikdna/kdna-core':'0.37.16','@aikdna/kdna-read':'0.13.10'});
+assert.deepEqual(pkg.exports, {'.':'./src/public-cli.js','./draft':'./src/draft.js','./diff':'./src/diff.js','./lint-core':'./src/lint-core.js','./sidecars':'./src/sidecars.js','./package.json':'./package.json'});
 const sourceFiles = [];
 for (const entry of fs.readdirSync(path.join(root, 'src'), { withFileTypes: true })) {
   if (entry.isDirectory()) {
@@ -20,7 +20,7 @@ for (const entry of fs.readdirSync(path.join(root, 'src'), { withFileTypes: true
     sourceFiles.push(entry.name);
   }
 }
-assert.deepEqual(sourceFiles.sort(), ['authored-input.js', 'cli.js', 'diff.js', 'draft.js', 'human.js', 'lint-core.js', 'protect.js', 'public-cli.js', 'source-input.js']);
+assert.deepEqual(sourceFiles.sort(), ['activate.js', 'authored-input.js', 'cli.js', 'diff.js', 'draft.js', 'human.js', 'lint-core.js', 'protect.js', 'public-cli.js', 'sidecars.js', 'source-input.js']);
 if (process.argv[2]) {
   const packed = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
   assert.equal(packed.length, 1);

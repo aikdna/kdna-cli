@@ -39,11 +39,12 @@ test('pure-JS subpath exports (@aikdna/kdna-cli/draft, /diff, /lint-core) have z
     './draft': './src/draft.js',
     './diff': './src/diff.js',
     './lint-core': './src/lint-core.js',
+    './sidecars': './src/sidecars.js',
     './package.json': './package.json',
   });
 
   // Verify static source of pure modules contains zero forbidden Node host builtins
-  for (const rel of ['src/draft.js', 'src/diff.js', 'src/lint-core.js', 'src/human.js']) {
+  for (const rel of ['src/draft.js', 'src/diff.js', 'src/lint-core.js', 'src/sidecars.js', 'src/human.js']) {
     const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
     assert.doesNotMatch(src, /require\(['"](?:node:)?(?:fs|os|child_process|path|net|tls|http|https)['"]\)/, `${rel} must remain free of Node host IO builtins`);
     assert.doesNotMatch(src, /from\s+['"](?:node:)?(?:fs|os|child_process|path)['"]/, `${rel} must remain free of Node host ESM imports`);

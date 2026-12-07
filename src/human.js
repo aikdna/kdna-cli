@@ -560,6 +560,60 @@ const ERROR_CODES = Object.freeze({
     summary: '`kdna lint` detected findings at or above the configured `--fail-on` severity threshold.',
     next: 'Inspect the reported errors, system_warnings, or craft_advisories and resolve them (or adjust --fail-on).',
   },
+  KDNA_ACTIVATE_EXPECT_MISMATCH: {
+    category: 'source',
+    exit_code: 1,
+    summary: 'Live `--target` SHA-256 (`A`) differed from `--expect-a` before activation.',
+    next: 'Re-inspect the live `--target` asset (`kdna inspect <target>`) and retry with the observed `--expect-a` digest.',
+  },
+  KDNA_ACTIVATE_LOCKED: {
+    category: 'source',
+    exit_code: 1,
+    summary: 'Another `kdna activate` process holds the exclusive `<target>.lock` lockfile.',
+    next: 'Wait for the concurrent activation to complete, or remove a stale `<target>.lock` after verifying no process is running.',
+  },
+  KDNA_ACTIVATE_LINEAGE_MISMATCH: {
+    category: 'source',
+    exit_code: 1,
+    summary: 'Candidate `.kdna` `asset_uid` (or `asset_id`) does not match the existing `--target` asset lineage.',
+    next: 'Ensure the candidate work preserves the target `asset_uid` in `kdna.draft/1` (`asset.asset_uid`), or activate to a new target path.',
+  },
+  KDNA_ACTIVATE_VERSION_NOT_MONOTONIC: {
+    category: 'source',
+    exit_code: 1,
+    summary: 'Candidate version is not strictly greater than the live `--target` version.',
+    next: 'Bump `asset.version` above the live target version, pass `--allow-same-version`, or use `kdna activate --restore` for rollbacks.',
+  },
+  KDNA_ACTIVATE_ARCHIVE_CONFLICT: {
+    category: 'source',
+    exit_code: 1,
+    summary: 'Archive destination already exists with different bytes or as a non-regular file.',
+    next: 'Pass a clean `--archive-dir` directory and inspect existing archived `.kdna` backups.',
+  },
+  KDNA_ACTIVATE_SYMLINK_REFUSED: {
+    category: 'source',
+    exit_code: 1,
+    summary: '`kdna activate` refused a symbolic link on `--target`, its parent directory, or `--archive-dir`.',
+    next: 'Pass canonical real file and directory paths without symbolic links.',
+  },
+  KDNA_ATTRIBUTION_INVALID: {
+    category: 'sidecar',
+    exit_code: 1,
+    summary: '`kdna.attribution/1.0.0` sidecar failed closed-schema, loaded-ID subset, cross-asset digest disambiguation, or `T_read` receipt parity checks.',
+    next: 'Ensure every cited `judgment_id` belongs to `binding.loaded_judgment_ids` with unambiguous `artifact_digest` and matching `T_read` receipt.',
+  },
+  KDNA_PROPOSAL_INVALID: {
+    category: 'sidecar',
+    exit_code: 1,
+    summary: '`kdna.proposal/1.0.0` envelope failed `RFC-0023` Track A governance, provenance (`agent_suggested`), or closed-schema checks.',
+    next: 'Ensure `provenance.source_label` is `"agent_suggested"`, `auto_apply_allowed` is `false`, `confirmation_record` is absent, and `1..32` valid operations are supplied.',
+  },
+  KDNA_PROPOSAL_ASSET_MISMATCH: {
+    category: 'sidecar',
+    exit_code: 1,
+    summary: '`kdna.proposal/1.0.0` `base_asset` does not match the target `kdna.draft/1` asset identity (`asset_id` / `asset_uid`).',
+    next: 'Apply the proposal only to a draft matching `base_asset.asset_id` and `base_asset.asset_uid`.',
+  },
   KDNA_CLI_UNAVAILABLE: {
     category: 'cli',
     exit_code: 1,
@@ -582,6 +636,8 @@ const CONFLICT_REASON_NEXT_STEPS = Object.freeze({
   section_requires_exact_selection: 'Omit --mode or pass --mode exact_selection when using --section.',
   expand_target_conflicts_with_mode: 'Omit --mode (or pass --mode expand) when using --expand-target.',
   cannot_combine_expand_target_and_selection: 'Use either --expand-target or --judgment-id / --section, not both.',
+  cannot_combine_positional_file_and_restore: 'Pass either a positional <candidate.kdna> or --restore <archived.kdna>, not both.',
+  incoming_equals_target: 'Candidate/restore path and --target path must name two distinct files.',
   session_owns_stdin: 'Use --password-env, --password-file, or --password-fd with --session.',
 });
 
@@ -1858,6 +1914,19 @@ function renderRead(result, options = {}) {
         }
       }
       out.push(...renderRelationshipsBlock(c.relationships, wrapOpts));
+      const folded = Array.isArray(c.folded_transitive_judgments) ? c.folded_transitive_judgments : [];
+      if (folded.length > 0) {
+        const header = assetUseEnglish
+          ? `Folded transitive judgments (${folded.length}; expand with --expand-target judgment:<id>):`
+          : `已折叠远跳关联判断（${folded.length} 条；可用 --expand-target judgment:<id> 展开）：`;
+        out.push('', header);
+        for (const fj of folded) {
+          const hopPart = Number.isInteger(fj.hop) ? (assetUseEnglish ? `hop ${fj.hop}` : `${fj.hop} 跳`) : '';
+          const handlePart = fj.handle_id ? ` [handle: ${fj.handle_id}]` : '';
+          const focusPart = fj.focus ? ` — ${fj.focus}` : '';
+          out.push(wrap(`- [${fj.id}]${hopPart ? ` (${hopPart})` : ''}${focusPart}${handlePart}`, '  ', WIDTH, wrapOpts));
+        }
+      }
     }
     if (isObject(c.expanded_target)) {
       out.push(`Expanded target: ${c.expanded_target.kind}:${c.expanded_target.id}`);
@@ -2782,13 +2851,81 @@ function renderDraftPatch(result, options = {}) {
   if (!isObject(result) || result.status !== 'saved') return renderRejection('draft-patch', result, options).trimEnd();
   const changed = Array.isArray(result.changed_judgment_ids) ? result.changed_judgment_ids : [];
   const downstream = Array.isArray(result.affected_by_change?.direct_downstream) ? result.affected_by_change.direct_downstream : [];
+  const propTag = result.applied_proposal_id ? `, proposal=${result.applied_proposal_id}` : '';
   const lines = [
-    `Patched kdna.draft/1 (${pluralJudgments(result.judgment_count ?? 0)}, changed=${changed.length}, downstream_affected=${downstream.length}) -> ${result.output?.file ?? '?'}`,
+    `Patched kdna.draft/1 (${pluralJudgments(result.judgment_count ?? 0)}, changed=${changed.length}, downstream_affected=${downstream.length}${propTag}) -> ${result.output?.file ?? '?'}`,
   ];
   for (const d of downstream) {
     lines.push(`  - downstream ${d.judgment_id} via ${(d.via ?? []).map(v => v.kind).join(', ')}`);
   }
   return lines.join('\n');
+}
+
+function renderActivate(result, options = {}) {
+  if (!isObject(result) || (result.status !== 'activated' && result.status !== 'restored')) {
+    return renderRejection('activate', result, options).trimEnd();
+  }
+  const verb = result.status === 'restored' ? 'Restored' : 'Activated';
+  const t = result.target ?? {};
+  const lines = [
+    `${verb} ${t.asset_id ?? '?'}@${t.asset_version ?? '?'} (${t.artifact_digest ?? '?'}) -> ${t.file ?? '?'}`,
+  ];
+  if (result.previous) {
+    lines.push(`  Previous: ${result.previous.asset_version ?? '?'} (${result.previous.artifact_digest ?? '?'}) archived (mode ${result.previous.archive_mode ?? '0400'}) -> ${result.previous.archived_to}`);
+  }
+  if (result.diff_summary) {
+    const ds = result.diff_summary;
+    lines.push(`  Diff summary: +${ds.added_judgments ?? 0} / -${ds.removed_judgments ?? 0} / ~${ds.modified_judgments ?? 0} judgments`);
+  }
+  const warnCount = result.system_warnings?.warning_count ?? 0;
+  if (warnCount > 0) {
+    lines.push(`  System warnings: ${warnCount}`);
+  }
+  return lines.join('\n');
+}
+
+function renderAttributionCheck(result, options = {}) {
+  if (!isObject(result)) return renderRejection('attribution-check', result, options).trimEnd();
+  const wrapOpts = { noWrap: options?.noWrap === true };
+  if (result.status !== 'valid') {
+    const lines = [
+      `Attribution check: INVALID (${result.schema ?? 'kdna.attribution/1.0.0'}${result.trace_id ? `, trace=${result.trace_id}` : ''})`,
+    ];
+    for (const d of result.diagnostics ?? []) {
+      lines.push(wrap(`- [${d.code}] ${d.field || '/'}: ${d.message}`, '  ', WIDTH, wrapOpts));
+    }
+    return lines.join('\n');
+  }
+  return [
+    `Attribution check: VALID (${result.schema}, trace=${result.trace_id}, claim_basis=${result.claim_basis}, bindings=${result.binding_count}, events=${result.event_count}, actionable=${result.actionable_event_count}, receipt_verified=${Boolean(result.receipt_verified)})`,
+  ].join('\n');
+}
+
+function renderProposalCheck(result, options = {}) {
+  if (!isObject(result)) return renderRejection('proposal-check', result, options).trimEnd();
+  const wrapOpts = { noWrap: options?.noWrap === true };
+  if (result.status !== 'valid') {
+    const lines = [
+      `Proposal check: INVALID (${result.schema ?? 'kdna.proposal/1.0.0'}${result.proposal_id ? `, id=${result.proposal_id}` : ''})`,
+    ];
+    for (const d of result.diagnostics ?? []) {
+      lines.push(wrap(`- [${d.code}] ${d.field || '/'}: ${d.message}`, '  ', WIDTH, wrapOpts));
+    }
+    return lines.join('\n');
+  }
+  const ba = result.base_asset ?? {};
+  return `Proposal check: VALID (${result.schema}, id=${result.proposal_id}, base=${ba.asset_id ?? '?'}@${ba.asset_version ?? '?'}, operations=${result.operation_count}, source_label=agent_suggested, auto_apply_allowed=false)`;
+}
+
+function renderProposalPack(result, options = {}) {
+  if (!isObject(result) || (result.status !== 'saved' && result.status !== 'no_actionable_events')) {
+    return renderRejection('proposal-pack', result, options).trimEnd();
+  }
+  if (result.status === 'no_actionable_events') {
+    return `Proposal pack: 0 actionable events (overridden_by_live_fact / gap) in trace "${result.trace_id ?? '?'}"; no proposal files written.`;
+  }
+  const files = Array.isArray(result.outputs) ? result.outputs.map(o => o.file) : (result.output?.file ? [result.output.file] : []);
+  return `Packed ${result.proposal_count ?? files.length} kdna.proposal/1.0.0 envelope(s) (mode 0600, agent_suggested) -> ${files.join(', ')}`;
 }
 
 function renderProtectHuman(result, options) { return safe(r => renderProtect(r, options), result, 'protect'); }
@@ -2797,6 +2934,10 @@ function renderReviewHuman(review) { return safe(renderReviewMarkdown, review, '
 function renderLintHuman(report, options) { return safe(r => renderLint(r, options), report, 'lint'); }
 function renderExportDraftHuman(result, options) { return safe(r => renderExportDraft(r, options), result, 'export-draft'); }
 function renderDraftPatchHuman(result, options) { return safe(r => renderDraftPatch(r, options), result, 'draft-patch'); }
+function renderActivateHuman(result, options) { return safe(r => renderActivate(r, options), result, 'activate'); }
+function renderAttributionCheckHuman(result, options) { return safe(r => renderAttributionCheck(r, options), result, 'attribution-check'); }
+function renderProposalCheckHuman(result, options) { return safe(r => renderProposalCheck(r, options), result, 'proposal-check'); }
+function renderProposalPackHuman(result, options) { return safe(r => renderProposalPack(r, options), result, 'proposal-pack'); }
 
 module.exports = {
   wrap,
@@ -2819,6 +2960,10 @@ module.exports = {
   renderLintHuman,
   renderExportDraftHuman,
   renderDraftPatchHuman,
+  renderActivateHuman,
+  renderAttributionCheckHuman,
+  renderProposalCheckHuman,
+  renderProposalPackHuman,
   compactReadResult,
   buildReviewDocument,
   renderReviewMarkdown,

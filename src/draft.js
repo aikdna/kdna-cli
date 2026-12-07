@@ -3347,7 +3347,7 @@ function computePayloadAffected(beforePayload, afterPayload) {
   };
 }
 
-function applyDraftPatch(baseDraft, patch) {
+function applyDraftPatch(baseDraft, rawPatch) {
   if (!isObj(baseDraft)) {
     return { status: 'rejected', code: 'KDNA_DRAFT_INVALID', diagnostics: [diag('', 'not_an_object', 'Draft must be a JSON object.', 'Provide a valid kdna.draft/1 JSON object.')] };
   }
@@ -3355,8 +3355,61 @@ function applyDraftPatch(baseDraft, patch) {
   if (baseProblems.length > 0) {
     return { status: 'rejected', code: 'KDNA_DRAFT_INVALID', diagnostics: baseProblems };
   }
-  if (!isObj(patch)) {
-    return { status: 'rejected', code: 'KDNA_DRAFT_PATCH_INVALID', diagnostics: [diag('', 'not_an_object', 'Patch must be a JSON object.', 'Provide a kdna.draft-patch/1 JSON object.')] };
+  if (!isObj(rawPatch)) {
+    return { status: 'rejected', code: 'KDNA_DRAFT_PATCH_INVALID', diagnostics: [diag('', 'not_an_object', 'Patch must be a JSON object.', 'Provide a kdna.draft-patch/1 or kdna.proposal/1.0.0 JSON object.')] };
+  }
+
+  let patch = rawPatch;
+  let fromProposal = false;
+  let appliedProposalId = null;
+  if (rawPatch.schema === 'kdna.proposal/1.0.0' || (typeof rawPatch.schema === 'string' && rawPatch.schema.startsWith('kdna.proposal/'))) {
+    const {
+      validateProposalEnvelope,
+      normalizeAssetId,
+      bumpPatchSemver,
+    } = require('./sidecars.js');
+    const propCheck = validateProposalEnvelope(rawPatch);
+    if (propCheck.status !== 'valid') {
+      return {
+        status: 'rejected',
+        code: 'KDNA_PROPOSAL_INVALID',
+        diagnostics: propCheck.diagnostics,
+      };
+    }
+    const draftNormId = normalizeAssetId(baseDraft.asset?.id);
+    const propNormId = normalizeAssetId(rawPatch.base_asset.asset_id);
+    if (draftNormId !== propNormId) {
+      return {
+        status: 'rejected',
+        code: 'KDNA_PROPOSAL_ASSET_MISMATCH',
+        diagnostics: [diag(
+          'base_asset.asset_id',
+          'proposal_asset_mismatch',
+          `Proposal base_asset.asset_id "${rawPatch.base_asset.asset_id}" (${propNormId}) does not match draft asset.id "${baseDraft.asset?.id}" (${draftNormId}).`,
+          'Apply the proposal only to a draft of the matching asset.',
+        )],
+      };
+    }
+    if (isText(rawPatch.base_asset.asset_uid) && isText(baseDraft.asset?.asset_uid) && rawPatch.base_asset.asset_uid !== baseDraft.asset.asset_uid) {
+      return {
+        status: 'rejected',
+        code: 'KDNA_PROPOSAL_ASSET_MISMATCH',
+        diagnostics: [diag(
+          'base_asset.asset_uid',
+          'proposal_asset_uid_mismatch',
+          `Proposal base_asset.asset_uid "${rawPatch.base_asset.asset_uid}" does not match draft asset.asset_uid "${baseDraft.asset.asset_uid}".`,
+          'Verify cross-version lineage before applying this proposal.',
+        )],
+      };
+    }
+    fromProposal = true;
+    appliedProposalId = rawPatch.proposal_id;
+    patch = {
+      format: 'kdna.draft-patch/1',
+      version: isText(rawPatch.target_version) ? rawPatch.target_version : bumpPatchSemver(baseDraft.asset?.version),
+      summary: rawPatch.summary,
+      operations: rawPatch.operations,
+    };
   }
   const allowedPatchKeys = new Set([
     'format', 'version', 'judgment_version', 'timestamp', 'summary', 'revision',
@@ -3449,21 +3502,26 @@ function applyDraftPatch(baseDraft, patch) {
       touchedIds.add(j.id);
       if (Array.isArray(next.sections) && next.sections.length > 0 && patch.sections === undefined) {
         if (!isText(targetSection)) {
-          return {
-            status: 'rejected',
-            code: 'KDNA_DRAFT_PATCH_GRAPH_COLLISION',
-            collisions: [{ kind: 'section_assignment_required', judgment_id: j.id, message: `Draft uses sections[], so adding "${j.id}" requires specifying "section" (section id, number, or title) or updating sections[].` }],
-          };
+          if (fromProposal) {
+            next.sections[next.sections.length - 1].judgments.push(j.id);
+          } else {
+            return {
+              status: 'rejected',
+              code: 'KDNA_DRAFT_PATCH_GRAPH_COLLISION',
+              collisions: [{ kind: 'section_assignment_required', judgment_id: j.id, message: `Draft uses sections[], so adding "${j.id}" requires specifying "section" (section id, number, or title) or updating sections[].` }],
+            };
+          }
+        } else {
+          const sec = next.sections.find(s => s.id === targetSection || s.number === targetSection || s.title === targetSection);
+          if (!sec) {
+            return {
+              status: 'rejected',
+              code: 'KDNA_DRAFT_PATCH_GRAPH_COLLISION',
+              collisions: [{ kind: 'unknown_section', judgment_id: j.id, section: targetSection, message: `Target section "${targetSection}" was not found in sections[].` }],
+            };
+          }
+          sec.judgments.push(j.id);
         }
-        const sec = next.sections.find(s => s.id === targetSection || s.number === targetSection || s.title === targetSection);
-        if (!sec) {
-          return {
-            status: 'rejected',
-            code: 'KDNA_DRAFT_PATCH_GRAPH_COLLISION',
-            collisions: [{ kind: 'unknown_section', judgment_id: j.id, section: targetSection, message: `Target section "${targetSection}" was not found in sections[].` }],
-          };
-        }
-        sec.judgments.push(j.id);
       }
     } else if (step.op === 'update') {
       const targetId = step.id ?? step.judgment_id ?? step.judgment?.id;
@@ -3476,16 +3534,36 @@ function applyDraftPatch(baseDraft, patch) {
         };
       }
       const changes = isObj(step.changes) ? step.changes : (isObj(step.set) ? step.set : (isObj(step.judgment) ? step.judgment : null));
-      if (!changes) {
+      const appendBoundaries = Array.isArray(step.append_boundaries) ? step.append_boundaries : null;
+      const appendReasons = Array.isArray(step.append_reasons) ? step.append_reasons : null;
+      if (!changes && !appendBoundaries && !appendReasons) {
         return {
           status: 'rejected',
           code: 'KDNA_DRAFT_PATCH_INVALID',
-          diagnostics: [diag(`operations[${idx}].changes`, 'missing_field', `update on "${targetId}" requires changes/set/judgment fields.`, 'Provide changes: {statement: "..."}.')],
+          diagnostics: [diag(`operations[${idx}].changes`, 'missing_field', `update on "${targetId}" requires changes/set/judgment, append_boundaries, or append_reasons.`, 'Provide changes: {statement: "..."}.')],
         };
       }
-      const updated = { ...next.judgments[targetIdx], ...JSON.parse(JSON.stringify(changes)), id: targetId };
-      for (const [ck, cv] of Object.entries(changes)) {
-        if (cv === null && ck !== 'boundaries') delete updated[ck];
+      const updated = {
+        ...next.judgments[targetIdx],
+        ...(changes ? JSON.parse(JSON.stringify(changes)) : {}),
+        id: targetId,
+      };
+      if (changes) {
+        for (const [ck, cv] of Object.entries(changes)) {
+          if (cv === null && ck !== 'boundaries') delete updated[ck];
+        }
+      }
+      if (appendBoundaries && appendBoundaries.length > 0) {
+        const existingB = updated.boundaries === undefined || updated.boundaries === null
+          ? []
+          : (Array.isArray(updated.boundaries) ? [...updated.boundaries] : [updated.boundaries]);
+        for (const bItem of appendBoundaries) existingB.push(JSON.parse(JSON.stringify(bItem)));
+        updated.boundaries = existingB.length === 1 && typeof existingB[0] === 'string' ? existingB[0] : existingB;
+      }
+      if (appendReasons && appendReasons.length > 0) {
+        const existingR = Array.isArray(updated.reasons) ? [...updated.reasons] : [];
+        for (const rItem of appendReasons) existingR.push(JSON.parse(JSON.stringify(rItem)));
+        updated.reasons = existingR;
       }
       next.judgments[targetIdx] = updated;
       touchedIds.add(targetId);
@@ -3741,6 +3819,7 @@ function applyDraftPatch(baseDraft, patch) {
   return {
     status: 'ready',
     draft: next,
+    ...(appliedProposalId ? { applied_proposal_id: appliedProposalId } : {}),
     changed_judgment_ids: affected.changed_judgment_ids,
     affected_by_change: affected,
     advisories: computeAdvisories(next, true),
