@@ -1690,6 +1690,14 @@ function deriveMinLoaderVersion() {
 }
 const nowZ = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 
+const TRAILING_WHEN_PUNCT = new Set([...'。！？；，、.!?;,:']);
+function stripTrailingWhenPunct(value) {
+  const trimmed = String(value ?? '').trim();
+  let end = trimmed.length;
+  while (end > 0 && TRAILING_WHEN_PUNCT.has(trimmed[end - 1])) end -= 1;
+  return trimmed.slice(0, end);
+}
+
 function compileExceptionList({
   draftExceptions, boundaryId, idPrefix, ownerRef, appliesTo, declaredBy, isChineseAsset, conditions,
 }) {
@@ -1706,7 +1714,7 @@ function compileExceptionList({
       owner_ref: ownerRef,
       expression: { kind: 'interpreted', statement: exc.when },
     });
-    const cleanWhen = String(exc.when).trim().replace(/[。！？；，、.!?;,:]+$/u, '');
+    const cleanWhen = stripTrailingWhenPunct(exc.when);
     const statement = isText(exc.statement)
       ? exc.statement
       : (thenKind === 'replace_boundary'
@@ -2902,7 +2910,26 @@ function exportDraftFromSource(sourceBundle, options = {}) {
   let slug = rawSlug;
   if (!SLUG.test(rawSlug)) {
     flagLossy('non_slug_asset_id', '/manifest/asset_id', `manifest.asset_id "${manifest.asset_id}" is outside kdna.draft/1 lowercase slug syntax.`);
-    slug = rawSlug.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '') || 'exported-draft';
+    const lowered = rawSlug.toLowerCase();
+    let normalized = '';
+    let prevDash = false;
+    for (let i = 0; i < lowered.length; i += 1) {
+      const code = lowered.charCodeAt(i);
+      const allowed = (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code === 46 || code === 95 || code === 45;
+      if (allowed) {
+        normalized += lowered[i];
+        prevDash = false;
+      } else if (!prevDash) {
+        normalized += '-';
+        prevDash = true;
+      }
+    }
+    const isAsciiAlnum = code => (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+    let start = 0;
+    let end = normalized.length;
+    while (start < end && !isAsciiAlnum(normalized.charCodeAt(start))) start += 1;
+    while (end > start && !isAsciiAlnum(normalized.charCodeAt(end - 1))) end -= 1;
+    slug = normalized.slice(start, end) || 'exported-draft';
   }
 
   // Extensions

@@ -1192,8 +1192,12 @@ function conditionStatement(cond, fallbackId = null) {
   return fallbackId;
 }
 
+const TRAILING_SENTENCE_PUNCT = new Set([...'。！？；，、.!?;,:']);
 function stripTrailingPunct(text) {
-  return String(text ?? '').trim().replace(/[。！？；，、.!?;,:]+$/u, '');
+  const trimmed = String(text ?? '').trim();
+  let end = trimmed.length;
+  while (end > 0 && TRAILING_SENTENCE_PUNCT.has(trimmed[end - 1])) end -= 1;
+  return trimmed.slice(0, end);
 }
 
 function exceptionParts(exc, conditionsById, isZh) {
