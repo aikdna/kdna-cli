@@ -1,29 +1,29 @@
-# KDNA CLI `0.47.5`
+# KDNA CLI `0.47.6`
 
-Official command-line interface (`@aikdna/kdna-cli@0.47.5`) for authoring, password-protecting/unprotecting, validating, reading, and comparing `.kdna` judgment works.
+Official command-line interface (`@aikdna/kdna-cli@0.47.6`) for authoring, linting, patching, password-protecting/unprotecting, validating, reading, and comparing `.kdna` judgment works.
 
-Public, local, and password-protected `.kdna` workflows in `@aikdna/kdna-cli@0.47.5` run offline on **Node.js `>=22`** and **permanently require no online account**.
+Public, local, and password-protected `.kdna` workflows in `@aikdna/kdna-cli@0.47.6` run offline on **Node.js `>=22`** and **permanently require no online account**.
 
 For a desktop workspace that uses local `.kdna` assets, see [KDNA Work](https://github.com/aikdna/kdna-work).
 
 - **Website & KDNA Reader (macOS):** [aikdna.com](https://aikdna.com) · [Download KDNA Reader & AIKDNA Whitepaper 2.1.0](https://aikdna.com/en/downloads)
 - **Official Exemplars & Benchmarks (Account-Free):** [Case Studies & `.kdna` Downloads](https://aikdna.com/en/explore/systems) ([Human-Sounding Writing `v1.0.1`](https://aikdna.com/en/explore/human-writing) · [Code Review `v1.0.2`](https://aikdna.com/en/explore/code-review))
 - **Specifications & Release Matrix:** [`aikdna/kdna`](https://github.com/aikdna/kdna) ([`release-coordinates.json`](https://github.com/aikdna/kdna/blob/main/docs/release-coordinates.json))
-- **Agent Skills & MCP:** [`aikdna/kdna-skills`](https://github.com/aikdna/kdna-skills) (`kdna-creator`, `kdna-loader`, and optional local stdio MCP adapter `@aikdna/kdna-mcp-server@0.8.9`)
+- **Agent Skills & MCP:** [`aikdna/kdna-skills`](https://github.com/aikdna/kdna-skills) (`kdna-creator`, `kdna-loader`, and optional local stdio MCP adapter `@aikdna/kdna-mcp-server`)
 - **Public Reference Works:** [`aikdna/kdna-assets`](https://github.com/aikdna/kdna-assets)
 
 ---
 
 ## Quick Start
 
-The install and password-slot examples use `0.47.5`. Use Node.js `>=22`.
+The install and password-slot examples use `0.47.6`. Use Node.js `>=22`.
 
 ```sh
 # Option A — Install globally so the `kdna` command is on PATH
-npm install -g @aikdna/kdna-cli@0.47.5
+npm install -g @aikdna/kdna-cli@0.47.6
 
-# Option B — Run any command below without installing globally by prefixing `npx -y @aikdna/kdna-cli@0.47.5`
-npx -y @aikdna/kdna-cli@0.47.5 --help
+# Option B — Run any command below without installing globally by prefixing `npx -y @aikdna/kdna-cli@0.47.6`
+npx -y @aikdna/kdna-cli@0.47.6 --help
 ```
 
 Five everyday workflows with a `.kdna` judgment work—every command below runs directly:
@@ -62,14 +62,14 @@ Passwords are read only from `--password-env <var>`, `--password-prompt` (hidden
 
 | Operation | Command | Explicit Permission |
 | --- | --- | --- |
-| Scaffold, compile, and check authoring input | `init`, `compile`, `validate-input` | None (reads/prints input or writes a new JSON draft) |
+| Scaffold, compile, lint, and patch authoring input | `init`, `compile`, `validate-input`, `lint` (`draft.json`), `draft-patch` | None (reads/prints input or writes a new JSON draft) |
 | Pack a native `0.6.0` `.kdna` work | `create` | `--allow-create` (atomic no-replace save) |
 | Encrypt or decrypt payload locally with a password | `protect`, `unprotect` | `--password-env`, `--password-prompt`, `--password-file`, or `--password-fd` |
-| Inspect metadata and validate integrity | `inspect` (`--metadata`), `validate` | Explicit file path (plus password source to unlock payload) |
-| Read catalog, selected judgments, or expansions | `read` | `--allow-read` (plus password source if protected) |
+| Inspect metadata, validate integrity, and lint closures | `inspect` (`--metadata`), `validate`, `lint` (`asset.kdna`) | Explicit file path (`--allow-read` on `lint` to disclose prose advisories; password source if protected) |
+| Read catalog, overview, selected judgments, or expansions | `read` | `--allow-read` (plus `--artifact-digest` when disambiguating bilingual editions, and password source if protected) |
 | Render a one-page author review sheet | `review` | `--allow-read` (plus password source if protected) |
 | Compare two `.kdna` versions | `diff` | Explicit file paths (shared `--password-*` or `--left-password-*` / `--right-password-*`) |
-| Export or repack full authored source | `source-open`, `source-pack` | `--allow-source` and exact `--expected-a` SHA-256 |
+| Export draft or repack full authored source | `export-draft`, `source-open`, `source-pack` | `--allow-source` (`--allow-read` also accepted on `export-draft`; `--expected-a` on `source-open`/`source-pack`; password source if protected) |
 | Migrate an explicit `0.5.0` public source to `0.6.0` | `convert` | `--allow-source` and exact `--expected-a` SHA-256 |
 
 ---
@@ -77,11 +77,12 @@ Passwords are read only from `--password-env <var>`, `--password-prompt` (hidden
 ## Command Reference
 
 ```sh
-# Authoring & compilation
+# Authoring, linting & compilation
 kdna init --output draft.json
 kdna init --mode interview --output interview-draft.json
-kdna validate-input draft.json --format human
+kdna lint draft.json --format human
 kdna create --draft draft.json --output asset.kdna --allow-create
+kdna lint asset.kdna --allow-read --format human
 kdna compile draft.json --output authored.json
 kdna create authored.json --output asset.kdna --allow-create
 
@@ -93,14 +94,18 @@ kdna inspect protected.kdna --password-env KDNA_RECOVERY --slot-index 1
 kdna unprotect protected.kdna --output restored.kdna --password-env KDNA_PASS
 kdna validate asset.kdna
 
-# Scoped reading, one-page review & multi-judgment selection
-kdna read asset.kdna --mode catalog --budget 1000000 --allow-read
+# Scoped reading, overview, target expansion, bilingual digest disambiguation & one-page review
+kdna read asset.kdna --mode catalog --allow-read
+kdna read asset.kdna --mode overview --budget 6000 --budget-strategy degrade --allow-read
 kdna read asset.kdna --mode exact_selection --judgment-id j:one --judgment-id j:two --allow-read --compact
-kdna read asset.kdna --mode exact_selection --judgment-id j:one,j:two --allow-read --format human
+kdna read asset.kdna --expand-target example:j:one --allow-read
+kdna read --assets work.zh-CN.kdna,work.en.kdna --artifact-digest 'sha256:<64-lowercase-hex-digits>' --mode exact_selection --judgment-id j:one --allow-read --compact
 kdna read asset.kdna --session --allow-read
 kdna review asset.kdna --allow-read --format markdown --output review.md
 
-# Version comparison (including rotated passphrases), source revision & 0.5 -> 0.6 migration
+# Draft export, atomic draft patching, version comparison & Source revision (public or protected)
+kdna export-draft asset.kdna --output exported-draft.json --allow-source
+kdna draft-patch exported-draft.json --patch patch.json --output revised-draft.json
 kdna diff old.kdna new.kdna --format human
 kdna diff old.locked.kdna new.locked.kdna --left-password-env KDNA_OLD --right-password-env KDNA_NEW --format human
 kdna source-open asset.kdna --expected-a 'sha256:<64-lowercase-hex-digits>' --output edits.json --allow-source
@@ -127,19 +132,21 @@ select the slot on each side.
 
 ```js
 const { run } = require('@aikdna/kdna-cli');
+const { compileDraft, exportDraftFromSource, applyDraftPatch } = require('@aikdna/kdna-cli/draft');
+const { diffViews } = require('@aikdna/kdna-cli/diff');
+const { computeAdvisories, systemWarnings, analyzeClosureCascades, verifyVerbatimQuotes, checkDerivationLicense } = require('@aikdna/kdna-cli/lint-core');
 
 const exitCode = await run(['validate', '/absolute/path/asset.kdna'], process.stdout);
 ```
 
-`run(argv, stdout = process.stdout, stdin = process.stdin)` is the package's sole programmatic export:
-- Resolves to the numeric CLI exit code (`0`, `1`, or `2`) after sequential writes complete, honoring Node.js `Writable` backpressure.
-- Accepts any async iterable of UTF-8 lines/chunks on `stdin` for `--session` JSONL mode, closing cleanly on EOF or output error without leaving background handles open.
+- `run(argv, stdout = process.stdout, stdin = process.stdin)` resolves to the numeric CLI exit code (`0`, `1`, or `2`) after sequential writes complete, honoring Node.js `Writable` backpressure, and accepts any async iterable of UTF-8 lines/chunks on `stdin` for `--session` JSONL mode.
+- `@aikdna/kdna-cli/draft`, `@aikdna/kdna-cli/diff`, and `@aikdna/kdna-cli/lint-core` are pure-JavaScript modules with zero `node:fs`, `node:os`, or `node:child_process` dependencies for browser, WebView, and offline bundling environments.
 
 ---
 
 ## Offline Verification & Contract Boundaries
 
-`@aikdna/kdna-cli@0.47.5` binds to exact companion packages (`@aikdna/kdna-core@0.37.15` and `@aikdna/kdna-read@0.13.9`, container `0.6.0`, recorded in [`public-contract-binding.json`](./public-contract-binding.json)). See [`docs/native-delivery.md`](./docs/native-delivery.md) and [`examples/team-update/README.md`](./examples/team-update/README.md) for offline host setup:
+`@aikdna/kdna-cli@0.47.6` binds to exact companion packages (`@aikdna/kdna-core@0.37.15` and `@aikdna/kdna-read@0.13.9`, container `0.6.0`, recorded in [`public-contract-binding.json`](./public-contract-binding.json)). See [`docs/native-delivery.md`](./docs/native-delivery.md) and [`examples/team-update/README.md`](./examples/team-update/README.md) for offline host setup:
 
 ```sh
 npm ci --prefix release-surface/native-offline-host --offline --ignore-scripts --omit=optional --no-audit --no-fund

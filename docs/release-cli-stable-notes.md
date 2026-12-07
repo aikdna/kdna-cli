@@ -1,5 +1,12 @@
 # Stable CLI change notes
 
+## CLI 0.47.6
+
+- Retains exact published companion archives `@aikdna/kdna-core@0.37.15` and `@aikdna/kdna-read@0.13.9`.
+- Extends `kdna.draft/1` (`asset.asset_uid`, `created_at`, `judgment_version`, `asset.extensions`, `judgments[].lifecycle`, 1-role `experience`/`observation` method shorthands, `missing_roles` diagnostics, `kdna.provenance.sources/1.0.0` source provenance extensions, and clean conditional-exception punctuation/rendering) and exports pure-JS zero-`fs` subpaths (`./draft`, `./diff`, `./lint-core`).
+- Adds unified read-only `kdna lint` (Tier-A schema/admission errors, Tier-B graph `system_warnings` + CJK/ASCII-weighted `long_focus` craft advisories + single-snapshot mandatory closure floor & BFS cascade culprit-edge diagnostics, and opt-in Tier-C `--staleness --as-of` span locators with zero unconsented `.kdna` prose disclosure).
+- Adds password-protected `source-open`/`source-pack` (`0o600` extracted edits), fail-closed `kdna export-draft` (`0o600`, `--allow-lossy`), atomic `kdna draft-patch` (`KDNA_DRAFT_PATCH_GRAPH_COLLISION`), `kdna read --artifact-digest <sha256:...>`, target-scoped `--session` `handle_id` compact expansion, and CLI flag typo hints.
+
 ## CLI 0.47.5
 
 - Binds Core `0.37.15` and Read `0.13.9` under the pre-`1.0` 3-package exact-pin atomic lockstep policy (`@aikdna/kdna-core`, `@aikdna/kdna-read`, `@aikdna/kdna-cli` until `1.0` ABI stabilization).

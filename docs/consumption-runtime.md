@@ -1,38 +1,52 @@
 # Native CLI Read guide
 
-This guide covers CLI `0.47.5` and its exact native Core `0.37.15` and Read
+This guide covers CLI `0.47.6` and its exact native Core `0.37.15` and Read
 `0.13.9` archives.
 Use the [binding](../public-contract-binding.json) and
 [installation instructions](../README.md#offline-verification--contract-boundaries)
 together; a matching version string alone is insufficient.
 
 ```sh
-kdna read ./asset.kdna --mode catalog --budget 1000000 --allow-read
+kdna read ./asset.kdna --mode catalog --allow-read
+kdna read ./asset.kdna --mode overview --budget 6000 --budget-strategy degrade --allow-read
 kdna read ./asset.kdna --mode exact_selection --asset-id asset:example \
-  --asset-version 1.0.0 --judgment-id j:example --budget 1000000 --allow-read
+  --asset-version 1.0.0 --judgment-id j:example --allow-read --compact
+kdna read ./asset.kdna --expand-target example:ex-1 --allow-read
+kdna read --assets ./work.zh-CN.kdna,./work.en.kdna \
+  --artifact-digest sha256:<64-lowercase-hex-digits> \
+  --mode exact_selection --judgment-id j:example --allow-read --compact
 ```
 
-Catalog is metadata. A selected body is disclosure, not a decision to act.
-Core technical admission, explicit read permission, delivery, task adoption and
-action authorization remain separate. There is no model or action execution.
+Catalog is metadata; `overview` (`kdna.read.overview/1.0.0`) delivers bounded
+orientation, sections, worldview, `value_order`, boundaries/misuse, conflicts,
+and deferred target counts in a single call. `--budget` defaults to `1000000`
+bytes on `catalog`, `overview`, and `exact_selection` (`4000000` bytes on
+`whole_asset`), and `--budget-strategy degrade` degrades cleanly while
+preserving Tier-0 safety floors. `--artifact-digest <sha256:...>` asserts the
+exact container digest on a single file or disambiguates bilingual/multi-edition
+works sharing `(asset_id, asset_version)` under `--assets`. A selected body is
+disclosure, not a decision to act. Core technical admission, explicit read
+permission, delivery, task adoption and action authorization remain separate.
+There is no model or action execution.
 
-For dependency expansion, use `read --session --allow-read`. Send one current
-ReadRequest JSON object per line, using the exact tuple from the binding.
+For dependency expansion, use `--expand-target <kind>:<id>` one-shot or run
+`read --session --allow-read`. Send one ReadRequest JSON object per line.
 An `exact_selection` request uses `judgment_ids: ["j:example"]`. Read the
-response, then expand in the same session in one of two equivalent ways: send
-its returned `expansion_handles` object unchanged in an `expand` request, or
-name the compact `handle_id` that a reduced body entry carries and let the
-session resolve it. An `expand` request repeats the issuing request's
-`selection`. The `--view body` (default) surface answers with the author body
-while the folded closure members arrive behind their own handles;
-`--view full` prints the complete surface without the reduction machinery.
-`--view raw` prints the library envelope unchanged, reduction machinery and
-issued handles included, for adapters that apply the projection themselves;
-it is not a model view and never pairs with `--view-accept`.
+response, then expand in the same session in one of three ways: send its
+returned `expansion_handles` object unchanged in an `expand` request, send a
+concise `{ "mode": "expand", "handle_id": "<id>", "compact": true }` line (the
+session auto-defaults `request_id`, `tuple`, `budget_bytes`, and `selection`,
+and scopes compact output to the handle's `target`), or pass
+`"expand_target": "<kind>:<id>"`. The `--view body` (default) surface answers
+with the author body while the folded closure members arrive behind their own
+handles; `--view full` prints the complete surface without the reduction
+machinery. `--view raw` prints the library envelope unchanged, reduction
+machinery and issued handles included, for adapters that apply the projection
+themselves; it is not a model view and never pairs with `--view-accept`.
 `--view-accept` pins the model-view contract this run accepts and never
-selects an older projection. Do not reopen the file, reconstruct a
-handle or treat it as persistent permission. Each request has a byte budget
-and a fresh, single-use preparation.
+selects an older projection. Do not reopen the file, reconstruct a handle or
+treat it as persistent permission. Each request has a byte budget and a fresh,
+single-use preparation.
 
 See the [complete authored example](../examples/team-update/README.md) for
 creation, selection, a real returned handle, full Source revision and a new

@@ -1,16 +1,17 @@
-# KDNA CLI Operation Permissions & Offline Password Protection (`0.47.2`)
+# KDNA CLI Operation Permissions & Offline Password Protection (`0.47.6`)
 
-`@aikdna/kdna-cli@0.47.2` uses explicit per-invocation local operation flags and offline AEAD password protection (`scrypt-sha256` + `AES-256-KW` + `AES-256-GCM`, container `0.6.0`). All operations run locally and permanently require no online account.
+`@aikdna/kdna-cli@0.47.6` uses explicit per-invocation local operation flags and offline AEAD password protection (`scrypt-sha256` / `argon2id` + `AES-256-KW` + `AES-256-GCM`, container `0.6.0`). All operations run locally and permanently require no online account.
 
 ## 1. Per-Invocation Operation Flags
 
 | Command | Required Flag / Input | Scope & Guarantee |
 | --- | --- | --- |
-| `inspect`, `validate` | Explicit file path (`--metadata` for pre-unlock outer manifest) | Technical admission, digest verification, and metadata without disclosing judgment bodies. |
-| `read`, `review` | `--allow-read` | Admits the named `.kdna` file and discloses the requested catalog, exact selection, or single-page author review sheet. |
+| `inspect`, `validate`, `lint` | Explicit file path (`--metadata` for pre-unlock outer manifest; `--allow-read` on `lint` to include `.kdna` prose advisories) | Technical admission, digest verification, graph/closure diagnostics, and metadata without disclosing `.kdna` judgment prose unless `--allow-read` is passed. |
+| `read`, `review` | `--allow-read` | Admits the named `.kdna` file (and optional `--artifact-digest <sha256:...>`) and discloses the requested catalog, overview, exact selection, target expansion, or single-page author review sheet. |
 | `create` | `--allow-create` | Encodes a validated draft (`--draft`) or full authored JSON into a new `.kdna` file; never overwrites an existing file or symlink. |
-| `source-open`, `source-pack` | `--allow-source` + `--expected-a <sha256:...>` | Verifies the exact original container SHA-256 (`--expected-a`), extracts `{manifest, payload}` edits, or packs a revised `.kdna` to a new path (auto-preserving `representation_metadata` if omitted). |
-| `protect`, `unprotect` | `--password-env <var>`, `--password-prompt` (TTY), `--password-file <path>`, or `--password-fd <fd>` | Encrypts a plaintext `0.6.0` `.kdna` into an offline password-protected envelope or restores plaintext bytes to a new file. |
+| `export-draft`, `draft-patch` | `--allow-source` or `--allow-read` on `export-draft`; `--patch <patch.json>` on `draft-patch` | Reverse-projects a `.kdna` container to `kdna.draft/1` (`0600` permissions; fails closed on unrepresentable `0.6.0` features unless `--allow-lossy` is set) or applies an atomic judgment patch with fail-closed graph collision checks. |
+| `source-open`, `source-pack` | `--allow-source` + `--expected-a <sha256:...>` (+ `--password-*` when protected) | Verifies the exact original container SHA-256 (`--expected-a`), extracts `{manifest, payload}` edits (`0600` permissions), or packs a revised public or password-protected `.kdna` to a new path. |
+| `protect`, `unprotect` | `--password-env <var>`, `--password-prompt` (TTY), `--password-file <path>`, or `--password-fd <fd>` | Encrypts a plaintext `0.6.0` `.kdna` into an offline password-protected envelope (`0600` permissions) or restores plaintext bytes to a new file. |
 
 Operation flags apply only to the current CLI invocation; they never grant human confirmation, editorial adoption, or external action authority.
 
