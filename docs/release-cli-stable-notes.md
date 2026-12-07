@@ -1,5 +1,12 @@
 # Stable CLI change notes
 
+## CLI 0.47.7
+
+- Binds Core `0.37.16` and Read `0.13.10` under the pre-`1.0` 3-package exact-pin atomic lockstep policy (`@aikdna/kdna-core`, `@aikdna/kdna-read`, `@aikdna/kdna-cli` until `1.0` ABI stabilization).
+- Adds atomic live activation and rollback (`kdna activate` / `kdna activate --restore`) with `<target>.lock`, `--expect-a`, `asset_uid` lineage and SemVer monotonicity guards, semantic `diff_summary` + `affected_by_change`, immutable `0o400` `.kdna-archive/` backups, and plaintext + password-protected parity.
+- Adds opt-in transitive brake hop-folding (`kdna read --max-inline-brake-hops <int>` and `--session` `max_inline_brake_hops`) surfacing `folded_transitive_judgments` stubs while bounding `loaded_judgment_ids` strictly to inline-delivered judgments.
+- Exports pure-JS zero-`fs` `./sidecars` and adds `kdna attribution-check`, `kdna proposal-check`, `kdna proposal-pack` (`0o600`), and direct `kdna.proposal/1.0.0` (`RFC-0023` Track A `agent_suggested`) support in `kdna draft-patch`.
+
 ## CLI 0.47.6
 
 - Retains exact published companion archives `@aikdna/kdna-core@0.37.15` and `@aikdna/kdna-read@0.13.9`.

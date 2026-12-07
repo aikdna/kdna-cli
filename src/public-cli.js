@@ -1,4 +1,6 @@
 'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
 const { parseJsonBytes, readAuthoredInput, readAssetBytes, readBoundedFile, saveNewAsset } = require('./authored-input.js');
 const {
@@ -10,10 +12,16 @@ const {
   systemWarnings, affectedByChange, analyzeClosureCascades, scanStalenessSpans,
 } = require('./lint-core.js');
 const {
+  validateAttributionTrace, validateProposalEnvelope, compileProposalsFromAttribution,
+} = require('./sidecars.js');
+const { activateAsset } = require('./activate.js');
+const {
   renderInspectHuman, renderValidateHuman, renderValidateInputHuman, renderReadHuman,
   renderRejectionHuman, renderProtectHuman, renderUnprotectHuman, renderCreateHuman,
   renderCompileHuman, renderDoctorHuman, renderExplainHuman, renderLintHuman,
-  renderExportDraftHuman, renderDraftPatchHuman, compactReadResult, buildReviewDocument,
+  renderExportDraftHuman, renderDraftPatchHuman, renderActivateHuman,
+  renderAttributionCheckHuman, renderProposalCheckHuman, renderProposalPackHuman,
+  compactReadResult, buildReviewDocument,
   renderReviewHuman, ERROR_CODES, pluralJudgments, extractReadingSections, summarizeDeferredFromIndex,
 } = require('./human.js');
 const { readSourceEdits, CHECKSUMS_ENTRY, classifySourceContainer, containerHasEntry } = require('./source-input.js');
@@ -112,6 +120,7 @@ function authoringGuidance(input,rejected){
 }
 const commands = new Set([
   'init', 'compile', 'validate-input', 'lint', 'create', 'export-draft', 'draft-patch',
+  'activate', 'attribution-check', 'proposal-check', 'proposal-pack',
   'protect', 'unprotect', 'diff', 'review', 'source-open', 'source-pack', 'convert',
   'inspect', 'validate', 'read', 'doctor', 'explain', 'plan', 'load',
 ]);
@@ -158,10 +167,36 @@ const COMMAND_HELP = {
     '  (KDNA_EXPORT_DRAFT_LOSSY) if unrepresentable 0.6.0 full-IR features exist unless --allow-lossy is set.',
   ],
   'draft-patch': [
-    'kdna draft-patch <draft.json> --patch <patch.json> --output <next.draft.json> [--format json|human] [--no-wrap]',
-    '  Applies atomic judgment add/update/withdraw/remove operations and revision history to a kdna.draft/1',
-    '  file while preserving asset_uid/created_at. Fails closed on active relationship, section, or value_order',
-    '  collisions unless explicit disposition is supplied, and reports affected_by_change.',
+    'kdna draft-patch <draft.json> --patch <patch-or-proposal.json> --output <next.draft.json> [--format json|human] [--no-wrap]',
+    '  Applies atomic judgment add/update/withdraw/remove operations (from kdna.draft-patch/1 or a validated',
+    '  kdna.proposal/1.0.0 envelope) and revision history to a kdna.draft/1 file while preserving asset_uid/created_at.',
+    '  Fails closed on active relationship, section, or value_order collisions unless explicit disposition is supplied.',
+  ],
+  activate: [
+    'kdna activate <candidate.kdna> --target <live.kdna> [--expect-a <sha256:...>] [--archive-dir <dir>]',
+    '  [--allow-same-version] [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
+    '  [--slot-index <0-15>] [--format json|human] [--no-wrap]',
+    'kdna activate --restore <archived.kdna> --target <live.kdna> [--expect-a <sha256:...>] [--archive-dir <dir>]',
+    '  Atomic live asset switch & rollback: acquires exclusive <target>.lock, verifies pre-switch --expect-a,',
+    '  enforces asset_uid lineage and SemVer monotonicity (unless --restore or --allow-same-version), runs',
+    '  validate --system + semantic diff, saves an immutable 0400 backup in --archive-dir, and swaps atomically.',
+  ],
+  'attribution-check': [
+    'kdna attribution-check <attribution.json> [--receipt <read1.json,read2.json>] [--format json|human] [--no-wrap]',
+    '  Validates a T_gen kdna.attribution/1.0.0 sidecar (closed schema, per-asset bindings, 5-state dispositions,',
+    '  cross-asset artifact_digest disambiguation, mechanical judgment_ids <= loaded_judgment_ids subset check,',
+    '  and exact parity against T_read receipts when --receipt is supplied).',
+  ],
+  'proposal-check': [
+    'kdna proposal-check <proposal.json> [--format json|human] [--no-wrap]',
+    '  Validates a kdna.proposal/1.0.0 envelope against RFC-0023 Track A (source_label == "agent_suggested",',
+    '  confirmation_record forbidden, auto_apply_allowed == false, 1..32 operations, length caps).',
+  ],
+  'proposal-pack': [
+    'kdna proposal-pack --from-attribution <attribution.json> [--receipt <read1.json,read2.json>]',
+    '  --output <proposal.json | dir> [--format json|human] [--no-wrap]',
+    '  Deterministically compiles overridden_by_live_fact and gap events from a validated kdna.attribution/1.0.0',
+    '  trace into unapplied RFC-0023 Track A kdna.proposal/1.0.0 envelopes (mode 0600).',
   ],
   'source-open': [
     'kdna source-open <asset.kdna> --expected-a <sha256:...> --allow-source [--output <edits.json>]',
@@ -241,7 +276,7 @@ const COMMAND_HELP = {
   ],
   read: [
     'kdna read <asset.kdna> --allow-read [--mode catalog|overview|whole_asset|exact_selection] [--budget <bytes>]',
-    '  [--budget-strategy strict|degrade] [--expand-target <kind>:<id>] [--artifact-digest <sha256:...>]',
+    '  [--budget-strategy strict|degrade] [--max-inline-brake-hops <int>] [--expand-target <kind>:<id>] [--artifact-digest <sha256:...>]',
     '  [--asset-id <id> --asset-version <version>] [--judgment-id <id[,id...]>] [--section <id>]',
     '  [--view body|full|raw] [--view-accept <model-view-contract>] [--compact] [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
@@ -313,6 +348,10 @@ const help = [
   ...COMMAND_HELP.create,
   ...COMMAND_HELP['export-draft'],
   ...COMMAND_HELP['draft-patch'],
+  ...COMMAND_HELP.activate,
+  ...COMMAND_HELP['attribution-check'],
+  ...COMMAND_HELP['proposal-check'],
+  ...COMMAND_HELP['proposal-pack'],
   ...COMMAND_HELP['source-open'],
   ...COMMAND_HELP['source-pack'],
   ...COMMAND_HELP.convert,
@@ -395,8 +434,10 @@ function parse(argv) {
   const options = Object.create(null);
   const valued = new Set([
     '--mode', '--lang', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--budget',
-    '--budget-strategy', '--expand-target', '--artifact-digest',
-    '--output', '--expected-a', '--edits', '--patch', '--view', '--view-accept', '--draft',
+    '--budget-strategy', '--max-inline-brake-hops', '--expand-target', '--artifact-digest',
+    '--output', '--expected-a', '--expect-a', '--target', '--archive-dir', '--restore',
+    '--receipt', '--from-attribution',
+    '--edits', '--patch', '--view', '--view-accept', '--draft',
     '--as-of', '--stale-after-days', '--fail-on',
     '--password-fd', '--password-file', '--password-env',
     '--left-password-fd', '--left-password-file', '--left-password-env',
@@ -405,7 +446,8 @@ function parse(argv) {
     '--format',
   ]);
   const booleanFlags = new Set([
-    '--allow-create', '--allow-read', '--allow-source', '--allow-lossy', '--json', '--session',
+    '--allow-create', '--allow-read', '--allow-source', '--allow-lossy', '--allow-same-version',
+    '--json', '--session',
     '--system', '--compact', '--example', '--verbose', '--metadata',
     '--closure', '--no-closure', '--staleness',
     '--no-wrap', '--no-checksums', '--list',
@@ -420,7 +462,7 @@ function parse(argv) {
     } else if (valued.has(arg)) {
       // --judgment-id and --assets may repeat (and may carry comma-separated lists);
       // every other option stays single-valued.
-      const repeatable = (arg === '--judgment-id' || arg === '--assets') && options[arg] !== undefined;
+      const repeatable = (arg === '--judgment-id' || arg === '--assets' || arg === '--receipt') && options[arg] !== undefined;
       if (options[arg] !== undefined && !repeatable) {
         return badArg(arg, rest[i + 1], 'duplicate_flag', `Pass ${arg} at most once.`);
       }
@@ -442,6 +484,8 @@ function parse(argv) {
   }
   const draftCreate = command === 'create' && options['--draft'] !== undefined;
   const multiAssetRead = command === 'read' && options['--assets'] !== undefined;
+  const restoreActivate = command === 'activate' && options['--restore'] !== undefined;
+  const fromAttrPack = command === 'proposal-pack' && options['--from-attribution'] !== undefined;
   if (command === 'doctor') {
     if (file !== undefined) return badArg(null, file, 'unexpected_positional_argument', '`kdna doctor` takes no positional arguments.');
   } else if (command === 'explain') {
@@ -451,11 +495,21 @@ function parse(argv) {
     if (file === undefined && options['--list'] !== true) {
       return badArg(null, undefined, 'missing_error_code', 'Pass an error code (e.g. `kdna explain READ_BUDGET_INSUFFICIENT`) or `--list`.');
     }
+  } else if (command === 'proposal-pack') {
+    if (file !== undefined && fromAttrPack) {
+      return conflict(['--from-attribution', file], 'cannot_combine_from_attribution_and_positional', 'Pass `--from-attribution <attribution.json>` without an extra positional file.');
+    }
+    if (file === undefined && !fromAttrPack) {
+      return badArg('--from-attribution', undefined, 'missing_required_flag', '`kdna proposal-pack` requires `--from-attribution <attribution.json>`.');
+    }
   } else {
     if (multiAssetRead && file !== undefined) {
       return conflict(['--assets', file], 'cannot_combine_positional_file_and_assets', 'Use either a single positional <asset.kdna> or --assets <a.kdna,b.kdna>, not both.');
     }
-    if (!file && !['plan', 'load', 'init'].includes(command) && !draftCreate && !multiAssetRead) {
+    if (restoreActivate && file !== undefined) {
+      return conflict(['--restore', file], 'cannot_combine_positional_file_and_restore', 'Pass either a positional <candidate.kdna> or --restore <archived.kdna>, not both.');
+    }
+    if (!file && !['plan', 'load', 'init'].includes(command) && !draftCreate && !multiAssetRead && !restoreActivate) {
       return badArg(null, undefined, 'missing_required_file', `Command "${command}" requires a target file path. Run \`kdna ${command} --help\`.`);
     }
     if (file && command === 'init') {
@@ -478,6 +532,10 @@ function parse(argv) {
     : command === 'create' ? ['--output', '--allow-create', '--json', '--draft', '--format', '--no-wrap', '--no-checksums']
     : command === 'export-draft' ? ['--output', '--allow-lossy', '--allow-source', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'draft-patch' ? ['--patch', '--output', '--format', '--no-wrap', '--json']
+    : command === 'activate' ? ['--target', '--expect-a', '--archive-dir', '--restore', '--allow-same-version', '--format', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
+    : command === 'attribution-check' ? ['--receipt', '--format', '--no-wrap', '--json']
+    : command === 'proposal-check' ? ['--format', '--no-wrap', '--json']
+    : command === 'proposal-pack' ? ['--from-attribution', '--receipt', '--output', '--format', '--no-wrap', '--json']
     : command === 'protect' ? ['--output', '--format', '--no-wrap', '--json', ...sharedPw]
     : command === 'unprotect' ? ['--output', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'diff' ? ['--format', '--verbose', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
@@ -485,7 +543,7 @@ function parse(argv) {
     : command === 'source-open' ? ['--expected-a', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'source-pack' ? ['--expected-a', '--edits', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'convert' ? ['--expected-a', '--output', '--allow-source', '--json']
-    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--artifact-digest', '--budget', '--budget-strategy', '--expand-target', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', '--slot-index', ...sharedPw]
+    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--artifact-digest', '--budget', '--budget-strategy', '--max-inline-brake-hops', '--expand-target', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', '--slot-index', ...sharedPw]
     : command === 'validate' ? ['--json', '--system', '--format', '--no-wrap', '--slot-index', ...sharedPw]
     : command === 'doctor' ? ['--json', '--format', '--no-wrap']
     : command === 'explain' ? ['--list', '--json', '--format', '--no-wrap']
@@ -561,6 +619,31 @@ function parse(argv) {
   if (options['--budget-strategy'] === 'degrade' && options['--view'] !== undefined && options['--view'] !== 'body') {
     return badArg('--budget-strategy', options['--budget-strategy'], 'budget_strategy_degrade_requires_body_view', '`--budget-strategy degrade` only applies to `--view body`.');
   }
+  if (options['--max-inline-brake-hops'] !== undefined) {
+    if (!/^[1-9][0-9]*$/.test(options['--max-inline-brake-hops']) || !Number.isSafeInteger(Number(options['--max-inline-brake-hops']))) {
+      return badArg('--max-inline-brake-hops', options['--max-inline-brake-hops'], 'invalid_max_inline_brake_hops', '--max-inline-brake-hops must be a positive integer (>= 1).');
+    }
+    if (options['--view'] !== undefined && options['--view'] !== 'body') {
+      return badArg('--max-inline-brake-hops', options['--max-inline-brake-hops'], 'max_inline_brake_hops_requires_body_view', '`--max-inline-brake-hops` only applies to `--view body`.');
+    }
+  }
+  if (command === 'activate') {
+    if (!options['--target'] || !options['--target'].endsWith('.kdna')) {
+      return badArg('--target', options['--target'], options['--target'] ? 'invalid_target_extension' : 'missing_required_flag', '`kdna activate` requires `--target <live.kdna>` ending in ".kdna".');
+    }
+    if (options['--restore'] !== undefined && !options['--restore'].endsWith('.kdna')) {
+      return badArg('--restore', options['--restore'], 'invalid_restore_extension', '`--restore` must name an archived `.kdna` file.');
+    }
+    if (options['--restore'] !== undefined && options['--allow-same-version'] === true) {
+      return conflict(['--restore', '--allow-same-version'], 'restore_conflicts_with_allow_same_version', '`--restore` already permits rolling back versions; drop `--allow-same-version`.');
+    }
+    if (options['--expect-a'] !== undefined && !/^sha256:[0-9a-f]{64}$/.test(options['--expect-a'])) {
+      return badArg('--expect-a', options['--expect-a'], 'invalid_expect_a', '--expect-a must be a lowercase sha256:<64-hex-chars> digest.');
+    }
+  }
+  if (command === 'proposal-pack' && (!options['--output'] || options['--output'].trim() === '')) {
+    return badArg('--output', options['--output'], 'missing_required_flag', '`kdna proposal-pack` requires `--output <proposal.json | dir>`.');
+  }
   if (options['--expand-target'] !== undefined) {
     if (!parseExpandTargetSpec(options['--expand-target'])) {
       return badArg('--expand-target', options['--expand-target'], 'invalid_expand_target', 'Pass `--expand-target <kind>:<id>` (e.g. `example:example:j:01` or `revision:rev-1`).');
@@ -635,7 +718,7 @@ function parse(argv) {
     if (options['--password-prompt'] === true) {
       return conflict(['--session', '--password-prompt'], 'session_owns_stdin', 'Use --password-env, --password-file, or --password-fd with --session.');
     }
-    const disallowedInSession = Object.keys(options).find(k => !['--view', '--view-accept', '--format', '--assets', '--budget-strategy', '--password-fd', '--password-file', '--password-env', '--slot-index'].includes(k) && valued.has(k));
+    const disallowedInSession = Object.keys(options).find(k => !['--view', '--view-accept', '--format', '--assets', '--budget-strategy', '--max-inline-brake-hops', '--password-fd', '--password-file', '--password-env', '--slot-index'].includes(k) && valued.has(k));
     if (disallowedInSession) {
       return badArg(disallowedInSession, options[disallowedInSession], 'flag_not_allowed_with_session', `${disallowedInSession} cannot be combined with --session; send per-request fields on stdin instead.`);
     }
@@ -1526,6 +1609,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const resultObj = {
       status: 'saved',
       format: DRAFT_FORMAT,
+      ...(patched.applied_proposal_id ? { applied_proposal_id: patched.applied_proposal_id } : {}),
       output: { file: options['--output'], bytes: outBytes.length, sha256: createHash('sha256').update(outBytes).digest('hex'), cleanup: saved.cleanup },
       judgment_count: patched.draft.judgments.length,
       changed_judgment_ids: patched.changed_judgment_ids,
@@ -1535,6 +1619,203 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       creation_accepted: false,
     };
     await emitPatch(resultObj);
+    return 0;
+  }
+  if (command === 'attribution-check' || command === 'proposal-check' || command === 'proposal-pack') {
+    const sidecarHuman = options['--format'] === 'human';
+    const readSidecarJson = async (targetPath) => {
+      let bytes;
+      try {
+        bytes = await readBoundedFile(targetPath, 20 * 1024 * 1024, 'KDNA_AUTHORED_INPUT_INVALID', assertActive);
+      } catch {
+        assertActive();
+        return { error: unavailable('KDNA_AUTHORED_INPUT_INVALID', { file: targetPath, reason: 'unreadable_or_over_limit' }, { human: sidecarHuman, commandName: command, noWrap }) };
+      }
+      try {
+        return { value: parseJsonBytes(bytes) };
+      } catch (error) {
+        return { error: unavailable('KDNA_AUTHORED_INPUT_INVALID', error?.diagnostic ?? { file: targetPath, reason: 'not_json' }, { human: sidecarHuman, commandName: command, noWrap }) };
+      }
+    };
+    const loadReceiptFiles = async (rawReceiptOpt) => {
+      if (rawReceiptOpt === undefined) return { receipts: undefined };
+      const receiptPaths = rawReceiptOpt.split(',').map(p => p.trim());
+      if (receiptPaths.length === 0 || receiptPaths.some(p => p === '')) {
+        return {
+          error: unavailable('KDNA_ARGUMENT_INVALID', {
+            flag: '--receipt',
+            value: rawReceiptOpt,
+            reason: 'empty_receipt_path',
+            hint: 'Provide comma-separated or repeated JSON/JSONL read receipt file paths.',
+          }, { human: sidecarHuman, commandName: command, noWrap }),
+        };
+      }
+      const receipts = [];
+      for (const rp of receiptPaths) {
+        let bytes;
+        try {
+          bytes = await readBoundedFile(rp, 20 * 1024 * 1024, 'KDNA_AUTHORED_INPUT_INVALID', assertActive);
+        } catch {
+          assertActive();
+          return { error: unavailable('KDNA_AUTHORED_INPUT_INVALID', { file: rp, reason: 'unreadable_or_over_limit' }, { human: sidecarHuman, commandName: command, noWrap }) };
+        }
+        try {
+          const single = parseJsonBytes(bytes);
+          if (Array.isArray(single)) receipts.push(...single);
+          else receipts.push(single);
+        } catch {
+          const lines = bytes.toString('utf8').split('\n').map(l => l.trim()).filter(Boolean);
+          if (lines.length === 0) {
+            return { error: unavailable('KDNA_AUTHORED_INPUT_INVALID', { file: rp, reason: 'not_json' }, { human: sidecarHuman, commandName: command, noWrap }) };
+          }
+          for (const line of lines) {
+            try {
+              const parsedLine = parseJsonBytes(Buffer.from(line, 'utf8'));
+              receipts.push(parsedLine);
+            } catch {
+              return { error: unavailable('KDNA_AUTHORED_INPUT_INVALID', { file: rp, reason: 'not_json' }, { human: sidecarHuman, commandName: command, noWrap }) };
+            }
+          }
+        }
+      }
+      return { receipts };
+    };
+
+    if (command === 'attribution-check') {
+      const loaded = await readSidecarJson(file);
+      if (loaded.error) return loaded.error;
+      const loadedReceipts = await loadReceiptFiles(options['--receipt']);
+      if (loadedReceipts.error) return loadedReceipts.error;
+      const checked = validateAttributionTrace(loaded.value, loadedReceipts.receipts);
+      const { resolved_events: _omitted, ...publicRes } = checked;
+      if (sidecarHuman) await write(renderAttributionCheckHuman(publicRes, { noWrap }) + '\n');
+      else await emit(publicRes);
+      return publicRes.status === 'valid' ? 0 : 1;
+    }
+
+    if (command === 'proposal-check') {
+      const loaded = await readSidecarJson(file);
+      if (loaded.error) return loaded.error;
+      const checked = validateProposalEnvelope(loaded.value);
+      if (sidecarHuman) await write(renderProposalCheckHuman(checked, { noWrap }) + '\n');
+      else await emit(checked);
+      return checked.status === 'valid' ? 0 : 1;
+    }
+
+    const emitPack = async (obj, renderer = renderProposalPackHuman) => (
+      sidecarHuman ? write(renderer(obj, { noWrap }) + '\n') : emit(obj)
+    );
+    const loadedTrace = await readSidecarJson(options['--from-attribution']);
+    if (loadedTrace.error) return loadedTrace.error;
+    const loadedReceipts = await loadReceiptFiles(options['--receipt']);
+    if (loadedReceipts.error) return loadedReceipts.error;
+    const compiled = compileProposalsFromAttribution(loadedTrace.value, { receipts: loadedReceipts.receipts });
+    if (compiled.status !== 'ready') {
+      await emitPack(compiled);
+      return 1;
+    }
+    if (compiled.proposal_count === 0) {
+      await emitPack({
+        status: 'no_actionable_events',
+        trace_id: compiled.trace_id,
+        proposal_count: 0,
+        outputs: [],
+        auto_apply_allowed: false,
+        action_authorized: false,
+        creation_accepted: false,
+      });
+      return 0;
+    }
+    const outTarget = options['--output'];
+    const outputs = [];
+    if (outTarget.endsWith('.json')) {
+      if (compiled.proposals.length > 1) {
+        return unavailable('KDNA_ARGUMENT_INVALID', {
+          flag: '--output',
+          value: outTarget,
+          reason: 'multiple_proposals_require_output_directory',
+          proposal_count: compiled.proposals.length,
+          hint: 'This attribution trace compiles proposals for multiple base assets; pass an output directory instead of a single .json file.',
+        }, { human: sidecarHuman, commandName: 'proposal-pack', noWrap });
+      }
+      const proposal = compiled.proposals[0];
+      const bytes = Buffer.from(JSON.stringify(proposal, null, 2) + '\n', 'utf8');
+      let saved;
+      try {
+        saved = await saveNewAsset(outTarget, bytes, assertActive, { mode: 0o600 });
+      } catch (error) {
+        assertActive();
+        await emitPack({ status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false });
+        return 1;
+      }
+      outputs.push({
+        file: outTarget,
+        proposal_id: proposal.proposal_id,
+        asset_id: proposal.base_asset.asset_id,
+        bytes: bytes.length,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+        mode: '0600',
+        cleanup: saved.cleanup,
+      });
+    } else {
+      let existingDirStat = null;
+      try { existingDirStat = await fs.promises.lstat(outTarget); }
+      catch (err) {
+        if (err?.code !== 'ENOENT') {
+          await emitPack({ status: 'save_failed', code: 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false });
+          return 1;
+        }
+      }
+      if (existingDirStat && (existingDirStat.isSymbolicLink() || !existingDirStat.isDirectory())) {
+        await emitPack({ status: 'save_failed', code: 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false });
+        return 1;
+      }
+      try {
+        await fs.promises.mkdir(outTarget, { recursive: true, mode: 0o700 });
+        const afterStat = await fs.promises.lstat(outTarget);
+        if (afterStat.isSymbolicLink() || !afterStat.isDirectory()) throw new Error('KDNA_SAVE_FAILED');
+      } catch {
+        assertActive();
+        await emitPack({ status: 'save_failed', code: 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false });
+        return 1;
+      }
+      for (const proposal of compiled.proposals) {
+        const rawSlug = String(proposal.proposal_id || 'proposal').replace(/[^A-Za-z0-9._-]+/g, '-');
+        let sStart = 0;
+        while (sStart < rawSlug.length && (rawSlug[sStart] === '.' || rawSlug[sStart] === '-')) sStart++;
+        let sEnd = rawSlug.length;
+        while (sEnd > sStart && (rawSlug[sEnd - 1] === '.' || rawSlug[sEnd - 1] === '-')) sEnd--;
+        const safeId = sEnd > sStart ? rawSlug.slice(sStart, sEnd) : 'proposal';
+        const propPath = path.join(outTarget, `${safeId}.proposal.json`);
+        const bytes = Buffer.from(JSON.stringify(proposal, null, 2) + '\n', 'utf8');
+        let saved;
+        try {
+          saved = await saveNewAsset(propPath, bytes, assertActive, { mode: 0o600 });
+        } catch (error) {
+          assertActive();
+          await emitPack({ status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false });
+          return 1;
+        }
+        outputs.push({
+          file: propPath,
+          proposal_id: proposal.proposal_id,
+          asset_id: proposal.base_asset.asset_id,
+          bytes: bytes.length,
+          sha256: createHash('sha256').update(bytes).digest('hex'),
+          mode: '0600',
+          cleanup: saved.cleanup,
+        });
+      }
+    }
+    await emitPack({
+      status: 'saved',
+      trace_id: compiled.trace_id,
+      proposal_count: outputs.length,
+      outputs,
+      auto_apply_allowed: false,
+      action_authorized: false,
+      creation_accepted: false,
+    });
     return 0;
   }
   if (command === 'export-draft') {
@@ -1645,6 +1926,26 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   const viewOf = admission => admission.protectedAdmission ? admission.protectedAdmission.view : inspectWholeSectionSnapshot(admission.snapshot);
   const humanOutput = options['--format'] === 'human';
   const emitResult = async (result, render) => humanOutput ? write(render(result, { noWrap }) + '\n') : emit(result);
+  if (command === 'activate') {
+    const isRestore = options['--restore'] !== undefined;
+    const incomingFile = isRestore ? options['--restore'] : file;
+    const hasSidedPasswords = Object.keys(options).some(k => k.startsWith('--left-password-') || k.startsWith('--right-password-'));
+    const actRes = await activateAsset({
+      incomingFile,
+      targetFile: options['--target'],
+      isRestore,
+      expectA: options['--expect-a'],
+      archiveDirOption: options['--archive-dir'],
+      allowSameVersion: options['--allow-same-version'] === true,
+      hasSidedPasswords,
+      readAssetBytes,
+      admitWhole: whole,
+      viewOf,
+      assertActive,
+    });
+    await emitResult(actRes, renderActivateHuman);
+    return (actRes.status === 'activated' || actRes.status === 'restored') ? 0 : 1;
+  }
   if (command === 'protect') {
     let bytes, password;
     try { password = await passwordBytes('shared', { confirm: true }); }
@@ -2084,6 +2385,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
 
   const compactView = loadCompactView();
   const defaultBudgetStrategy = options['--budget-strategy'] ?? 'strict';
+  const defaultMaxInlineBrakeHops = options['--max-inline-brake-hops'] !== undefined
+    ? Number(options['--max-inline-brake-hops'])
+    : undefined;
   let activeRenderContext = null;
   let projectedOutputBudgetLimit = null;
   let projectedBudgetExceeded = false;
@@ -2203,6 +2507,14 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       if (!reqTarget) return { error: { status: 'rejected', code: 'KDNA_ARGUMENT_INVALID', diagnostic: { flag: 'target', value: clean.target, reason: 'invalid_target' }, action_authorized: false } };
       delete clean.target;
     }
+    let reqMaxInlineBrakeHops = defaultMaxInlineBrakeHops;
+    if (clean.max_inline_brake_hops !== undefined) {
+      if (!Number.isSafeInteger(clean.max_inline_brake_hops) || clean.max_inline_brake_hops < 1) {
+        return { error: { status: 'rejected', code: 'KDNA_ARGUMENT_INVALID', diagnostic: { flag: 'max_inline_brake_hops', value: clean.max_inline_brake_hops, reason: 'invalid_max_inline_brake_hops' }, action_authorized: false } };
+      }
+      reqMaxInlineBrakeHops = clean.max_inline_brake_hops;
+      delete clean.max_inline_brake_hops;
+    }
     return {
       clean,
       directives: {
@@ -2211,6 +2523,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         includeHandles: reqIncludeHandles,
         expandTarget: reqExpandTarget,
         target: reqTarget,
+        maxInlineBrakeHops: reqMaxInlineBrakeHops,
       },
     };
   };
@@ -2226,6 +2539,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const budgetStrategy = opts.budgetStrategy ?? defaultBudgetStrategy;
     const limit = opts.outputBudgetLimit !== undefined ? opts.outputBudgetLimit : projectedOutputBudgetLimit;
     const target = opts.target ?? undefined;
+    const maxInlineBrakeHops = opts.maxInlineBrakeHops !== undefined ? opts.maxInlineBrakeHops : defaultMaxInlineBrakeHops;
     const includeHandles = opts.includeHandles !== undefined ? opts.includeHandles : (target ? false : true);
 
     if (isOverview) {
@@ -2306,11 +2620,12 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
 
     if (humanOutput) {
       let renderSource = result;
-      if (target && view === 'body' && result?.view === 'body' && compactView) {
+      if ((target || maxInlineBrakeHops !== undefined) && view === 'body' && result?.view === 'body' && compactView) {
         try {
           renderSource = compactView.compactReadResult(result, {
-            target,
+            ...(target ? { target } : {}),
             includeHandles: false,
+            ...(maxInlineBrakeHops !== undefined ? { maxInlineBrakeHops } : {}),
             ...(limit !== null && budgetStrategy === 'degrade' ? { maxBytes: limit, budgetStrategy: 'degrade' } : {}),
             envelope: rawResult?.envelope,
           });
@@ -2337,6 +2652,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
                   budgetStrategy: 'degrade',
                   includeHandles: false,
                   ...(target ? { target } : {}),
+                  ...(maxInlineBrakeHops !== undefined ? { maxInlineBrakeHops } : {}),
                   envelope: rawResult?.envelope,
                 });
                 const cand = renderReadHuman(deg, { noWrap, context: ctx }) + '\n';
@@ -2377,7 +2693,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
 
     let shown = result;
     const isProjectableBody = view === 'body' && result?.view === 'body' && ['ready', 'catalog_only'].includes(result.status);
-    if ((useCompact || target !== undefined) && isProjectableBody) {
+    if ((useCompact || target !== undefined || maxInlineBrakeHops !== undefined) && isProjectableBody) {
       if (compactView) {
         const upstreamStrategy = budgetStrategy === 'degrade' ? 'degrade' : 'reject';
         try {
@@ -2386,6 +2702,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             budgetStrategy: upstreamStrategy,
             includeHandles,
             ...(target ? { target } : {}),
+            ...(maxInlineBrakeHops !== undefined ? { maxInlineBrakeHops } : {}),
             envelope: rawResult?.envelope,
           });
         } catch (err) {
@@ -2408,6 +2725,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             maxBytes: limit,
             budgetStrategy: 'degrade',
             includeHandles,
+            ...(maxInlineBrakeHops !== undefined ? { maxInlineBrakeHops } : {}),
             envelope: rawResult?.envelope,
           });
         } catch (err) {
@@ -2691,7 +3009,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           const directives = extracted.directives;
           req = extracted.clean;
           const userReqBudget = Number.isSafeInteger(req.budget_bytes) ? req.budget_bytes : null;
-          const useReqProjBudget = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || directives.target !== null || req.mode === 'overview') && view === 'body' && userReqBudget !== null && userReqBudget > 0;
+          const useReqProjBudget = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || directives.target !== null || directives.maxInlineBrakeHops !== undefined || req.mode === 'overview') && view === 'body' && userReqBudget !== null && userReqBudget > 0;
           // Expand by handle_id across whichever allowlisted slot issued it.
           if (req.handle_id !== undefined) {
             if (req.mode !== 'expand' || (req.handle !== undefined && req.handle !== null)) {
@@ -2745,6 +3063,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
               budgetStrategy: directives.budgetStrategy,
               includeHandles: directives.includeHandles ?? (effectiveTarget ? false : undefined),
               target: effectiveTarget,
+              maxInlineBrakeHops: directives.maxInlineBrakeHops,
               outputBudgetLimit: useReqProjBudget ? userReqBudget : null,
             });
             code = Math.max(code, projectedBudgetExceeded ? Math.max(res.code, 1) : res.code);
@@ -2888,6 +3207,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             budgetStrategy: directives.budgetStrategy,
             includeHandles: directives.includeHandles,
             target: directives.target ?? undefined,
+            maxInlineBrakeHops: directives.maxInlineBrakeHops,
             outputBudgetLimit: useReqProjBudget ? userReqBudget : null,
           });
           code = Math.max(code, projectedBudgetExceeded ? Math.max(res.code, 1) : res.code);
@@ -3242,7 +3562,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         }
         const effectiveTarget = directives.target ?? ((expandedByHandleId && directives.compact) ? (resolvedHandleTarget ?? undefined) : undefined);
         const userReqBudget = Number.isSafeInteger(request.budget_bytes) ? request.budget_bytes : null;
-        const useReqProjBudget = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || effectiveTarget !== undefined) && view === 'body' && userReqBudget !== null && userReqBudget > 0;
+        const useReqProjBudget = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || effectiveTarget !== undefined || directives.maxInlineBrakeHops !== undefined) && view === 'body' && userReqBudget !== null && userReqBudget > 0;
         const effectiveReq = useReqProjBudget ? { ...request, budget_bytes: Math.max(userReqBudget, RAW_PROJECTED_CEILING) } : request;
         code = Math.max(code, await read(effectiveReq, {
           outputBudgetLimit: useReqProjBudget ? userReqBudget : null,
@@ -3251,6 +3571,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             budgetStrategy: directives.budgetStrategy,
             includeHandles: directives.includeHandles ?? (effectiveTarget ? false : undefined),
             target: effectiveTarget,
+            maxInlineBrakeHops: directives.maxInlineBrakeHops,
           },
         }));
       }
@@ -3269,9 +3590,11 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   const userBudget = Number(budgetText);
   // For projected human/compact/degrade/overview/expand-target body reads, fetch from Core under a
   // strict DoS raw ceiling while bounding the actual projected output to the caller's budget.
-  const useProjectedBudget = (humanOutput || options['--compact'] === true || defaultBudgetStrategy === 'degrade' || mode === 'overview' || expandTargetSpec !== null) && view === 'body' && userBudget > 0;
+  const useProjectedBudget = (humanOutput || options['--compact'] === true || defaultBudgetStrategy === 'degrade' || defaultMaxInlineBrakeHops !== undefined || mode === 'overview' || expandTargetSpec !== null) && view === 'body' && userBudget > 0;
   const effectiveRawBudget = useProjectedBudget ? Math.max(userBudget, RAW_PROJECTED_CEILING) : userBudget;
-  const readBudgetOpts = useProjectedBudget ? { outputBudgetLimit: userBudget, presentOpts: { budgetStrategy: defaultBudgetStrategy } } : { presentOpts: { budgetStrategy: defaultBudgetStrategy } };
+  const readBudgetOpts = useProjectedBudget
+    ? { outputBudgetLimit: userBudget, presentOpts: { budgetStrategy: defaultBudgetStrategy, maxInlineBrakeHops: defaultMaxInlineBrakeHops } }
+    : { presentOpts: { budgetStrategy: defaultBudgetStrategy, maxInlineBrakeHops: defaultMaxInlineBrakeHops } };
 
   if (expandTargetSpec) {
     return runSingleExpandTarget(expandTargetSpec, userBudget, { budgetStrategy: defaultBudgetStrategy, includeHandles: false });

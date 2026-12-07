@@ -1,6 +1,6 @@
 {
   "name": "@aikdna/kdna-cli",
-  "version": "0.47.6",
+  "version": "0.47.7",
   "description": "Official KDNA CLI: author (init, validate-input, create), selectively read (--mode catalog|exact_selection, --compact, --format human), password-protect/unprotect (protect, unprotect), and diff .kdna judgment assets offline with no account required.",
   "type": "commonjs",
   "bin": {
@@ -18,6 +18,8 @@
     "src/source-input.js",
     "src/draft.js",
     "src/lint-core.js",
+    "src/sidecars.js",
+    "src/activate.js",
     "src/protect.js",
     "src/diff.js",
     "src/human.js",
@@ -31,7 +33,7 @@
     "examples/team-update/README.md"
   ],
   "scripts": {
-    "build": "node --check src/cli.js && node --check src/public-cli.js && node --check src/authored-input.js && node --check src/source-input.js && node --check src/draft.js && node --check src/lint-core.js && node --check src/protect.js && node --check src/diff.js && node --check src/human.js",
+    "build": "node --check src/cli.js && node --check src/public-cli.js && node --check src/authored-input.js && node --check src/source-input.js && node --check src/draft.js && node --check src/lint-core.js && node --check src/sidecars.js && node --check src/activate.js && node --check src/protect.js && node --check src/diff.js && node --check src/human.js",
     "check:surface": "node scripts/check-surface.cjs",
     "check:inventory": "node scripts/check-inventory.cjs",
     "check:packaged-readme": "node scripts/check-packaged-readme.js",
@@ -67,8 +69,8 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@aikdna/kdna-core": "0.37.15",
-    "@aikdna/kdna-read": "0.13.9"
+    "@aikdna/kdna-core": "0.37.16",
+    "@aikdna/kdna-read": "0.13.10"
   },
   "directories": {
     "doc": "docs",
@@ -80,6 +82,7 @@
     "./draft": "./src/draft.js",
     "./diff": "./src/diff.js",
     "./lint-core": "./src/lint-core.js",
+    "./sidecars": "./src/sidecars.js",
     "./package.json": "./package.json"
   }
 }

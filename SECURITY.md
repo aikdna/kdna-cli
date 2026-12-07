@@ -2,18 +2,18 @@
 
 ## Supported versions
 
-The current `@aikdna/kdna-cli` `0.47.x` line (`0.47.6`, `0.47.5`, `0.47.4`, `0.47.3`, `0.47.2`, `0.47.1`, `0.47.0`), `0.46.x` line (`0.46.0`), `0.45.x` line (`0.45.2`, `0.45.1`, `0.45.0`), `0.44.x` line (`0.44.0`), and `0.43.x` line (`0.43.5`) are supported; earlier
+The current `@aikdna/kdna-cli` `0.47.x` line (`0.47.7`, `0.47.6`, `0.47.5`, `0.47.4`, `0.47.3`, `0.47.2`, `0.47.1`, `0.47.0`), `0.46.x` line (`0.46.0`), `0.45.x` line (`0.45.2`, `0.45.1`, `0.45.0`), `0.44.x` line (`0.44.0`), and `0.43.x` line (`0.43.5`) are supported; earlier
 pre-`0.6.0` (`<= 0.36.1`) and `0.40.x`–`0.42.x` releases are unsupported.
 Reports should identify the exact package version or source commit affected.
 
 ## Current source boundary
 
-`@aikdna/kdna-cli@0.47.6` supports local offline `init`, `compile`,
-`validate-input`, `lint`, `create`, `export-draft`, `draft-patch`, `protect`, `unprotect`, `diff`, `review`, `convert`, `source-open`,
+`@aikdna/kdna-cli@0.47.7` supports local offline `init`, `compile`,
+`validate-input`, `lint`, `create`, `export-draft`, `draft-patch`, `activate`, `attribution-check`, `proposal-check`, `proposal-pack`, `protect`, `unprotect`, `diff`, `review`, `convert`, `source-open`,
 `source-pack`, `inspect`, `validate`, `read`, `doctor`, and `explain`, including a process-local
 retained Read session (`read --session`). It delegates native container
 production, admission, disclosure, migration, and Source operations to the exact
-`@aikdna/kdna-core@0.37.15` and `@aikdna/kdna-read@0.13.9` archives bound in
+`@aikdna/kdna-core@0.37.16` and `@aikdna/kdna-read@0.13.10` archives bound in
 [`public-contract-binding.json`](./public-contract-binding.json). Matching
 version strings alone do not substitute for those archive digests.
 

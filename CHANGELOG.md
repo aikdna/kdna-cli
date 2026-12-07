@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.47.7
+
+- Binds Core `0.37.16` and Read `0.13.10` under the pre-`1.0` 3-package exact-pin atomic lockstep policy (`@aikdna/kdna-core`, `@aikdna/kdna-read`, `@aikdna/kdna-cli` until `1.0` ABI stabilization).
+- Adds atomic live activation and rollback (`kdna activate <candidate.kdna> --target <live.kdna>` and `kdna activate --restore <archived.kdna> --target <live.kdna>`): enforces exclusive `<target>.lock` (`KDNA_ACTIVATE_LOCKED`), pre-switch `--expect-a <sha256:...>` verification (`KDNA_ACTIVATE_EXPECT_MISMATCH`), `asset_uid`/`asset_id` lineage verification (`KDNA_ACTIVATE_LINEAGE_MISMATCH`), SemVer monotonicity (`KDNA_ACTIVATE_VERSION_NOT_MONOTONIC`, with `--allow-same-version`), candidate/target Core admission and `system_warnings` + semantic `diff_summary` / `affected_by_change`, immutable `0o400` content-addressed backups in `--archive-dir` (default `<dirname(target)>/.kdna-archive/`), and atomic same-filesystem `fs.rename` swap across plaintext and password-protected assets (including passphrase rotation via `--left-password-*` / `--right-password-*`).
+- Adds opt-in transitive brake hop-folding (`kdna read --max-inline-brake-hops <int>` and `--session` `max_inline_brake_hops`) delegating to `@aikdna/kdna-read/compact-view`, keeping `0`-hop selected judgments and `<= N`-hop direct `conflict`/`qualify` brakes inline while folding `>= (N+1)`-hop transitive closures into explicit `folded_transitive_judgments` stubs (excluding folded stubs from `loaded_judgment_ids` until expanded) across JSON and `--format human`.
+- Exports pure-JS zero-`node:*` `@aikdna/kdna-cli/sidecars` (`validateAttributionTrace`, `validateProposalEnvelope`, `compileProposalsFromAttribution`) and adds `kdna attribution-check <attribution.json> [--receipt <read.json>]`, `kdna proposal-check <proposal.json>`, and `kdna proposal-pack --from-attribution <attribution.json> [--receipt <...>] --output <file.json|dir>` (`0o600`), plus direct `kdna.proposal/1.0.0` (`RFC-0023` Track A `agent_suggested`, `auto_apply_allowed: false`, zero `confirmation_record`) application in `kdna draft-patch --patch <proposal.json>`.
+
 ## 0.47.6
 
 - Retains exact published companion archives `@aikdna/kdna-core@0.37.15` and `@aikdna/kdna-read@0.13.9`.
