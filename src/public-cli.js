@@ -25,7 +25,10 @@ const {
   compactReadResult, buildReviewDocument,
   renderReviewHuman, ERROR_CODES, pluralJudgments, extractReadingSections, summarizeDeferredFromIndex,
 } = require('./human.js');
-const { readSourceEdits, CHECKSUMS_ENTRY, classifySourceContainer, containerHasEntry, verifyRfc0024Container } = require('./source-input.js');
+const {
+  readSourceEdits, CHECKSUMS_ENTRY, classifySourceContainer, containerHasEntry,
+  readZipEntryTable, recompressTier0Entries, verifyRfc0024Container,
+} = require('./source-input.js');
 const { Readable, Writable } = require('node:stream');
 const binding = require('../public-contract-binding.json');
 let _protect = null, _diff = null, _pull = null, _testSuite = null, _resolve = null, _sectionsNode = null, _sectionsBytesNode = null, _retainedCore = null, _retainedRead = null, _creationNode = null, _sourceNode = null, _migrationNode = null;
@@ -345,11 +348,12 @@ const COMMAND_HELP = {
   ],
   pull: [
     'kdna pull <owner/slug | slug> [--version <semver>] [--lang <lang>] [--out <file.kdna> | --dir <dir>]',
-    '  [--index-url <https-url | local-test-url-or-file>] [--format json|human] [--no-wrap] [--json]',
+    '  [--force] [--index-url <https-url | local-test-url-or-file>] [--format json|human] [--no-wrap] [--json]',
     '  Account-free retrieval from https://kdnahub.com/index.json (or an explicit --index-url): resolves',
     '  <owner>/<slug> (or unambiguous <slug>), downloads to a temporary file in the destination directory,',
-    '  verifies exact byte-for-byte SHA-256 and full 0.6.0 container structural admission BEFORE atomically',
-    '  placing the output file. Refuses insecure remote http:// and symlink targets.',
+    '  verifies exact byte-for-byte SHA-256, asset_id/asset_version parity, and full 0.6.0 container admission',
+    '  BEFORE placing the output file. Refuses to overwrite existing files unless --force is passed, enforces',
+    '  HTTPS host allowlist & private/loopback/metadata IP blocking on every redirect hop, and refuses symlinks.',
   ],
   test: [
     'kdna test <asset.kdna> --suite <suite.json> --allow-read [--format json|human] [--no-wrap] [--json]',
@@ -363,9 +367,10 @@ const COMMAND_HELP = {
     '  [--hard-floor <role> ...] [--judgment-id <id[,id...]>] [--report-only] [--format json|human] [--no-wrap] [--json]',
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
     '  Deterministic offline multi-asset layer resolution (layers ordered highest priority first; explicit file paths only).',
-    '  Merges effective judgment catalog with overridden_by provenance, detects cross-layer same-ID overrides,',
-    '  topic/stance tensions, and conflict/qualify brake edges, enforces --hard-floor (exit 2 KDNA_HARD_FLOOR_CONFLICT',
-    '  unless --report-only), and emits the effective judgments + mandatory brake closure view.',
+    '  Merges effective judgment catalog with overridden_by provenance, enforces order-independent --hard-floor protection',
+    '  against same-ID overrides, opposing-polarity conflicts, and cross-layer conflict/qualify/superseded_by edges',
+    '  (exit 2 KDNA_HARD_FLOOR_CONFLICT unless --report-only), and emits effective judgments + mandatory brake closure.',
+    '  Note: natural-language topic/stance tension checks are advisory lexical heuristics (not a semantic completeness proof).',
   ],
   plan: ['plan/load are unavailable until public Plan admission and execution exist.'],
   load: ['plan/load are unavailable until public Plan admission and execution exist.'],
@@ -482,7 +487,7 @@ function parse(argv) {
   ]);
   const booleanFlags = new Set([
     '--allow-create', '--allow-read', '--allow-source', '--allow-lossy', '--allow-same-version',
-    '--report-only',
+    '--report-only', '--force',
     '--json', '--session',
     '--system', '--compact', '--example', '--verbose', '--metadata',
     '--closure', '--no-closure', '--staleness',
@@ -584,7 +589,7 @@ function parse(argv) {
     : command === 'attribution-check' ? ['--receipt', '--format', '--no-wrap', '--json']
     : command === 'proposal-check' ? ['--format', '--no-wrap', '--json']
     : command === 'proposal-pack' ? ['--from-attribution', '--receipt', '--output', '--format', '--no-wrap', '--json']
-    : command === 'pull' ? ['--index-url', '--version', '--lang', '--out', '--dir', '--format', '--no-wrap', '--json']
+    : command === 'pull' ? ['--index-url', '--version', '--lang', '--out', '--dir', '--force', '--format', '--no-wrap', '--json']
     : command === 'test' ? ['--suite', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'resolve' ? ['--layer', '--hard-floor', '--judgment-id', '--allow-read', '--report-only', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'protect' ? ['--output', '--format', '--no-wrap', '--json', ...sharedPw]
@@ -1029,7 +1034,7 @@ function reconcileConclusionResults(sourcePayload, editedPayload) {
 // producer, then re-admits the result as a whole public asset before anything is
 // saved. Core's producer reads from a path, so the packed bytes pass through a
 // private temporary directory that is always removed.
-async function refreshContainerChecksums(packedBytes, assertActive) {
+async function refreshContainerChecksums(packedBytes, assertActive, { compression = 'none' } = {}) {
   const fs = require('node:fs');
   const os = require('node:os');
   const path = require('node:path');
@@ -1043,10 +1048,21 @@ async function refreshContainerChecksums(packedBytes, assertActive) {
     fs.writeFileSync(target, packedBytes, { mode: 0o600 });
     assertActive();
     const produceRequest = admitSectionRequest({ request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: 100000000, mode: 'whole_asset', selection: null, handle: null });
-    const produced = await createSectionChecksumsNode(target, produceRequest, createSectionReadAuthority(() => { assertActive(); return true; }));
+    const authority = createSectionReadAuthority(() => { assertActive(); return true; });
+    const produced = compression && compression !== 'none'
+      ? await createSectionChecksumsNode(target, produceRequest, authority, { compression })
+      : await createSectionChecksumsNode(target, produceRequest, authority);
     assertActive();
     if (produced.status !== 'produced' || !produced.bytes) return { status: 'failed', stage: 'checksums_produce', core: { status: produced.status, reason: produced.reason ?? null, diagnostic: produced.diagnostic ?? null }, packed_A };
-    const bytes = new Uint8Array(produced.bytes);
+    let bytes = new Uint8Array(produced.bytes);
+    let recompressed = false;
+    if ((compression === 'rfc0024-tier0' || compression === 'rfc0024-tier1') && !verifyRfc0024Container(bytes, compression).ok) {
+      const candidate = recompressTier0Entries(bytes);
+      if (candidate) {
+        bytes = candidate;
+        recompressed = true;
+      }
+    }
     const checkRequest = admitSectionRequest({ request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: 100000000, mode: 'whole_asset', selection: null, handle: null });
     const checked = await admitSectionBytesNode(bytes, checkRequest, createNativeSectionByteReadAuthority(() => { assertActive(); return true; }));
     assertActive();
@@ -1059,7 +1075,7 @@ async function refreshContainerChecksums(packedBytes, assertActive) {
       bytes,
       packed_A,
       output_digests: {
-        A: outDigests.A ?? refreshed_A,
+        A: recompressed ? refreshed_A : (outDigests.A ?? refreshed_A),
         ...(outDigests.C ? { C: outDigests.C } : {}),
         ...(outDigests.E ? { E: outDigests.E } : {}),
       },
@@ -1254,6 +1270,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       lang: options['--lang'],
       outOption: options['--out'],
       dirOption: options['--dir'],
+      force: options['--force'] === true,
       assertActive,
     });
     if (options['--format'] === 'human') await write(renderPullHuman(pullRes, { noWrap }) + '\n');
@@ -1733,7 +1750,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     }
     let checksumsInfo = null;
     if (options['--no-checksums'] !== true) {
-      const refreshed = await refreshContainerChecksums(produced.bytes, assertActive);
+      const refreshed = await refreshContainerChecksums(produced.bytes, assertActive, { compression });
       assertActive();
       if (refreshed.status !== 'produced') {
         await emitCreate({ status: 'rejected', code: 'KDNA_SOURCE_CHECKSUMS_REFRESH_FAILED', stage: refreshed.stage, core: refreshed.core ?? null, action_authorized: false, creation_accepted: false });
@@ -1748,6 +1765,13 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       } : produced.evidence;
       produced = { ...produced, bytes: refreshed.bytes, evidence: updatedEvidence };
       checksumsInfo = { status: 'generated', entry: CHECKSUMS_ENTRY, signed: false, self_check: 'accepted' };
+    }
+    if (compression !== 'none') {
+      const verifiedFinal = verifyRfc0024Container(produced.bytes, compression);
+      if (!verifiedFinal.ok) {
+        await emitCreate(compressionUnsupportedRejection(verifiedFinal.reason));
+        return 1;
+      }
     }
     let saved;
     try { saved = await saveNewAsset(options['--output'], produced.bytes, assertActive); }
@@ -2562,10 +2586,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       const outerSummary = readUnencryptedManifestSummary(probeBytes);
       let outerManifest = null;
       try {
-        const { readStoredContainer } = require('./source-input.js');
-        const sc = readStoredContainer(probeBytes);
-        const mEntry = sc?.entries?.find(e => e.name === 'kdna.json');
-        if (mEntry) outerManifest = JSON.parse(mEntry.data.toString('utf8'));
+        const entries = readZipEntryTable(probeBytes);
+        const mEntry = entries?.get('kdna.json');
+        if (mEntry?.decoded) outerManifest = JSON.parse(mEntry.decoded.toString('utf8'));
       } catch { outerManifest = null; }
       const nodes = Array.isArray(view.ir?.nodes) ? view.ir.nodes : [];
       const decl = nodes.find(n => n.role === 'asset_declaration')?.value ?? {};

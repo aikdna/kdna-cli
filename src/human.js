@@ -299,8 +299,8 @@ const ERROR_CODES = Object.freeze({
   KDNA_OUTPUT_EXISTS: {
     category: 'io',
     exit_code: 1,
-    summary: 'The target --output path already exists; KDNA CLI never overwrites existing files.',
-    next: 'Choose a new --output filename (for example bump the version suffix) so earlier artifacts stay preserved.',
+    summary: 'The target output path already exists; KDNA CLI refuses to overwrite existing files by default.',
+    next: 'Choose a new output filename (for example bump the version suffix) so earlier artifacts stay preserved, or pass `--force` with `kdna pull` if overwriting is intended.',
   },
   KDNA_SAVE_FAILED: {
     category: 'io',
@@ -695,8 +695,8 @@ const ERROR_CODES = Object.freeze({
   KDNA_HARD_FLOOR_CONFLICT: {
     category: 'resolution',
     exit_code: 2,
-    summary: 'A lower-priority layer attempted to override or contradict a judgment in a `--hard-floor` layer.',
-    next: 'Remove or reconcile the conflicting judgment in the lower layer, or pass `--report-only` to inspect without failing closed.',
+    summary: 'Another layer attempted to override, contradict, qualify, or supersede a judgment in a `--hard-floor` layer (enforced regardless of `--layer` order).',
+    next: 'Remove or reconcile the conflicting judgment or edge in the non-hard-floor layer, or pass `--report-only` to inspect without failing closed.',
   },
   KDNA_COMPRESSION_UNSUPPORTED: {
     category: 'authoring',
@@ -3122,6 +3122,9 @@ function renderResolve(result, options = {}) {
       const stmtPart = edge.statement ? ` — ${edge.statement}` : '';
       lines.push(wrap(`  - [${edge.kind}] (${edge.source_layer}) ${edge.from} -> ${edge.to}${stmtPart}`, '', WIDTH, wrapOpts));
     }
+  }
+  if (result.heuristic_tension_note) {
+    lines.push('', wrap(`Note: ${result.heuristic_tension_note}`, '', WIDTH, wrapOpts));
   }
   if (hardConflicts.length > 0 && !result.report_only) {
     lines.push('', wrap('Next: ' + nextStep('KDNA_HARD_FLOOR_CONFLICT', 'resolve'), '', WIDTH, wrapOpts));

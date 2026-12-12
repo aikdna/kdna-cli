@@ -190,12 +190,15 @@ test('readBoundedFile, readAssetBytes, readPasswordSource, saveNewAsset, and --a
     assert.equal(badPathArg.code, 2);
     assert.equal(badPathArg.json.code, 'KDNA_ARGUMENT_INVALID');
 
-    // readPasswordSource refuses symlinked password files
+    // readPasswordSource refuses symlinked password files and oversized password files (>4096 bytes)
     const pwFile = path.join(dir, 'pw.txt');
     const pwLink = path.join(dir, 'pw-link.txt');
+    const pwHuge = path.join(dir, 'pw-huge.txt');
     fs.writeFileSync(pwFile, 'passphrase-123\n');
     fs.symlinkSync(pwFile, pwLink);
+    fs.writeFileSync(pwHuge, 'A'.repeat(4097) + '\n');
     assert.throws(() => readPasswordSource({ file: pwLink }), { code: 'KDNA_PASSWORD_SOURCE_UNREADABLE' });
+    assert.throws(() => readPasswordSource({ file: pwHuge }), { code: 'KDNA_PASSWORD_INVALID' });
 
     // saveNewAsset refuses existing leaf symlink
     await assert.rejects(saveNewAsset(leafSymlink, Buffer.from('x')), { message: 'KDNA_OUTPUT_EXISTS' });
@@ -298,6 +301,7 @@ test('activate replaces read-only 0o400 targets cleanly on POSIX and handles Win
         const entry = files.get(filePath);
         if (!entry) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
         return {
+          mode: entry.mode,
           isSymbolicLink: () => Boolean(entry.isSymlink),
           isFile: () => !entry.isSymlink,
         };
@@ -354,7 +358,7 @@ test('activate replaces read-only 0o400 targets cleanly on POSIX and handles Win
   assert.ok(simA.chmodCalls.some(c => c.filePath === destWin && c.mode === 0o400));
 
   // Case B: MoveFileExW refuses replacing existing target (EEXIST), falls back to rollback-safe 2-step swap
-  const simB = makeMockWinFs(new Map([[destWin, { bytes: Buffer.from('old-v1'), mode: 0o644 }]]), {
+  const simB = makeMockWinFs(new Map([[destWin, { bytes: Buffer.from('old-rev1'), mode: 0o644 }]]), {
     onRename({ src, dst, files }) {
       if (src.includes('.stage-') && dst === destWin && files.has(destWin)) {
         return Object.assign(new Error('EEXIST'), { code: 'EEXIST' });
@@ -362,18 +366,18 @@ test('activate replaces read-only 0o400 targets cleanly on POSIX and handles Win
       return null;
     },
   });
-  await writeAtomicFile(destWin, Buffer.from('new-v2'), 0o400, () => {}, {
+  await writeAtomicFile(destWin, Buffer.from('new-rev2'), 0o400, () => {}, {
     fsPromises: simB.fsPromises,
     platform: 'win32',
     sleep: async () => {},
     randomId: () => 'stage-b',
   });
-  assert.deepEqual(simB.files.get(destWin).bytes, Buffer.from('new-v2'));
+  assert.deepEqual(simB.files.get(destWin).bytes, Buffer.from('new-rev2'));
   assert.equal(simB.files.get(destWin).mode, 0o400);
   assert.equal(simB.files.size, 1);
 
-  // Case C: If second rename fails mid-swap, rollback restores original destWin intact!
-  const simC = makeMockWinFs(new Map([[destWin, { bytes: Buffer.from('precious-live'), mode: 0o644 }]]), {
+  // Case C: If second rename fails mid-swap on a 0o400 destination, rollback restores both bytes AND original 0o400 mode!
+  const simC = makeMockWinFs(new Map([[destWin, { bytes: Buffer.from('precious-live'), mode: 0o400 }]]), {
     onRename({ src, dst }) {
       if (src.includes('.stage-') && dst === destWin) {
         return Object.assign(new Error('EPERM'), { code: 'EPERM' });
@@ -391,6 +395,7 @@ test('activate replaces read-only 0o400 targets cleanly on POSIX and handles Win
     { code: 'EPERM' },
   );
   assert.deepEqual(simC.files.get(destWin).bytes, Buffer.from('precious-live'));
+  assert.equal(simC.files.get(destWin).mode, 0o400, 'Windows rollback must restore original 0o400 read-only mode');
   assert.equal(simC.files.size, 1);
 
   // Case D: Windows symlink destPath is refused without overwriting

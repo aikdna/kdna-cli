@@ -376,6 +376,54 @@ async function saveNewAsset(file, bytes, assertActive = () => {}, options = {}) 
   return { cleanup: 'complete' };
 }
 
+const DARWIN_SYSTEM_SYMLINKS = new Map([
+  ['/var', 'private/var'],
+  ['/tmp', 'private/tmp'],
+  ['/etc', 'private/etc'],
+]);
+
+async function checkDirectoryChainNoSymlinks(targetDir, { platform = process.platform, fsPromises = fs } = {}) {
+  if (!isValidPathString(targetDir)) {
+    return { ok: false, reason: 'invalid_path', path: targetDir };
+  }
+  const p = pathModuleFor(platform);
+  let resolved;
+  try {
+    resolved = normalizePathForPlatform(targetDir, platform);
+  } catch {
+    return { ok: false, reason: 'invalid_path', path: targetDir };
+  }
+  const parsed = p.parse(resolved);
+  const rel = resolved.slice(parsed.root.length);
+  const segments = rel.split(p.sep).filter(Boolean);
+  let cursor = parsed.root;
+  for (const seg of segments) {
+    cursor = p.join(cursor, seg);
+    let st;
+    try {
+      st = await fsPromises.lstat(cursor);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        return { ok: true };
+      }
+      return { ok: false, reason: 'stat_failed', path: cursor };
+    }
+    if (st.isSymbolicLink()) {
+      if (platform === 'darwin' && DARWIN_SYSTEM_SYMLINKS.has(cursor)) {
+        try {
+          const linkTarget = await fsPromises.readlink(cursor);
+          if (linkTarget === DARWIN_SYSTEM_SYMLINKS.get(cursor)) continue;
+        } catch { /* fall through to refuse */ }
+      }
+      return { ok: false, reason: 'symlink_ancestor', path: cursor };
+    }
+    if (!st.isDirectory()) {
+      return { ok: false, reason: 'not_directory', path: cursor };
+    }
+  }
+  return { ok: true };
+}
+
 module.exports = {
   parseJsonBytes,
   readAuthoredInput,
@@ -388,4 +436,5 @@ module.exports = {
   isSameCanonicalPath,
   isPathInsideRoot,
   validateExplicitFilePath,
+  checkDirectoryChainNoSymlinks,
 };

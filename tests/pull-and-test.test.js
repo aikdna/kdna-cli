@@ -11,6 +11,7 @@ const { Readable, Writable } = require('node:stream');
 
 const { run } = require('../src/public-cli.js');
 const { parsePullTarget, validatePullTransportUrl } = require('../src/pull.js');
+const { buildJudgmentCorpusMap } = require('../src/test-suite.js');
 
 async function invoke(argv, { input = '' } = {}) {
   const chunks = [];
@@ -695,15 +696,283 @@ test('kdna test --suite: deterministic regression & brake-closure CI gate, failu
       delete process.env.KDNA_SUITE_TEST_PW;
     }
 
-    // 7. Check docs/examples/kdna-ci.yml template integrity
+    // 7. Check docs/examples/kdna-ci.yml template integrity (pinned 40-char SHAs, --ignore-scripts, env vars)
     const ciTemplatePath = path.join(__dirname, '..', 'docs', 'examples', 'kdna-ci.yml');
     assert.equal(fs.existsSync(ciTemplatePath), true);
     const ciTemplate = fs.readFileSync(ciTemplatePath, 'utf8');
-    assert.match(ciTemplate, /kdna lint .*--closure/);
-    assert.match(ciTemplate, /kdna diff .*--format human/);
-    assert.match(ciTemplate, /kdna test .*--suite/);
+    assert.match(ciTemplate, /actions\/checkout@[0-9a-f]{40}/);
+    assert.match(ciTemplate, /actions\/setup-node@[0-9a-f]{40}/);
+    assert.match(ciTemplate, /npm install --global --ignore-scripts "\$KDNA_CLI_PKG"/);
+    assert.match(ciTemplate, /kdna lint "\$ASSET_PATH" --closure/);
+    assert.match(ciTemplate, /kdna diff \.kdna-ci-tmp\/base\.kdna "\$ASSET_PATH" --format human/);
+    assert.match(ciTemplate, /kdna test "\$ASSET_PATH" --suite "\$SUITE_PATH"/);
     assert.doesNotMatch(ciTemplate, /\/Users\//);
+
+    // 8. buildJudgmentCorpusMap resolves exception `when` and `condition_refs` text for content_assertions
+    const syntheticView = {
+      ir: {
+        nodes: [
+          {
+            role: 'condition',
+            target: { id: 'cond:exc-when' },
+            value: { id: 'cond:exc-when', expression: { statement: 'When emergency break-glass ticket is approved' } },
+          },
+          {
+            role: 'condition',
+            target: { id: 'cond:exc-extra' },
+            value: { id: 'cond:exc-extra', statement: 'When secondary pager confirms outage' },
+          },
+          {
+            role: 'judgment',
+            target: { id: 'j:exc-check' },
+            value: {
+              id: 'j:exc-check',
+              core_expression: { statement: 'Block unreviewed deploys.' },
+              exceptions: {
+                state: 'provided',
+                value: [{
+                  id: 'exc:1',
+                  statement: 'Allow hotfix path.',
+                  when: 'cond:exc-when',
+                  condition_refs: ['cond:exc-extra'],
+                }],
+              },
+            },
+          },
+        ],
+      },
+    };
+    const { corpusByJudgment } = buildJudgmentCorpusMap(syntheticView);
+    const excCorpus = corpusByJudgment.get('j:exc-check') || '';
+    assert.match(excCorpus, /emergency break-glass ticket is approved/);
+    assert.match(excCorpus, /secondary pager confirms outage/);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('kdna pull: SSRF host/IP/redirect blocking, default non-overwrite vs --force, parent symlink refusal, and asset_version parity', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-pull-hardening-'));
+  let srv = null;
+  try {
+    // 1. validatePullTransportUrl SSRF & allowlist matrix
+    // Allowed default hub hosts (including long GitHub signed redirect URL with %2F in query)
+    const longGitHubQuery = 'X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIA%2F20261212%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=' + 'a'.repeat(900);
+    const longSignedUrl = `https://objects.githubusercontent.com/github-production-release-asset-123/456?${longGitHubQuery}`;
+    assert.ok(longSignedUrl.length > 950 && longSignedUrl.length < 1500);
+    assert.equal(validatePullTransportUrl(longSignedUrl, { allowLocalTestSources: false }).ok, true);
+    for (const okUrl of [
+      'https://kdnahub.com/index.json',
+      'https://dl.aikdna.com/exemplars/work.kdna',
+      'https://github.com/aikdna/kdna-assets/releases/download/v1/a.kdna',
+      'https://release-assets.githubusercontent.com/r/a.kdna?sig=1%2F2',
+      'https://raw.githubusercontent.com/aikdna/kdna-assets/main/a.kdna',
+    ]) {
+      assert.equal(validatePullTransportUrl(okUrl, { allowLocalTestSources: false }).ok, true, okUrl);
+    }
+
+    // Non-allowlisted host blocked in default hub mode
+    assert.equal(validatePullTransportUrl('https://evil.example.com/a.kdna', { allowLocalTestSources: false }).reason, 'host_not_allowlisted');
+
+    // RL-03: aikdna.cn & subdomains unconditionally blocked (even with allowLocalTestSources: true)
+    assert.equal(validatePullTransportUrl('https://aikdna.cn/a.kdna', { allowLocalTestSources: true }).ok, false);
+    assert.equal(validatePullTransportUrl('https://dl.aikdna.cn/a.kdna', { allowLocalTestSources: true }).ok, false);
+
+    // Loopback, RFC-1918, link-local/metadata, IPv6 local, and obfuscated IPs unconditionally blocked on HTTPS
+    for (const badUrl of [
+      'https://127.0.0.1/a.kdna',
+      'https://localhost/a.kdna',
+      'https://[::1]/a.kdna',
+      'https://10.0.0.1/a.kdna',
+      'https://172.16.0.5/a.kdna',
+      'https://192.168.1.10/a.kdna',
+      'https://169.254.169.254/latest/meta-data',
+      'https://[::ffff:169.254.169.254]/a.kdna',
+      'https://[::ffff:127.0.0.1]/a.kdna',
+      'https://[fe80::1]/a.kdna',
+      'https://[fc00::1]/a.kdna',
+      'https://0.0.0.0/a.kdna',
+      'https://[::]/a.kdna',
+      'https://2130706433/a.kdna',
+      'https://0x7f000001/a.kdna',
+      'https://0177.0.0.1/a.kdna',
+      'https://metadata.google.internal/computeMetadata/v1/',
+    ]) {
+      assert.equal(validatePullTransportUrl(badUrl, { allowLocalTestSources: true }).ok, false, `must block ${badUrl}`);
+      assert.equal(validatePullTransportUrl(badUrl, { allowLocalTestSources: false }).ok, false, `must block ${badUrl}`);
+    }
+    // Cloud metadata over http:// MUST also be blocked even with allowLocalTestSources: true
+    assert.equal(validatePullTransportUrl('http://169.254.169.254/latest/meta-data', { allowLocalTestSources: true }).ok, false);
+
+    // 2. End-to-end server tests: redirect-hop SSRF, default non-overwrite vs --force, parent symlink, asset_version mismatch
+    const draftPath = path.join(dir, 'work.draft.json');
+    const sourceKdna = path.join(dir, 'source.kdna');
+    fs.writeFileSync(draftPath, JSON.stringify(makeRichDraft({ slug: 'pull-sec', version: '1.0.2' }), null, 2));
+    assert.equal((await invoke(['create', '--draft', draftPath, '--output', sourceKdna, '--allow-create'])).code, 0);
+    const validBytes = fs.readFileSync(sourceKdna);
+    const validSha = sha256Hex(validBytes);
+
+    srv = await startLocalServer((req, res) => {
+      if (req.url === '/index.json') {
+        const body = JSON.stringify({
+          schema: 'kdna.hub.index/1',
+          assets: [
+            {
+              owner: 'aikdna',
+              slug: 'pull-sec',
+              asset_id: 'asset:pull-sec',
+              version: '1.0.2',
+              editions: [{
+                lang: 'en',
+                filename: 'pull-sec-1.0.2.kdna',
+                url: `${srv.baseUrl}/good.kdna`,
+                sha256: validSha,
+                size_bytes: validBytes.length,
+              }],
+            },
+            {
+              owner: 'aikdna',
+              slug: 'version-spoof',
+              asset_id: 'asset:pull-sec',
+              version: '2.0.0',
+              editions: [{
+                lang: 'en',
+                filename: 'spoof-2.0.0.kdna',
+                url: `${srv.baseUrl}/good.kdna`,
+                sha256: validSha,
+                size_bytes: validBytes.length,
+              }],
+            },
+            {
+              owner: 'aikdna',
+              slug: 'ssrf-redirect-meta',
+              asset_id: 'asset:pull-sec',
+              version: '1.0.2',
+              editions: [{
+                lang: 'en',
+                filename: 'meta.kdna',
+                url: `${srv.baseUrl}/redir-meta`,
+                sha256: validSha,
+                size_bytes: validBytes.length,
+              }],
+            },
+            {
+              owner: 'aikdna',
+              slug: 'ssrf-redirect-cn',
+              asset_id: 'asset:pull-sec',
+              version: '1.0.2',
+              editions: [{
+                lang: 'en',
+                filename: 'cn.kdna',
+                url: `${srv.baseUrl}/redir-cn`,
+                sha256: validSha,
+                size_bytes: validBytes.length,
+              }],
+            },
+          ],
+        });
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+        res.end(body);
+        return;
+      }
+      if (req.url === '/redir-meta') {
+        res.writeHead(302, { location: 'https://169.254.169.254/latest/meta-data' });
+        res.end();
+        return;
+      }
+      if (req.url === '/redir-cn') {
+        res.writeHead(302, { location: 'https://dl.aikdna.cn/work.kdna' });
+        res.end();
+        return;
+      }
+      if (req.url === '/good.kdna') {
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': validBytes.length });
+        res.end(validBytes);
+        return;
+      }
+      res.writeHead(404);
+      res.end('Not Found');
+    });
+
+    const outDir = path.join(dir, 'out');
+    fs.mkdirSync(outDir);
+
+    // 2a. Redirect hop to metadata IP blocked
+    const metaRedir = await invoke([
+      'pull', 'aikdna/ssrf-redirect-meta',
+      '--index-url', `${srv.baseUrl}/index.json`,
+      '--dir', outDir,
+    ]);
+    assert.equal(metaRedir.code, 1);
+    assert.equal(metaRedir.json.code, 'KDNA_PULL_INSECURE_TRANSPORT');
+
+    // 2b. Redirect hop to aikdna.cn blocked
+    const cnRedir = await invoke([
+      'pull', 'aikdna/ssrf-redirect-cn',
+      '--index-url', `${srv.baseUrl}/index.json`,
+      '--dir', outDir,
+    ]);
+    assert.equal(cnRedir.code, 1);
+    assert.equal(cnRedir.json.code, 'KDNA_PULL_INSECURE_TRANSPORT');
+
+    // 2c. asset_version mismatch rejected (index claims 2.0.0, container is 1.0.2)
+    const verMismatch = await invoke([
+      'pull', 'aikdna/version-spoof',
+      '--version', '2.0.0',
+      '--index-url', `${srv.baseUrl}/index.json`,
+      '--dir', outDir,
+    ]);
+    assert.equal(verMismatch.code, 1);
+    assert.equal(verMismatch.json.code, 'KDNA_PULL_ADMISSION_FAILED');
+    assert.equal(verMismatch.json.reason, 'asset_version_mismatch');
+
+    // 2d. Default non-overwrite refuses existing file (KDNA_OUTPUT_EXISTS, exit 1) unless --force is passed
+    const existingFile = path.join(outDir, 'existing.kdna');
+    fs.writeFileSync(existingFile, 'DO_NOT_OVERWRITE_BY_DEFAULT');
+    const noForce = await invoke([
+      'pull', 'aikdna/pull-sec',
+      '--index-url', `${srv.baseUrl}/index.json`,
+      '--out', existingFile,
+    ]);
+    assert.equal(noForce.code, 1, noForce.text);
+    assert.equal(noForce.json.code, 'KDNA_OUTPUT_EXISTS');
+    assert.equal(fs.readFileSync(existingFile, 'utf8'), 'DO_NOT_OVERWRITE_BY_DEFAULT');
+
+    const withForce = await invoke([
+      'pull', 'aikdna/pull-sec',
+      '--index-url', `${srv.baseUrl}/index.json`,
+      '--out', existingFile,
+      '--force',
+    ]);
+    assert.equal(withForce.code, 0, withForce.text);
+    assert.equal(sha256Hex(existingFile), validSha);
+
+    // 2e. Intermediate symlinked parent directory on --dir and --out refused before mkdir/write
+    const realParent = path.join(dir, 'real-parent');
+    fs.mkdirSync(realParent);
+    const symParent = path.join(dir, 'sym-parent');
+    fs.symlinkSync(realParent, symParent);
+
+    const symDirPull = await invoke([
+      'pull', 'aikdna/pull-sec',
+      '--index-url', `${srv.baseUrl}/index.json`,
+      '--dir', path.join(symParent, 'nested-new'),
+    ]);
+    assert.equal(symDirPull.code, 1);
+    assert.equal(symDirPull.json.code, 'KDNA_PULL_SYMLINK_REFUSED');
+    assert.equal(fs.existsSync(path.join(realParent, 'nested-new')), false, 'must NOT mkdir through symlinked parent');
+
+    const realSub = path.join(realParent, 'sub');
+    fs.mkdirSync(realSub);
+    const symOutPull = await invoke([
+      'pull', 'aikdna/pull-sec',
+      '--index-url', `${srv.baseUrl}/index.json`,
+      '--out', path.join(symParent, 'sub', 'out.kdna'),
+    ]);
+    assert.equal(symOutPull.code, 1);
+    assert.equal(symOutPull.json.code, 'KDNA_PULL_SYMLINK_REFUSED');
+  } finally {
+    if (srv) await srv.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

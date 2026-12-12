@@ -2,10 +2,18 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
-const { isValidPathString, isSameCanonicalPath, isPathInsideRoot } = require('./authored-input.js');
+const {
+  isValidPathString,
+  isSameCanonicalPath,
+  isPathInsideRoot,
+  readBoundedFile,
+  checkDirectoryChainNoSymlinks,
+} = require('./authored-input.js');
 const { isProtectedBytes, readUnencryptedManifestSummary } = require('./protect.js');
 const { systemWarnings, affectedByChange } = require('./lint-core.js');
 const { diffViews } = require('./diff.js');
+
+const ACTIVATE_ASSET_LIMIT = 25 * 1024 * 1024;
 
 function sha256Prefixed(buf) {
   return 'sha256:' + createHash('sha256').update(buf).digest('hex');
@@ -103,6 +111,7 @@ async function writeAtomicFile(destPath, bytes, mode, assertActive = () => {}, d
       } catch (err) {
         if (!err || !WIN_REPLACE_RETRY_CODES.has(err.code)) throw err;
         let destStat = null;
+        let origDestMode = null;
         try {
           destStat = await fsPromises.lstat(destPath);
         } catch (statErr) {
@@ -110,6 +119,7 @@ async function writeAtomicFile(destPath, bytes, mode, assertActive = () => {}, d
         }
         if (destStat) {
           if (destStat.isSymbolicLink() || !destStat.isFile()) throw err;
+          if (Number.isInteger(destStat.mode)) origDestMode = destStat.mode & 0o777;
           try { await fsPromises.chmod(destPath, 0o600); } catch { /* best-effort clear READONLY */ }
         }
         let lastErr = err;
@@ -122,7 +132,12 @@ async function writeAtomicFile(destPath, bytes, mode, assertActive = () => {}, d
             break;
           } catch (retryErr) {
             lastErr = retryErr;
-            if (!retryErr || !WIN_REPLACE_RETRY_CODES.has(retryErr.code)) throw retryErr;
+            if (!retryErr || !WIN_REPLACE_RETRY_CODES.has(retryErr.code)) {
+              if (destStat && origDestMode !== null) {
+                try { await fsPromises.chmod(destPath, origDestMode); } catch { /* best-effort restore */ }
+              }
+              throw retryErr;
+            }
           }
         }
         if (!renamed && destStat && ['EEXIST', 'EPERM', 'EACCES'].includes(lastErr?.code)) {
@@ -132,13 +147,23 @@ async function writeAtomicFile(destPath, bytes, mode, assertActive = () => {}, d
             await fsPromises.rename(tmpPath, destPath);
             renamed = true;
           } catch (swapErr) {
-            try { await fsPromises.rename(rollbackPath, destPath); } catch { /* best-effort rollback */ }
+            try {
+              await fsPromises.rename(rollbackPath, destPath);
+              if (origDestMode !== null) {
+                try { await fsPromises.chmod(destPath, origDestMode); } catch { /* best-effort restore */ }
+              }
+            } catch { /* best-effort rollback */ }
             throw swapErr;
           }
           try { await fsPromises.chmod(rollbackPath, 0o600); } catch { /* ignore */ }
           try { await fsPromises.unlink(rollbackPath); } catch { /* ignore */ }
         }
-        if (!renamed) throw lastErr;
+        if (!renamed) {
+          if (destStat && origDestMode !== null) {
+            try { await fsPromises.chmod(destPath, origDestMode); } catch { /* best-effort restore */ }
+          }
+          throw lastErr;
+        }
       }
       await fsPromises.chmod(destPath, mode);
     }
@@ -190,6 +215,19 @@ async function activateAsset({
   }
 
   const targetDir = path.dirname(resolvedTarget);
+  const targetChain = await checkDirectoryChainNoSymlinks(targetDir);
+  if (!targetChain.ok) {
+    return {
+      status: 'rejected',
+      code: targetChain.reason === 'symlink_ancestor' ? 'KDNA_ACTIVATE_SYMLINK_REFUSED' : 'KDNA_SAVE_FAILED',
+      reason: targetChain.reason === 'symlink_ancestor' ? 'target_parent_symlink_ancestor' : targetChain.reason,
+      target: targetFile,
+      message: targetChain.reason === 'symlink_ancestor'
+        ? 'Parent directory chain of --target contains a symbolic link (symlinks refused).'
+        : `Cannot traverse parent directory for --target: ${targetDir}`,
+      action_authorized: false,
+    };
+  }
   let dirStat;
   try {
     dirStat = await fs.promises.lstat(targetDir);
@@ -460,6 +498,19 @@ async function activateAsset({
       const archiveDir = archiveDirOption !== undefined
         ? path.resolve(archiveDirOption)
         : path.join(targetDir, '.kdna-archive');
+      const archiveChain = await checkDirectoryChainNoSymlinks(archiveDir);
+      if (!archiveChain.ok) {
+        return {
+          status: 'rejected',
+          code: archiveChain.reason === 'symlink_ancestor' ? 'KDNA_ACTIVATE_SYMLINK_REFUSED' : 'KDNA_SAVE_FAILED',
+          archive_dir: archiveDir,
+          reason: archiveChain.reason,
+          message: archiveChain.reason === 'symlink_ancestor'
+            ? 'Archive directory parent chain contains a symbolic link (symlinks refused).'
+            : `Cannot traverse archive directory "${archiveDir}".`,
+          action_authorized: false,
+        };
+      }
       await fs.promises.mkdir(archiveDir, { recursive: true, mode: 0o700 });
       const archDirStat = await fs.promises.lstat(archiveDir);
       if (!archDirStat.isDirectory() || archDirStat.isSymbolicLink()) {
@@ -498,7 +549,7 @@ async function activateAsset({
             action_authorized: false,
           };
         }
-        const existingArchBytes = await fs.promises.readFile(archiveFile);
+        const existingArchBytes = await readBoundedFile(archiveFile, ACTIVATE_ASSET_LIMIT, 'KDNA_ACTIVATE_ARCHIVE_CONFLICT', assertActive);
         if (sha256Prefixed(existingArchBytes) !== previousA) {
           return {
             status: 'rejected',
@@ -534,7 +585,7 @@ async function activateAsset({
     const targetMode = candidateLocked ? 0o600 : 0o644;
     await writeAtomicFile(resolvedTarget, incomingBytes, targetMode, assertActive);
 
-    const postBytes = await fs.promises.readFile(resolvedTarget);
+    const postBytes = await readBoundedFile(resolvedTarget, ACTIVATE_ASSET_LIMIT, 'KDNA_SAVE_FAILED', assertActive);
     const verifiedA = sha256Prefixed(postBytes);
     if (verifiedA !== candidateA) {
       return {

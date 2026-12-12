@@ -19,7 +19,8 @@ permissions:
 env:
   ASSET_PATH: dist/work.kdna
   SUITE_PATH: tests/work.suite.json
-  KDNA_CLI_PKG: '@aikdna/kdna-cli@0.47.7'
+  # `kdna test` requires @aikdna/kdna-cli >= 0.48.0 (upcoming release).
+  KDNA_CLI_PKG: '@aikdna/kdna-cli@0.48.0'
 
 jobs:
   verify-kdna:
@@ -27,35 +28,36 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout PR head (with base history for diff)
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '22'
 
       - name: Install @aikdna/kdna-cli
-        run: npm install --global "${{ env.KDNA_CLI_PKG }}"
+        run: npm install --global --ignore-scripts "$KDNA_CLI_PKG"
 
       - name: Structural validation & closure lint
         run: |
-          kdna validate "${{ env.ASSET_PATH }}" --system --format human
-          kdna lint "${{ env.ASSET_PATH }}" --closure --fail-on system --format human
+          kdna validate "$ASSET_PATH" --system --format human
+          kdna lint "$ASSET_PATH" --closure --fail-on system --format human
 
       - name: Semantic diff against PR base
         if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          BASE_SHA="${{ github.event.pull_request.base.sha }}"
-          if git cat-file -e "${BASE_SHA}:${{ env.ASSET_PATH }}" 2>/dev/null; then
+          if git cat-file -e "${BASE_SHA}:${ASSET_PATH}" 2>/dev/null; then
             mkdir -p .kdna-ci-tmp
-            git show "${BASE_SHA}:${{ env.ASSET_PATH }}" > .kdna-ci-tmp/base.kdna
-            kdna diff .kdna-ci-tmp/base.kdna "${{ env.ASSET_PATH }}" --format human
+            git show "${BASE_SHA}:${ASSET_PATH}" > .kdna-ci-tmp/base.kdna
+            kdna diff .kdna-ci-tmp/base.kdna "$ASSET_PATH" --format human
             rm -rf .kdna-ci-tmp
           else
             echo "New asset on PR branch; no base revision to diff."
           fi
 
       - name: Deterministic regression & brake-closure suite
-        run: kdna test "${{ env.ASSET_PATH }}" --suite "${{ env.SUITE_PATH }}" --allow-read --format human
+        run: kdna test "$ASSET_PATH" --suite "$SUITE_PATH" --allow-read --format human

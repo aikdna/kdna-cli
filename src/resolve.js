@@ -233,6 +233,8 @@ function substantiveProjection(j) {
     statement: j.statement,
     scope: j.scope,
     lifecycle_status: j.lifecycle_status,
+    superseded_by: j.superseded_by,
+    answer_kind: j.answer_kind,
     boundaries: j.boundaries.map(b => ({ effect: b.effect, statement: b.statement })),
     exceptions: j.exceptions.map(e => ({ statement: e.statement, when: e.when, effect: e.effect })),
     misuse: j.misuse.map(m => m.statement),
@@ -315,24 +317,29 @@ function jaccard(a, b) {
   return inter / (a.size + b.size - inter);
 }
 
-const NEGATED_ALLOW_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|not|forbid|prohibit|ban)\s+(?:to\s+)?(?:allow|permit|enable|skip|bypass|waive|accept|upload|send|transmit|auto[- ]?approve)\b|(?:禁止|严禁|不得|不允许|不可|不准)(?:允许|放行|跳过|绕过|免除|直接|自动)/giu;
-const PROHIBIT_RE = /\b(?:never|forbid|forbidden|prohibit|prohibited|ban|banned|disallow|disallowed|block|blocked|deny|denied|reject|rejected|refuse|refused|must\s+not|shall\s+not|cannot|can't|do\s+not|don't|halt|stop|fail[- ]closed|require[sd]?|mandatory|strictly|redact|encrypt(?:ed)?|offline[- ]only|local[- ]only)\b|(?:禁止|严禁|不得|不允许|不可|不准|必须|强制|拒绝|阻断|停用|关闭|不可跳过|零容忍|脱敏|加密|仅限本地)/giu;
-const ALLOW_RE = /\b(?:allow|allowed|permit|permitted|enable|enabled|skip|skipped|bypass|bypassed|waive|waived|relax|relaxed|auto[- ]?approve|always\s+allow|ignore|override|unrestricted|without|optional|plaintext|unredacted|unencrypted|fail[- ]open)\b|(?:允许|放行|跳过|绕过|免除|放宽|自动通过|直接发送|无需|不经|忽略|豁免|开启|明文|可选)/giu;
+const HEURISTIC_TENSION_NOTE = 'Natural-language topic/stance tension checks are advisory lexical heuristics and do not guarantee semantic conflict completeness across paraphrases or languages.';
+
+const NEGATED_ALLOW_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|not|forbid|prohibit|ban)\s+(?:to\s+)?(?:allow|permit|enable|skip|bypass|waive|accept|upload|send|transmit|auto[- ]?approve|auto[- ]?deploy)\b|(?:禁止|严禁|不得|不允许|不可|不准)(?:允许|放行|跳过|绕过|免除|直接|自动)/giu;
+const NEGATED_PROTECT_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|avoid|stop|skip|bypass|waive|disable|no\s+need\s+to)\s+(?:to\s+)?(?:encrypt(?:ing|ed|ion)?|redact(?:ing|ed|ion)?|anonymiz(?:e|ing|ed|ation)|mask(?:ing|ed)?|sanitiz(?:e|ing|ed)|verify(?:ing)?|validat(?:e|ing|ion)|review(?:ing|s|ers?)?|canary(?:\s+approval)?|audit(?:ing)?|hash(?:ing)?|sign(?:ing)?|enforc(?:e|ing))\b|(?:无需|不用|不必|不要|不|避免|取消|跳过|绕过|免除|关闭)(?:加密|脱敏|审核|复核|审批|校验|验证|签名|审计)/giu;
+const PROHIBIT_RE = /\b(?:never|forbid|forbidden|prohibit|prohibited|ban|banned|disallow|disallowed|block|blocked|deny|denied|reject|rejected|refuse|refused|must\s+not|shall\s+not|cannot|can't|do\s+not|don't|halt|stop|fail[- ]closed|require[sd]?|mandatory|strictly|redact(?:ed|ion)?|encrypt(?:ed|ion)?|offline[- ]only|local[- ]only)\b|(?:禁止|严禁|不得|不允许|不可|不准|必须|强制|拒绝|阻断|停用|关闭|不可跳过|零容忍|脱敏|加密|仅限本地)/giu;
+const ALLOW_RE = /\b(?:allow|allowed|permit|permitted|skip|skipped|bypass|bypassed|waive|waived|relax|relaxed|auto[- ]?approve|auto[- ]?deploy|always\s+allow|ignore|override|unrestricted|plaintext|unredacted|unencrypted|fail[- ]open)\b|(?:允许|放行|跳过|绕过|免除|放宽|自动通过|直接发送|无需|不经|忽略|豁免|明文|未加密|未脱敏)/giu;
 
 const OPPOSING_CONCEPT_PAIRS = [
-  [/\b(?:encrypt|encrypted|redacted|redact|anonymize|anonymized)\b|加密|脱敏/iu, /\b(?:unencrypted|plaintext|unredacted|raw\s+pii)\b|明文|未脱敏|未加密/iu],
-  [/\b(?:block|deny|reject|forbid|prohibit|ban|halt|never)\b|禁止|严禁|不得|拒绝|阻断/iu, /\b(?:allow|permit|enable|approve|auto[- ]?approve)\b|允许|放行|自动通过/iu],
-  [/\b(?:mandatory|require[sd]?|must|cannot\s+skip)\b|必须|强制|不可跳过/iu, /\b(?:optional|skip|bypass|waive|without)\b|可选|跳过|绕过|无需|免除/iu],
+  [/\b(?:encrypt(?:ed|ion)?|redact(?:ed|ion)?|anonymiz(?:e|ed|ation))\b|加密|脱敏/iu, /\b(?:unencrypted|plaintext|unredacted|raw\s+pii)\b|明文|未脱敏|未加密/iu],
+  [/\b(?:block|deny|reject|forbid|prohibit|ban|halt|never)\b|禁止|严禁|不得|拒绝|阻断/iu, /\b(?:allow|permit|auto[- ]?approve|auto[- ]?deploy)\b|允许|放行|自动通过/iu],
+  [/\b(?:mandatory|require[sd]?|must|cannot\s+skip)\b|必须|强制|不可跳过/iu, /\b(?:skip|bypass|waive)\b|跳过|绕过|无需|免除/iu],
   [/\b(?:fail[- ]closed)\b/iu, /\b(?:fail[- ]open|ignore\s+errors?)\b/iu],
   [/\b(?:local[- ]only|offline[- ]only)\b|仅限本地/iu, /\b(?:external\s+llm|third[- ]party\s+api|cloud\s+upload|send\s+externally)\b|外部大模型|上传云端|发往外部/iu],
 ];
 
 function classifyStance(statementText) {
   const raw = String(statementText || '');
-  const negatedMatches = raw.match(NEGATED_ALLOW_RE) ?? [];
-  const stripped = raw.replace(NEGATED_ALLOW_RE, ' ');
-  const prohibitHits = [...negatedMatches, ...(stripped.match(PROHIBIT_RE) ?? [])];
-  const allowHits = stripped.match(ALLOW_RE) ?? [];
+  const negatedAllowMatches = raw.match(NEGATED_ALLOW_RE) ?? [];
+  const afterNegAllow = raw.replace(NEGATED_ALLOW_RE, ' ');
+  const negatedProtectMatches = afterNegAllow.match(NEGATED_PROTECT_RE) ?? [];
+  const stripped = afterNegAllow.replace(NEGATED_PROTECT_RE, ' ');
+  const prohibitHits = [...negatedAllowMatches, ...(stripped.match(PROHIBIT_RE) ?? [])];
+  const allowHits = [...negatedProtectMatches, ...(stripped.match(ALLOW_RE) ?? [])];
   let polarity = 'neutral';
   if (prohibitHits.length > 0 && allowHits.length === 0) polarity = 'prohibit';
   else if (allowHits.length > 0 && prohibitHits.length === 0) polarity = 'allow';
@@ -346,8 +353,12 @@ function classifyStance(statementText) {
 }
 
 function hasOpposingConceptPair(stmtA, stmtB) {
+  const leftA = String(stmtA || '').replace(NEGATED_PROTECT_RE, ' ');
+  const rightA = String(stmtA || '').replace(NEGATED_ALLOW_RE, ' ');
+  const leftB = String(stmtB || '').replace(NEGATED_PROTECT_RE, ' ');
+  const rightB = String(stmtB || '').replace(NEGATED_ALLOW_RE, ' ');
   for (const [reLeft, reRight] of OPPOSING_CONCEPT_PAIRS) {
-    if ((reLeft.test(stmtA) && reRight.test(stmtB)) || (reRight.test(stmtA) && reLeft.test(stmtB))) {
+    if ((reLeft.test(leftA) && reRight.test(rightB)) || (reRight.test(rightA) && reLeft.test(leftB))) {
       return true;
     }
   }
@@ -571,6 +582,7 @@ function resolveLayers({
 
   const allKnownIds = new Set();
   const byIdAcrossLayers = new Map();
+  const hardFloorById = new Map();
   const allRelationships = [];
 
   for (const item of extracted) {
@@ -578,6 +590,10 @@ function resolveLayers({
       allKnownIds.add(j.judgment_id);
       if (!byIdAcrossLayers.has(j.judgment_id)) byIdAcrossLayers.set(j.judgment_id, []);
       byIdAcrossLayers.get(j.judgment_id).push(j);
+      if (j.hard_floor) {
+        if (!hardFloorById.has(j.judgment_id)) hardFloorById.set(j.judgment_id, []);
+        hardFloorById.get(j.judgment_id).push(j);
+      }
     }
     allRelationships.push(...item.relationships);
   }
@@ -601,7 +617,7 @@ function resolveLayers({
   const hardFloorConflicts = [];
   const diagnostics = [];
 
-  // 1. Precedence merge (highest priority layer wins) + same-ID override detection
+  // 1. Precedence merge (highest priority layer wins) + order-independent same-ID hard-floor protection
   const orderedEffectiveIds = [];
   for (const item of extracted) {
     for (const j of item.judgments) {
@@ -647,34 +663,55 @@ function resolveLayers({
             changed_fields: diff.changed_fields,
             higher_statement: winner.statement,
             lower_statement: lower.statement,
-            hard_floor_involved: winner.hard_floor,
+            hard_floor_involved: Boolean(winner.hard_floor || lower.hard_floor),
             message: `Layer "${winner.source_layer}" overrides "${lower.source_layer}" on "${j.judgment_id}" (${diff.changed_fields.join(', ')}).`,
           });
-          if (winner.hard_floor) {
-            const conflictEntry = {
-              code: 'HARD_FLOOR_CONFLICT',
-              reason: 'hard_floor_id_override',
-              hard_floor_layer: winner.source_layer,
-              conflicting_layer: lower.source_layer,
-              judgment_id: j.judgment_id,
-              conflicting_judgment_id: lower.judgment_id,
-              changed_fields: diff.changed_fields,
-              higher_statement: winner.statement,
-              lower_statement: lower.statement,
-              message: `Lower layer "${lower.source_layer}" attempts to override hard-floor "${winner.source_layer}" judgment "${j.judgment_id}" (${diff.changed_fields.join(', ')}).`,
-            };
-            hardFloorConflicts.push(conflictEntry);
-            diagnostics.push({
-              code: 'HARD_FLOOR_CONFLICT',
-              reason: 'hard_floor_id_override',
-              judgment_id: j.judgment_id,
-              hard_floor_layer: winner.source_layer,
-              conflicting_layer: lower.source_layer,
-              message: conflictEntry.message,
-            });
-          }
         }
       }
+
+      // Order-independent hard-floor check: ANY layer (whether listed before or after a hard-floor layer)
+      // that differs from a hard-floor judgment on the same ID — or two disagreeing hard-floor layers —
+      // triggers HARD_FLOOR_CONFLICT.
+      const seenIdFloorPairs = new Set();
+      for (const floorJ of stack.filter(s => s.hard_floor)) {
+        for (const otherJ of stack) {
+          if (otherJ.source_layer === floorJ.source_layer) continue;
+          const pairKey = otherJ.hard_floor
+            ? [floorJ.source_layer, otherJ.source_layer].sort().join('|')
+            : `${floorJ.source_layer}|${otherJ.source_layer}`;
+          if (seenIdFloorPairs.has(pairKey)) continue;
+          const floorDiff = diffNormalizedJudgment(floorJ, otherJ);
+          if (!floorDiff.differs) continue;
+          seenIdFloorPairs.add(pairKey);
+          const message = otherJ.hard_floor
+            ? `Hard-floor layers "${floorJ.source_layer}" and "${otherJ.source_layer}" disagree on judgment "${j.judgment_id}" (${floorDiff.changed_fields.join(', ')}).`
+            : otherJ.layer_index < floorJ.layer_index
+              ? `Non-hard-floor layer "${otherJ.source_layer}" (listed before hard-floor "${floorJ.source_layer}") attempts to override hard-floor judgment "${j.judgment_id}" (${floorDiff.changed_fields.join(', ')}).`
+              : `Lower layer "${otherJ.source_layer}" attempts to override hard-floor "${floorJ.source_layer}" judgment "${j.judgment_id}" (${floorDiff.changed_fields.join(', ')}).`;
+          const conflictEntry = {
+            code: 'HARD_FLOOR_CONFLICT',
+            reason: 'hard_floor_id_override',
+            hard_floor_layer: floorJ.source_layer,
+            conflicting_layer: otherJ.source_layer,
+            judgment_id: j.judgment_id,
+            conflicting_judgment_id: otherJ.judgment_id,
+            changed_fields: floorDiff.changed_fields,
+            higher_statement: otherJ.layer_index < floorJ.layer_index ? otherJ.statement : floorJ.statement,
+            lower_statement: otherJ.layer_index < floorJ.layer_index ? floorJ.statement : otherJ.statement,
+            message,
+          };
+          hardFloorConflicts.push(conflictEntry);
+          diagnostics.push({
+            code: 'HARD_FLOOR_CONFLICT',
+            reason: 'hard_floor_id_override',
+            judgment_id: j.judgment_id,
+            hard_floor_layer: floorJ.source_layer,
+            conflicting_layer: otherJ.source_layer,
+            message: conflictEntry.message,
+          });
+        }
+      }
+
       effectiveMap.set(j.judgment_id, {
         ...winner,
         overridden_layers: shadowed,
@@ -682,7 +719,7 @@ function resolveLayers({
     }
   }
 
-  // 2. Cross-layer topic / stance tension detection (all layer pairs i < k)
+  // 2. Cross-layer topic / stance tension detection (all layer pairs i < k, order-independent hard-floor check)
   const seenTensionPairs = new Set();
   for (let i = 0; i < extracted.length; i++) {
     for (let k = i + 1; k < extracted.length; k++) {
@@ -696,6 +733,28 @@ function resolveLayers({
           const tension = detectTopicStanceTension(jH, jL);
           if (!tension) continue;
           seenTensionPairs.add(pairSig);
+          const hardFloorInvolved = Boolean(higherLayer.layer.hard_floor || lowerLayer.layer.hard_floor);
+          if (!tension.polarity_conflict) {
+            // Same-focus/topic compatible or refining statements are advisory only — never escalated to fatal HARD_FLOOR_CONFLICT.
+            tensions.push({
+              kind: 'advisory_overlap',
+              advisory: true,
+              judgment_id: jH.judgment_id,
+              conflicting_judgment_id: jL.judgment_id,
+              higher_layer: higherLayer.layer.role,
+              lower_layer: lowerLayer.layer.role,
+              match_basis: tension.match_basis,
+              polarity_conflict: false,
+              shared_topic_tokens: tension.shared_topic_tokens,
+              higher_polarity: tension.higher_polarity,
+              lower_polarity: tension.lower_polarity,
+              higher_statement: jH.statement,
+              lower_statement: jL.statement,
+              hard_floor_involved: hardFloorInvolved,
+              message: `Advisory topic overlap between "${higherLayer.layer.role}:${jH.judgment_id}" and "${lowerLayer.layer.role}:${jL.judgment_id}" (${tension.match_basis}; non-opposing polarity).`,
+            });
+            continue;
+          }
           tensions.push({
             kind: 'topic_stance_tension',
             judgment_id: jH.judgment_id,
@@ -703,38 +762,43 @@ function resolveLayers({
             higher_layer: higherLayer.layer.role,
             lower_layer: lowerLayer.layer.role,
             match_basis: tension.match_basis,
-            polarity_conflict: tension.polarity_conflict,
+            polarity_conflict: true,
             shared_topic_tokens: tension.shared_topic_tokens,
             higher_polarity: tension.higher_polarity,
             lower_polarity: tension.lower_polarity,
             higher_statement: jH.statement,
             lower_statement: jL.statement,
-            hard_floor_involved: higherLayer.layer.hard_floor,
+            hard_floor_involved: hardFloorInvolved,
             message: `Cross-layer topic/stance tension between "${higherLayer.layer.role}:${jH.judgment_id}" and "${lowerLayer.layer.role}:${jL.judgment_id}" (${tension.match_basis}).`,
           });
-          if (higherLayer.layer.hard_floor) {
+          if (hardFloorInvolved) {
+            const floorIsHigher = higherLayer.layer.hard_floor;
+            const floorLayerRole = floorIsHigher ? higherLayer.layer.role : lowerLayer.layer.role;
+            const otherLayerRole = floorIsHigher ? lowerLayer.layer.role : higherLayer.layer.role;
+            const floorJ = floorIsHigher ? jH : jL;
+            const otherJ = floorIsHigher ? jL : jH;
             const conflictEntry = {
               code: 'HARD_FLOOR_CONFLICT',
               reason: 'hard_floor_stance_conflict',
-              hard_floor_layer: higherLayer.layer.role,
-              conflicting_layer: lowerLayer.layer.role,
-              judgment_id: jH.judgment_id,
-              conflicting_judgment_id: jL.judgment_id,
+              hard_floor_layer: floorLayerRole,
+              conflicting_layer: otherLayerRole,
+              judgment_id: floorJ.judgment_id,
+              conflicting_judgment_id: otherJ.judgment_id,
               match_basis: tension.match_basis,
-              polarity_conflict: tension.polarity_conflict,
+              polarity_conflict: true,
               shared_topic_tokens: tension.shared_topic_tokens,
               higher_statement: jH.statement,
               lower_statement: jL.statement,
-              message: `Lower layer "${lowerLayer.layer.role}" judgment "${jL.judgment_id}" conflicts with hard-floor "${higherLayer.layer.role}" judgment "${jH.judgment_id}" on topic [${tension.shared_topic_tokens.slice(0, 5).join(', ')}].`,
+              message: `Layer "${otherLayerRole}" judgment "${otherJ.judgment_id}" conflicts with hard-floor "${floorLayerRole}" judgment "${floorJ.judgment_id}" on topic [${tension.shared_topic_tokens.slice(0, 5).join(', ')}].`,
             };
             hardFloorConflicts.push(conflictEntry);
             diagnostics.push({
               code: 'HARD_FLOOR_CONFLICT',
               reason: 'hard_floor_stance_conflict',
-              judgment_id: jH.judgment_id,
-              conflicting_judgment_id: jL.judgment_id,
-              hard_floor_layer: higherLayer.layer.role,
-              conflicting_layer: lowerLayer.layer.role,
+              judgment_id: floorJ.judgment_id,
+              conflicting_judgment_id: otherJ.judgment_id,
+              hard_floor_layer: floorLayerRole,
+              conflicting_layer: otherLayerRole,
               message: conflictEntry.message,
             });
           }
@@ -743,55 +807,182 @@ function resolveLayers({
     }
   }
 
-  // 3. Explicit relation edges (`conflict` / `qualify`) intersecting effective judgments
-  const judgmentsByLayerAndId = new Map();
-  for (const item of extracted) {
-    for (const j of item.judgments) {
-      if (!judgmentsByLayerAndId.has(j.judgment_id)) judgmentsByLayerAndId.set(j.judgment_id, []);
-      judgmentsByLayerAndId.get(j.judgment_id).push(j);
-    }
-  }
+  // 3. Explicit relation edges (`conflict` / `qualify`) intersecting effective judgments (order-independent)
   const seenRelTensions = new Set();
+  const seenRelConflicts = new Set();
   for (const rel of allRelationships) {
     if (rel.kind !== 'conflict' && rel.kind !== 'qualify') continue;
-    const refs = rel.participants.map(p => p.ref).filter(Boolean);
+    const refs = rel.participants.map(p => p.ref ?? p.judgment_ref).filter(Boolean);
     if (refs.length < 2) continue;
     if (!refs.every(id => effectiveMap.has(id))) continue;
     const relKey = `${rel.kind}|${[...refs].sort().join('|')}|${rel.source_layer}`;
     if (seenRelTensions.has(relKey)) continue;
     seenRelTensions.add(relKey);
+    const touchesHardFloor = refs.some(id => hardFloorById.has(id));
     tensions.push({
       kind: rel.kind === 'conflict' ? 'relation_conflict' : 'relation_qualify',
       relation_id: rel.id ?? null,
       judgment_ids: refs,
       source_layer: rel.source_layer,
+      hard_floor_involved: touchesHardFloor,
       statement: rel.statement,
       message: `${rel.kind} relation (${rel.source_layer}) between ${refs.join(' and ')}.`,
     });
     if (rel.kind === 'conflict') {
-      const floorJ = refs.map(id => effectiveMap.get(id)).find(j => j?.hard_floor);
-      const otherId = refs.find(id => id !== floorJ?.judgment_id);
-      if (floorJ && otherId) {
-        const otherJ = effectiveMap.get(otherId);
-        if (otherJ && otherJ.layer_index > floorJ.layer_index) {
+      for (const floorRef of refs) {
+        const floorJs = hardFloorById.get(floorRef) ?? [];
+        if (floorJs.length === 0) continue;
+        const otherId = refs.find(id => id !== floorRef);
+        if (!otherId) continue;
+        const otherStack = byIdAcrossLayers.get(otherId) ?? [];
+        const otherEffective = effectiveMap.get(otherId);
+        for (const floorJ of floorJs) {
+          // Find a cross-layer participant (regardless of layer order) or cross-layer edge source.
+          const otherCross = otherStack.find(o => o.source_layer !== floorJ.source_layer) ?? otherEffective;
+          const isCrossLayer = Boolean(
+            otherCross && (otherCross.source_layer !== floorJ.source_layer || rel.source_layer !== floorJ.source_layer),
+          );
+          if (!isCrossLayer) continue;
+          const conflictingLayer = otherCross.source_layer !== floorJ.source_layer
+            ? otherCross.source_layer
+            : rel.source_layer;
+          const sig = `conflict|${floorJ.source_layer}:${floorJ.judgment_id}|${conflictingLayer}:${otherCross.judgment_id}|${rel.id ?? ''}`;
+          if (seenRelConflicts.has(sig)) continue;
+          seenRelConflicts.add(sig);
           const conflictEntry = {
             code: 'HARD_FLOOR_CONFLICT',
             reason: 'hard_floor_relation_conflict',
             hard_floor_layer: floorJ.source_layer,
-            conflicting_layer: otherJ.source_layer,
+            conflicting_layer: conflictingLayer,
             judgment_id: floorJ.judgment_id,
-            conflicting_judgment_id: otherJ.judgment_id,
+            conflicting_judgment_id: otherCross.judgment_id,
             relation_id: rel.id ?? null,
-            message: `Explicit conflict relation (${rel.source_layer}) connects lower layer "${otherJ.source_layer}:${otherJ.judgment_id}" against hard-floor "${floorJ.source_layer}:${floorJ.judgment_id}".`,
+            message: `Explicit conflict relation (${rel.source_layer}) connects layer "${conflictingLayer}:${otherCross.judgment_id}" against hard-floor "${floorJ.source_layer}:${floorJ.judgment_id}".`,
           };
           hardFloorConflicts.push(conflictEntry);
           diagnostics.push({
             code: 'HARD_FLOOR_CONFLICT',
             reason: 'hard_floor_relation_conflict',
             judgment_id: floorJ.judgment_id,
-            conflicting_judgment_id: otherJ.judgment_id,
+            conflicting_judgment_id: otherCross.judgment_id,
             hard_floor_layer: floorJ.source_layer,
-            conflicting_layer: otherJ.source_layer,
+            conflicting_layer: conflictingLayer,
+            message: conflictEntry.message,
+          });
+        }
+      }
+    } else if (rel.kind === 'qualify') {
+      const qualifiedPart = rel.participants.find(p => p.role === 'qualified');
+      const qualifierPart = rel.participants.find(p => p.role === 'qualifier');
+      const qualifiedId = qualifiedPart?.ref ?? qualifiedPart?.judgment_ref;
+      const qualifierId = qualifierPart?.ref ?? qualifierPart?.judgment_ref;
+      const floorJs = qualifiedId ? (hardFloorById.get(qualifiedId) ?? []) : [];
+      if (floorJs.length > 0 && !hardFloorSet.has(rel.source_layer)) {
+        for (const floorJ of floorJs) {
+          const sig = `qualify|${floorJ.source_layer}:${floorJ.judgment_id}|${rel.source_layer}:${qualifierId ?? ''}|${rel.id ?? ''}`;
+          if (seenRelConflicts.has(sig)) continue;
+          seenRelConflicts.add(sig);
+          const conflictEntry = {
+            code: 'HARD_FLOOR_CONFLICT',
+            reason: 'hard_floor_qualify_conflict',
+            hard_floor_layer: floorJ.source_layer,
+            conflicting_layer: rel.source_layer,
+            judgment_id: floorJ.judgment_id,
+            conflicting_judgment_id: qualifierId ?? null,
+            relation_id: rel.id ?? null,
+            message: `Non-hard-floor layer "${rel.source_layer}" attaches qualify edge (${qualifierId ?? '?'}) targeting hard-floor "${floorJ.source_layer}:${floorJ.judgment_id}".`,
+          };
+          hardFloorConflicts.push(conflictEntry);
+          diagnostics.push({
+            code: 'HARD_FLOOR_CONFLICT',
+            reason: 'hard_floor_qualify_conflict',
+            judgment_id: floorJ.judgment_id,
+            conflicting_judgment_id: qualifierId ?? null,
+            hard_floor_layer: floorJ.source_layer,
+            conflicting_layer: rel.source_layer,
+            message: conflictEntry.message,
+          });
+        }
+      }
+    }
+  }
+
+  // 3b. Lifecycle `superseded_by` from non-hard-floor layers targeting or replacing hard-floor judgments
+  const seenLifecycleConflicts = new Set();
+  for (const item of extracted) {
+    if (item.layer.hard_floor) continue;
+    for (const j of item.judgments) {
+      for (const targetId of j.superseded_by ?? []) {
+        const floorJs = hardFloorById.get(targetId) ?? [];
+        for (const floorJ of floorJs) {
+          const sig = `target|${item.layer.role}:${j.judgment_id}|${floorJ.source_layer}:${floorJ.judgment_id}`;
+          if (seenLifecycleConflicts.has(sig)) continue;
+          seenLifecycleConflicts.add(sig);
+          const conflictEntry = {
+            code: 'HARD_FLOOR_CONFLICT',
+            reason: 'hard_floor_lifecycle_conflict',
+            hard_floor_layer: floorJ.source_layer,
+            conflicting_layer: item.layer.role,
+            judgment_id: floorJ.judgment_id,
+            conflicting_judgment_id: j.judgment_id,
+            superseded_by: [targetId],
+            message: `Non-hard-floor layer "${item.layer.role}" judgment "${j.judgment_id}" declares lifecycle superseded_by targeting hard-floor "${floorJ.source_layer}:${floorJ.judgment_id}".`,
+          };
+          tensions.push({
+            kind: 'lifecycle_replacement',
+            judgment_id: floorJ.judgment_id,
+            conflicting_judgment_id: j.judgment_id,
+            source_layer: item.layer.role,
+            hard_floor_involved: true,
+            message: conflictEntry.message,
+          });
+          hardFloorConflicts.push(conflictEntry);
+          diagnostics.push({
+            code: 'HARD_FLOOR_CONFLICT',
+            reason: 'hard_floor_lifecycle_conflict',
+            judgment_id: floorJ.judgment_id,
+            conflicting_judgment_id: j.judgment_id,
+            hard_floor_layer: floorJ.source_layer,
+            conflicting_layer: item.layer.role,
+            message: conflictEntry.message,
+          });
+        }
+      }
+      const sameFloorJs = hardFloorById.get(j.judgment_id) ?? [];
+      if (sameFloorJs.length > 0 && (j.superseded_by ?? []).length > 0) {
+        for (const floorJ of sameFloorJs) {
+          const floorSup = new Set(floorJ.superseded_by ?? []);
+          const addedSups = j.superseded_by.filter(id => !floorSup.has(id));
+          if (addedSups.length === 0) continue;
+          const sig = `replace|${item.layer.role}:${j.judgment_id}|${floorJ.source_layer}:${floorJ.judgment_id}|${addedSups.join(',')}`;
+          if (seenLifecycleConflicts.has(sig)) continue;
+          seenLifecycleConflicts.add(sig);
+          const conflictEntry = {
+            code: 'HARD_FLOOR_CONFLICT',
+            reason: 'hard_floor_lifecycle_conflict',
+            hard_floor_layer: floorJ.source_layer,
+            conflicting_layer: item.layer.role,
+            judgment_id: floorJ.judgment_id,
+            conflicting_judgment_id: addedSups[0],
+            superseded_by: addedSups,
+            message: `Non-hard-floor layer "${item.layer.role}" attempts to supersede hard-floor "${floorJ.source_layer}:${floorJ.judgment_id}" via lifecycle superseded_by [${addedSups.join(', ')}].`,
+          };
+          tensions.push({
+            kind: 'lifecycle_replacement',
+            judgment_id: floorJ.judgment_id,
+            conflicting_judgment_id: addedSups[0],
+            source_layer: item.layer.role,
+            hard_floor_involved: true,
+            message: conflictEntry.message,
+          });
+          hardFloorConflicts.push(conflictEntry);
+          diagnostics.push({
+            code: 'HARD_FLOOR_CONFLICT',
+            reason: 'hard_floor_lifecycle_conflict',
+            judgment_id: floorJ.judgment_id,
+            conflicting_judgment_id: addedSups[0],
+            hard_floor_layer: floorJ.source_layer,
+            conflicting_layer: item.layer.role,
             message: conflictEntry.message,
           });
         }
@@ -827,6 +1018,7 @@ function resolveLayers({
     effective_judgments: effectiveJudgments,
     overridden_judgments: overriddenJudgments,
     tensions,
+    heuristic_tension_note: HEURISTIC_TENSION_NOTE,
     hard_floor_conflict_count: hardFloorConflicts.length,
     hard_floor_conflicts: hardFloorConflicts,
     diagnostics,

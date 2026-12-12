@@ -52,6 +52,8 @@ const SIGNATURE_ENTRY = 'signature.kdsig';
 const LOCAL_SIG = 0x04034b50;
 const CENTRAL_SIG = 0x02014b50;
 const EOCD_SIG = 0x06054b50;
+const MAX_INFLATE_BYTES = 8 * 1024 * 1024;
+const MAX_DEFLATE_RATIO = 100;
 
 function asBuffer(bytes) {
   return Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -63,10 +65,26 @@ function findEocd(buf) {
   return -1;
 }
 
-// Returns the ordered entry table of a Stored ZIP, or null when the bytes are
-// not a container this module can rewrite safely (multi-disk, ZIP64, data
-// descriptors, compressed entries, overlapping or truncated records).
-function readStoredContainer(bytes) {
+function decodeEntryData(method, raw, usize) {
+  if (method === 0) {
+    return raw.length === usize ? raw : null;
+  }
+  if (method === 8) {
+    if (!Number.isSafeInteger(usize) || usize < 0 || usize > MAX_INFLATE_BYTES) return null;
+    try {
+      const inflated = zlib.inflateRawSync(raw, { maxOutputLength: Math.min(Math.max(1, usize), MAX_INFLATE_BYTES) });
+      return inflated.length === usize ? inflated : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+// Returns the ordered entry table of a Stored or DEFLATE (method 0|8) ZIP container,
+// or null when the bytes are not a container this module can rewrite safely
+// (multi-disk, ZIP64, data descriptors, unsupported methods, overlapping or truncated records).
+function readRewritableContainer(bytes) {
   const buf = asBuffer(bytes);
   const eocd = findEocd(buf);
   if (eocd < 0) return null;
@@ -89,13 +107,17 @@ function readStoredContainer(bytes) {
     const local = buf.readUInt32LE(p + 42);
     const centralEnd = p + 46 + nlen + xlen + clen;
     if (centralEnd > eocd) return null;
-    if (method !== 0 || (flags & 0x0008) !== 0 || csize !== usize || csize === 0xffffffff || local === 0xffffffff) return null;
+    if ((method !== 0 && method !== 8) || (flags & 0x0008) !== 0 || csize === 0xffffffff || usize === 0xffffffff || local === 0xffffffff) return null;
+    if (method === 0 && csize !== usize) return null;
     if (local + 30 > cdOffset || buf.readUInt32LE(local) !== LOCAL_SIG) return null;
     const dataStart = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
     const localEnd = dataStart + csize;
     if (localEnd > cdOffset) return null;
     entries.push({
       name: buf.toString('utf8', p + 46, p + 46 + nlen),
+      method,
+      csize,
+      usize,
       central: buf.subarray(p, centralEnd),
       local: buf.subarray(local, localEnd),
       data: buf.subarray(dataStart, localEnd),
@@ -106,9 +128,16 @@ function readStoredContainer(bytes) {
   return { entries, comment };
 }
 
+// Returns the ordered entry table of a Stored-only (method 0) ZIP container, or null.
+function readStoredContainer(bytes) {
+  const container = readRewritableContainer(bytes);
+  if (!container || container.entries.some(e => e.method !== 0)) return null;
+  return container;
+}
+
 // Rebuilds the container without the named entry. Local records and central
-// records are copied byte for byte; only the central-directory local offsets
-// and the end record are recomputed.
+// records are copied byte for byte (preserving method=0 and method=8); only
+// the central-directory local offsets and the end record are recomputed.
 function withoutEntry(container, name) {
   const kept = container.entries.filter(e => e.name !== name);
   const locals = [];
@@ -132,24 +161,74 @@ function withoutEntry(container, name) {
   return new Uint8Array(Buffer.concat([...locals, cd, eocd, container.comment]));
 }
 
+function isTier0EligibleEntry(name) {
+  return name !== 'mimetype' && name !== 'payload.kdnab' && !name.startsWith('sections/');
+}
+
+// Re-encodes eligible non-section STORED entries using RFC-0024 Tier-0 raw DEFLATE
+// when shrinkable under the decompression ratio bound, copying all other entries verbatim.
+function recompressTier0Entries(bytes) {
+  const container = readRewritableContainer(bytes);
+  if (!container) return null;
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  let changed = false;
+  for (const entry of container.entries) {
+    let localRec = entry.local;
+    let centralRec = Buffer.from(entry.central);
+    if (entry.method === 0 && isTier0EligibleEntry(entry.name) && entry.data.length > 0) {
+      const deflated = zlib.deflateRawSync(entry.data, { level: 6 });
+      if (deflated.length > 0 && deflated.length < entry.data.length && entry.data.length / deflated.length <= MAX_DEFLATE_RATIO) {
+        const localHdrLen = 30 + entry.local.readUInt16LE(26) + entry.local.readUInt16LE(28);
+        const newLocalHdr = Buffer.from(entry.local.subarray(0, localHdrLen));
+        newLocalHdr.writeUInt16LE(8, 8);
+        newLocalHdr.writeUInt32LE(deflated.length, 18);
+        newLocalHdr.writeUInt32LE(entry.data.length, 22);
+        localRec = Buffer.concat([newLocalHdr, deflated]);
+        centralRec.writeUInt16LE(8, 10);
+        centralRec.writeUInt32LE(deflated.length, 20);
+        centralRec.writeUInt32LE(entry.data.length, 24);
+        changed = true;
+      }
+    }
+    centralRec.writeUInt32LE(offset, 42);
+    locals.push(localRec);
+    centrals.push(centralRec);
+    offset += localRec.length;
+  }
+  if (!changed) return new Uint8Array(asBuffer(bytes));
+  const cd = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(EOCD_SIG, 0);
+  eocd.writeUInt16LE(container.entries.length, 8);
+  eocd.writeUInt16LE(container.entries.length, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(container.comment.length, 20);
+  return new Uint8Array(Buffer.concat([...locals, cd, eocd, container.comment]));
+}
+
 function manifestDeclaresSignature(container) {
   const manifestEntry = container.entries.find(e => e.name === 'kdna.json');
   if (!manifestEntry) return false;
+  const decoded = decodeEntryData(manifestEntry.method ?? 0, manifestEntry.data, manifestEntry.usize ?? manifestEntry.data.length);
+  if (!decoded) return true;
   let manifest;
-  try { manifest = JSON.parse(manifestEntry.data.toString('utf8')); } catch { return true; }
+  try { manifest = JSON.parse(decoded.toString('utf8')); } catch { return true; }
   if (!manifest || typeof manifest !== 'object') return true;
   const declares = value => value && typeof value === 'object'
     && Object.keys(value).some(key => /signature|signing|signed_by/i.test(key));
   return declares(manifest) || declares(manifest.integrity);
 }
 
-// Classifies a source container for revision:
+// Classifies a source container for revision (supports both method=0 and method=8):
 //   { kind: 'plain' }                       no checksums.json, pack as-is
 //   { kind: 'refreshable', stripped }       unsigned checksums.json, strip then re-derive
 //   { kind: 'signed' }                      a signature covers the container, refuse
 //   { kind: 'unsupported' }                 checksums.json present but container shape not rewritable
 function classifySourceContainer(bytes) {
-  const container = readStoredContainer(bytes);
+  const container = readRewritableContainer(bytes);
   if (!container) {
     return { kind: 'plain' };
   }
@@ -162,8 +241,8 @@ function classifySourceContainer(bytes) {
 }
 
 function containerHasEntry(bytes, name) {
-  const container = readStoredContainer(bytes);
-  return Boolean(container && container.entries.some(e => e.name === name));
+  const entries = readZipEntryTable(bytes);
+  return Boolean(entries && entries.has(name));
 }
 
 function readZipEntryTable(bytes) {
@@ -187,19 +266,15 @@ function readZipEntryTable(bytes) {
     const nlen = buf.readUInt16LE(p + 28), xlen = buf.readUInt16LE(p + 30), clen = buf.readUInt16LE(p + 32);
     const local = buf.readUInt32LE(p + 42);
     const centralEnd = p + 46 + nlen + xlen + clen;
-    if (centralEnd > eocd || (flags & 0x0008) !== 0 || csize === 0xffffffff || local === 0xffffffff) return null;
+    if (centralEnd > eocd || (flags & 0x0008) !== 0 || csize === 0xffffffff || usize === 0xffffffff || local === 0xffffffff) return null;
+    if (method === 0 && csize !== usize) return null;
     if (local + 30 > cdOffset || buf.readUInt32LE(local) !== LOCAL_SIG) return null;
     const dataStart = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
     const localEnd = dataStart + csize;
     if (localEnd > cdOffset) return null;
     const name = buf.toString('utf8', p + 46, p + 46 + nlen);
     const raw = buf.subarray(dataStart, localEnd);
-    let decoded = null;
-    if (method === 0) decoded = raw;
-    else if (method === 8) {
-      try { decoded = zlib.inflateRawSync(raw, { maxOutputLength: Math.max(usize + 1024, 16 * 1024 * 1024) }); }
-      catch { decoded = null; }
-    }
+    const decoded = decodeEntryData(method, raw, usize);
     entries.set(name, { name, method, csize, usize, decoded });
     p = centralEnd;
   }
@@ -231,17 +306,19 @@ function verifyRfc0024Container(bytes, compression) {
     if (!hasCompressedFrames) {
       return { ok: false, reason: 'core_rfc0024_tier1_unsupported' };
     }
-    return { ok: true, encoding: manifest.payload.encoding, deflated_entries: deflatedEntries };
   }
 
-  // rfc0024-tier0: eligible non-section entries that shrink under DEFLATE MUST use method 8.
+  // Both rfc0024-tier0 and rfc0024-tier1: eligible non-section entries that shrink under DEFLATE MUST use method 8.
   for (const entry of entries.values()) {
-    const eligible = entry.name !== 'mimetype' && entry.name !== 'payload.kdnab' && !entry.name.startsWith('sections/');
-    if (!eligible || !entry.decoded || entry.decoded.length === 0) continue;
+    if (!isTier0EligibleEntry(entry.name) || !entry.decoded || entry.decoded.length === 0) continue;
     if (entry.method !== 8) {
       const deflated = zlib.deflateRawSync(entry.decoded, { level: 6 });
-      if (deflated.length > 0 && deflated.length < entry.decoded.length) {
-        return { ok: false, reason: 'core_rfc0024_tier0_unsupported' };
+      if (deflated.length > 0 && deflated.length < entry.decoded.length && entry.decoded.length / deflated.length <= MAX_DEFLATE_RATIO) {
+        return {
+          ok: false,
+          reason: compression === 'rfc0024-tier1' ? 'core_rfc0024_tier1_tier0_uncompressed' : 'core_rfc0024_tier0_unsupported',
+          uncompressed_entry: entry.name,
+        };
       }
     }
   }
@@ -253,6 +330,9 @@ module.exports = {
   CHECKSUMS_ENTRY,
   SIGNATURE_ENTRY,
   readStoredContainer,
+  readRewritableContainer,
+  readZipEntryTable,
+  recompressTier0Entries,
   withoutEntry,
   classifySourceContainer,
   containerHasEntry,
