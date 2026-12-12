@@ -1,14 +1,17 @@
 'use strict';
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
 const { URL, fileURLToPath } = require('node:url');
 const { createHash, randomUUID } = require('node:crypto');
 const {
   parseJsonBytes,
   readBoundedFile,
+  saveNewAsset,
   isValidPathString,
   isPathInsideRoot,
   validateExplicitFilePath,
+  checkDirectoryChainNoSymlinks,
 } = require('./authored-input.js');
 const {
   parseStrictSemver,
@@ -28,9 +31,138 @@ const INDEX_LIMIT = 5 * 1024 * 1024;
 const ASSET_LIMIT = 25 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 30000;
+const MAX_URL_LENGTH = 4096;
 const SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const DEFAULT_HUB_ALLOWED_HOSTS = new Set([
+  'kdnahub.com',
+  'dl.aikdna.com',
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'raw.githubusercontent.com',
+]);
+const BLOCKED_METADATA_HOSTS = new Set([
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+  'metadata',
+]);
+
+function checkBlockedIpv4Octets(octets) {
+  if (!Array.isArray(octets) || octets.length !== 4) return 'invalid_ipv4';
+  const [a, b] = octets;
+  if (a === 0) return 'blocked_unspecified_ip';
+  if (a === 127) return 'blocked_loopback_ip';
+  if (a === 10) return 'blocked_private_ip';
+  if (a === 172 && b >= 16 && b <= 31) return 'blocked_private_ip';
+  if (a === 192 && b === 168) return 'blocked_private_ip';
+  if (a === 169 && b === 254) return 'blocked_link_local_metadata_ip';
+  if (a === 100 && b >= 64 && b <= 127) return 'blocked_cgnat_metadata_ip';
+  if (a >= 224) return 'blocked_reserved_ip';
+  return null;
+}
+
+function parseIpv4Octets(host) {
+  if (net.isIPv4(host)) {
+    return host.split('.').map(n => Number.parseInt(n, 10));
+  }
+  // Catch obfuscated decimal/hex/octal/shorthand IPv4 forms if any slip past URL canonicalization.
+  if (/^(?:0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(host)) {
+    const val = host.toLowerCase().startsWith('0x')
+      ? Number.parseInt(host.slice(2), 16)
+      : host.startsWith('0') && host.length > 1
+        ? Number.parseInt(host, 8)
+        : Number.parseInt(host, 10);
+    if (!Number.isSafeInteger(val) || val < 0 || val > 0xffffffff) return null;
+    return [(val >>> 24) & 0xff, (val >>> 16) & 0xff, (val >>> 8) & 0xff, val & 0xff];
+  }
+  return null;
+}
+
+function parseIpv6Groups(rawHost) {
+  const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  if (!host || host.includes('%')) return null;
+  let normalized = host;
+  // Handle optional dotted-quad IPv4 tail (e.g. ::ffff:169.254.169.254)
+  const lastColon = normalized.lastIndexOf(':');
+  if (lastColon >= 0 && normalized.slice(lastColon + 1).includes('.')) {
+    const tail = normalized.slice(lastColon + 1);
+    if (!net.isIPv4(tail)) return null;
+    const [a, b, c, d] = tail.split('.').map(n => Number.parseInt(n, 10));
+    const hi = ((a << 8) | b).toString(16);
+    const lo = ((c << 8) | d).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = normalized.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if ((halves.length === 1 && missing !== 0) || (halves.length === 2 && missing < 1)) return null;
+  const full = [...left, ...Array(Math.max(0, missing)).fill('0'), ...right];
+  if (full.length !== 8) return null;
+  const groups = [];
+  for (const part of full) {
+    if (!/^[0-9a-f]{1,4}$/i.test(part)) return null;
+    groups.push(Number.parseInt(part, 16));
+  }
+  return groups;
+}
+
+function checkBlockedIpv6(rawHost) {
+  const groups = parseIpv6Groups(rawHost);
+  if (!groups) return 'invalid_ipv6';
+  const allZero = groups.every(g => g === 0);
+  if (allZero) return 'blocked_unspecified_ipv6';
+  const isLoopback = groups.slice(0, 7).every(g => g === 0) && groups[7] === 1;
+  if (isLoopback) return 'blocked_loopback_ipv6';
+  if ((groups[0] & 0xfe00) === 0xfc00) return 'blocked_private_ipv6';
+  if ((groups[0] & 0xffc0) === 0xfe80) return 'blocked_link_local_ipv6';
+  if ((groups[0] & 0xff00) === 0xff00) return 'blocked_multicast_ipv6';
+  const isIpv4Mapped = groups.slice(0, 5).every(g => g === 0) && groups[5] === 0xffff;
+  const isIpv4Compat = groups.slice(0, 6).every(g => g === 0);
+  const isNat64 = groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every(g => g === 0);
+  if (isIpv4Mapped || isIpv4Compat || isNat64) {
+    const octets = [groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff];
+    const v4Reason = checkBlockedIpv4Octets(octets);
+    if (v4Reason) return v4Reason;
+  }
+  return null;
+}
+
+function classifyRemoteHost(rawHostname) {
+  if (typeof rawHostname !== 'string' || rawHostname.length === 0) {
+    return { blocked: true, reason: 'invalid_hostname' };
+  }
+  const stripped = rawHostname.trim().toLowerCase().replace(/\.+$/, '');
+  const unbracketed = stripped.startsWith('[') && stripped.endsWith(']') ? stripped.slice(1, -1) : stripped;
+  if (!unbracketed || /[\s%\u0000-\u001f\u007f]/.test(unbracketed)) {
+    return { blocked: true, reason: 'invalid_hostname' };
+  }
+  if (unbracketed === 'aikdna.cn' || unbracketed.endsWith('.aikdna.cn')) {
+    return { blocked: true, reason: 'blocked_cn_binary_host' };
+  }
+  if (unbracketed === 'localhost' || unbracketed.endsWith('.localhost') || BLOCKED_METADATA_HOSTS.has(unbracketed)) {
+    return { blocked: true, reason: 'blocked_local_or_metadata_host' };
+  }
+  if (stripped.startsWith('[') || unbracketed.includes(':')) {
+    const v6Reason = checkBlockedIpv6(unbracketed);
+    if (v6Reason) return { blocked: true, reason: v6Reason };
+    return { blocked: false, host: unbracketed };
+  }
+  const octets = parseIpv4Octets(unbracketed);
+  if (octets) {
+    const v4Reason = checkBlockedIpv4Octets(octets);
+    if (v4Reason) return { blocked: true, reason: v4Reason };
+    return { blocked: false, host: unbracketed };
+  }
+  if (/^(?:0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(unbracketed)) {
+    return { blocked: true, reason: 'blocked_obfuscated_ip' };
+  }
+  return { blocked: false, host: unbracketed };
+}
 
 function rejectPull(code, detail = {}) {
   return {
@@ -75,9 +207,10 @@ function isLocalPathCandidate(raw) {
 function validatePullTransportUrl(rawLocation, {
   allowLocalTestSources = false,
   allowLocalFiles = allowLocalTestSources,
+  enforceDefaultHostAllowlist = !allowLocalTestSources,
   baseLocalDir = null,
 } = {}) {
-  if (typeof rawLocation !== 'string' || !isValidPathString(rawLocation)) {
+  if (typeof rawLocation !== 'string' || !isValidPathString(rawLocation) || rawLocation.length > MAX_URL_LENGTH) {
     return { ok: false, code: 'KDNA_PULL_INSECURE_TRANSPORT', reason: 'invalid_url_or_path' };
   }
   const trimmed = rawLocation.trim();
@@ -115,6 +248,25 @@ function validatePullTransportUrl(rawLocation, {
   if (parsed.protocol === 'https:') {
     if (parsed.username || parsed.password) {
       return { ok: false, code: 'KDNA_PULL_INSECURE_TRANSPORT', url: parsed.origin + parsed.pathname, reason: 'credentials_in_url_forbidden' };
+    }
+    const hostCheck = classifyRemoteHost(parsed.hostname);
+    if (hostCheck.blocked) {
+      return {
+        ok: false,
+        code: 'KDNA_PULL_INSECURE_TRANSPORT',
+        url: parsed.origin + parsed.pathname,
+        reason: hostCheck.reason,
+        message: `Refused HTTPS host "${parsed.hostname}" (${hostCheck.reason}).`,
+      };
+    }
+    if (enforceDefaultHostAllowlist && !DEFAULT_HUB_ALLOWED_HOSTS.has(hostCheck.host)) {
+      return {
+        ok: false,
+        code: 'KDNA_PULL_INSECURE_TRANSPORT',
+        url: parsed.origin + parsed.pathname,
+        reason: 'host_not_allowlisted',
+        message: `HTTPS host "${hostCheck.host}" is not in the default KDNA hub allowlist; pass an explicit --index-url for custom enterprise hubs.`,
+      };
     }
     return { ok: true, kind: 'http', url: parsed.toString(), displayUrl: parsed.toString() };
   }
@@ -528,6 +680,17 @@ async function resolvePullDestination({ outOption, dirOption, safeFilename }) {
     }
     const resolvedDest = path.resolve(outOption);
     const destDir = path.dirname(resolvedDest);
+    const chainCheck = await checkDirectoryChainNoSymlinks(destDir);
+    if (!chainCheck.ok) {
+      return {
+        ok: false,
+        code: chainCheck.reason === 'symlink_ancestor' ? 'KDNA_PULL_SYMLINK_REFUSED' : 'KDNA_SAVE_FAILED',
+        reason: chainCheck.reason,
+        message: chainCheck.reason === 'symlink_ancestor'
+          ? 'Parent directory chain of --out contains a symbolic link (symlinks refused).'
+          : `Cannot traverse parent directory for --out: ${destDir}`,
+      };
+    }
     let dirStat;
     try {
       dirStat = await fs.promises.lstat(destDir);
@@ -566,6 +729,17 @@ async function resolvePullDestination({ outOption, dirOption, safeFilename }) {
   }
 
   const destDir = dirOption !== undefined ? path.resolve(dirOption) : process.cwd();
+  const chainCheck = await checkDirectoryChainNoSymlinks(destDir);
+  if (!chainCheck.ok) {
+    return {
+      ok: false,
+      code: chainCheck.reason === 'symlink_ancestor' ? 'KDNA_PULL_SYMLINK_REFUSED' : 'KDNA_SAVE_FAILED',
+      reason: chainCheck.reason,
+      message: chainCheck.reason === 'symlink_ancestor'
+        ? 'Destination --dir parent chain contains a symbolic link (symlinks refused).'
+        : `Cannot traverse destination directory "${destDir}".`,
+    };
+  }
   let dirStat = null;
   try {
     dirStat = await fs.promises.lstat(destDir);
@@ -672,6 +846,7 @@ async function pullAsset({
   lang = undefined,
   outOption = undefined,
   dirOption = undefined,
+  force = false,
   fetchImpl = globalThis.fetch,
   assertActive = () => {},
 } = {}) {
@@ -685,8 +860,12 @@ async function pullAsset({
   }
 
   const allowLocalTestSources = indexUrl !== undefined;
+  const enforceDefaultHostAllowlist = indexUrl === undefined;
   const effectiveIndexUrl = indexUrl !== undefined ? indexUrl : DEFAULT_INDEX_URL;
-  const indexTransport = validatePullTransportUrl(effectiveIndexUrl, { allowLocalTestSources });
+  const indexTransport = validatePullTransportUrl(effectiveIndexUrl, {
+    allowLocalTestSources,
+    enforceDefaultHostAllowlist,
+  });
   if (!indexTransport.ok) {
     return rejectPull(indexTransport.code, {
       index_url: effectiveIndexUrl,
@@ -722,7 +901,12 @@ async function pullAsset({
       return rejectPull('KDNA_PULL_FETCH_FAILED', { message: 'Global fetch is unavailable in this Node.js runtime.' });
     }
     try {
-      const { response } = await fetchUrlResponseWithRedirects(indexTransport.url, { allowLocalTestSources }, fetchImpl, assertActive);
+      const { response } = await fetchUrlResponseWithRedirects(
+        indexTransport.url,
+        { allowLocalTestSources, enforceDefaultHostAllowlist },
+        fetchImpl,
+        assertActive,
+      );
       indexBytes = await readBoundedResponseBuffer(response, INDEX_LIMIT, assertActive);
     } catch (err) {
       assertActive();
@@ -757,6 +941,7 @@ async function pullAsset({
   const artifactTransportOpts = {
     allowLocalTestSources: allowLocalTestSources && !isRemoteHttpsIndex,
     allowLocalFiles: indexTransport.kind === 'file',
+    enforceDefaultHostAllowlist,
     baseLocalDir,
   };
 
@@ -883,8 +1068,26 @@ async function pullAsset({
         message: `Container asset_id "${admitted.view.asset?.asset_id}" does not match index asset_id "${asset.asset_id}".`,
       });
     }
+    if (typeof asset.version === 'string' && admitted.view.asset?.asset_version !== asset.version) {
+      return rejectPull('KDNA_PULL_ADMISSION_FAILED', {
+        reason: 'asset_version_mismatch',
+        expected_asset_version: asset.version,
+        observed_asset_version: admitted.view.asset?.asset_version ?? null,
+        message: `Container asset_version "${admitted.view.asset?.asset_version}" does not match index version "${asset.version}".`,
+      });
+    }
 
-    // Re-check destination before atomic rename to guard against symlink race
+    // Re-check destination directory chain & file before placement to guard against symlink/overwrite races
+    const postChain = await checkDirectoryChainNoSymlinks(dest.destDir);
+    if (!postChain.ok) {
+      return rejectPull(postChain.reason === 'symlink_ancestor' ? 'KDNA_PULL_SYMLINK_REFUSED' : 'KDNA_SAVE_FAILED', {
+        output: dest.displayPath,
+        reason: postChain.reason,
+        message: postChain.reason === 'symlink_ancestor'
+          ? 'Destination parent directory chain contains a symbolic link (symlinks refused).'
+          : 'Destination parent directory verification failed.',
+      });
+    }
     try {
       const preTarget = await fs.promises.lstat(dest.destPath);
       if (preTarget.isSymbolicLink()) {
@@ -899,14 +1102,37 @@ async function pullAsset({
           message: `Destination "${dest.displayPath}" is not a regular file.`,
         });
       }
+      if (!force) {
+        return rejectPull('KDNA_OUTPUT_EXISTS', {
+          output: dest.displayPath,
+          message: `Destination "${dest.displayPath}" already exists; pass --force to overwrite.`,
+        });
+      }
     } catch (err) {
       if (!err || err.code !== 'ENOENT') {
         return rejectPull('KDNA_SAVE_FAILED', { output: dest.displayPath, message: 'Destination stat failed.' });
       }
     }
 
-    await writeAtomicFile(dest.destPath, tempBytes, 0o644, assertActive);
-    const finalBytes = await fs.promises.readFile(dest.destPath);
+    if (force) {
+      await writeAtomicFile(dest.destPath, tempBytes, 0o644, assertActive);
+    } else {
+      try {
+        await saveNewAsset(dest.destPath, tempBytes, assertActive, { mode: 0o644 });
+      } catch (err) {
+        if (err && err.message === 'KDNA_OUTPUT_EXISTS') {
+          return rejectPull('KDNA_OUTPUT_EXISTS', {
+            output: dest.displayPath,
+            message: `Destination "${dest.displayPath}" already exists; pass --force to overwrite.`,
+          });
+        }
+        return rejectPull('KDNA_SAVE_FAILED', {
+          output: dest.displayPath,
+          message: `Failed to place pulled asset at "${dest.displayPath}".`,
+        });
+      }
+    }
+    const finalBytes = await readBoundedFile(dest.destPath, ASSET_LIMIT, 'KDNA_SAVE_FAILED', assertActive);
     const finalHex = createHash('sha256').update(finalBytes).digest('hex');
     if (finalHex !== sha256Hex) {
       return rejectPull('KDNA_PULL_DIGEST_MISMATCH', {
@@ -950,6 +1176,7 @@ async function pullAsset({
 
 module.exports = {
   DEFAULT_INDEX_URL,
+  DEFAULT_HUB_ALLOWED_HOSTS,
   parsePullTarget,
   validatePullTransportUrl,
   resolveHubAsset,

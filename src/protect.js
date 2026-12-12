@@ -53,7 +53,7 @@ function entryBytes(zip, name) {
   if (!e || zip.buf.readUInt32LE(e.local) !== 0x04034b50) return null;
   const start = e.local + 30 + zip.buf.readUInt16LE(e.local + 26) + zip.buf.readUInt16LE(e.local + 28);
   const raw = zip.buf.subarray(start, start + e.csize);
-  return e.method === 0 ? raw : e.method === 8 ? zlib.inflateRawSync(raw) : null;
+  return e.method === 0 ? raw : e.method === 8 ? zlib.inflateRawSync(raw, { maxOutputLength: 8 * 1024 * 1024 }) : null;
 }
 // Cheap, non-authoritative detection: manifest declares protection/encryption.
 function isProtectedBytes(bytes) {
@@ -140,22 +140,68 @@ function readPasswordSource({ fd, file, env } = {}) {
     const raw = Buffer.from(String(process.env[env]), 'utf8');
     return normalizePasswordBytes(raw);
   }
+  const rawLimit = MAX_PASSWORD_BYTES + 2;
   let raw;
   try {
     if (fd !== undefined && fd !== null) {
-      raw = fs.readFileSync(Number(fd));
+      const numFd = Number(fd);
+      const buf = Buffer.alloc(rawLimit + 1);
+      let total = 0;
+      for (;;) {
+        const n = fs.readSync(numFd, buf, total, rawLimit + 1 - total, null);
+        if (n === 0) break;
+        total += n;
+        if (total > rawLimit) {
+          zero(buf);
+          throw Object.assign(new Error('KDNA_PASSWORD_INVALID'), { code: 'KDNA_PASSWORD_INVALID' });
+        }
+      }
+      raw = Buffer.from(buf.subarray(0, total));
+      zero(buf);
     } else {
       if (typeof file !== 'string' || file.trim() === '' || file.includes('\0')) {
         throw Object.assign(new Error('KDNA_PASSWORD_SOURCE_UNREADABLE'), { code: 'KDNA_PASSWORD_SOURCE_UNREADABLE' });
       }
-      const st = fs.lstatSync(file);
-      if (st.isSymbolicLink() || !st.isFile()) {
+      const preStat = fs.lstatSync(file);
+      if (preStat.isSymbolicLink() || !preStat.isFile()) {
         throw Object.assign(new Error('KDNA_PASSWORD_SOURCE_UNREADABLE'), { code: 'KDNA_PASSWORD_SOURCE_UNREADABLE' });
       }
-      raw = fs.readFileSync(file);
+      if (preStat.size > rawLimit) {
+        throw Object.assign(new Error('KDNA_PASSWORD_INVALID'), { code: 'KDNA_PASSWORD_INVALID' });
+      }
+      const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0);
+      const handle = fs.openSync(file, openFlags);
+      const buf = Buffer.alloc(rawLimit + 1);
+      try {
+        const fstat = fs.fstatSync(handle);
+        if (!fstat.isFile()) {
+          throw Object.assign(new Error('KDNA_PASSWORD_SOURCE_UNREADABLE'), { code: 'KDNA_PASSWORD_SOURCE_UNREADABLE' });
+        }
+        if (preStat.ino !== 0 && fstat.ino !== 0 && (preStat.ino !== fstat.ino || preStat.dev !== fstat.dev)) {
+          throw Object.assign(new Error('KDNA_PASSWORD_SOURCE_UNREADABLE'), { code: 'KDNA_PASSWORD_SOURCE_UNREADABLE' });
+        }
+        if (fstat.size > rawLimit) {
+          throw Object.assign(new Error('KDNA_PASSWORD_INVALID'), { code: 'KDNA_PASSWORD_INVALID' });
+        }
+        let total = 0;
+        for (;;) {
+          const n = fs.readSync(handle, buf, total, rawLimit + 1 - total, null);
+          if (n === 0) break;
+          total += n;
+          if (total > rawLimit) {
+            throw Object.assign(new Error('KDNA_PASSWORD_INVALID'), { code: 'KDNA_PASSWORD_INVALID' });
+          }
+        }
+        raw = Buffer.from(buf.subarray(0, total));
+      } finally {
+        zero(buf);
+        try { fs.closeSync(handle); } catch { /* ignore */ }
+      }
     }
+  } catch (err) {
+    if (err && err.code === 'KDNA_PASSWORD_INVALID') throw err;
+    throw Object.assign(new Error('KDNA_PASSWORD_SOURCE_UNREADABLE'), { code: 'KDNA_PASSWORD_SOURCE_UNREADABLE' });
   }
-  catch { throw Object.assign(new Error('KDNA_PASSWORD_SOURCE_UNREADABLE'), { code: 'KDNA_PASSWORD_SOURCE_UNREADABLE' }); }
   return normalizePasswordBytes(raw);
 }
 

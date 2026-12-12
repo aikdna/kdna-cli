@@ -271,10 +271,18 @@ function buildJudgmentCorpusMap(view) {
         collectStrings(materialsById.get(u.target.id), parts);
       }
     }
-    const excList = isPlainObject(jVal.exceptions) && Array.isArray(jVal.exceptions.value) ? jVal.exceptions.value : [];
+    const excList = isPlainObject(jVal.exceptions) && Array.isArray(jVal.exceptions.value)
+      ? jVal.exceptions.value
+      : (Array.isArray(jVal.exceptions) ? jVal.exceptions : []);
     for (const exc of excList) {
-      const cid = typeof exc?.condition_ref === 'string' ? exc.condition_ref : exc?.condition_ref?.id;
-      if (cid && conditionsById.has(cid)) collectStrings(conditionsById.get(cid), parts);
+      const rawRefs = [];
+      if (exc?.when !== undefined && exc?.when !== null) rawRefs.push(exc.when);
+      if (exc?.condition_ref !== undefined && exc?.condition_ref !== null) rawRefs.push(exc.condition_ref);
+      if (Array.isArray(exc?.condition_refs)) rawRefs.push(...exc.condition_refs);
+      for (const ref of rawRefs) {
+        const cid = typeof ref === 'string' ? ref : ref?.id;
+        if (cid && conditionsById.has(cid)) collectStrings(conditionsById.get(cid), parts);
+      }
     }
     const ruleConds = Array.isArray(jVal.formation_rule?.condition_refs) ? jVal.formation_rule.condition_refs : [];
     for (const ref of ruleConds) {

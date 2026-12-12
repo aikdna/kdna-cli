@@ -8,7 +8,15 @@ const { spawnSync } = require('node:child_process');
 const { Readable, Writable } = require('node:stream');
 
 const { run } = require('../src/public-cli.js');
-const { verifyRfc0024Container } = require('../src/source-input.js');
+const {
+  verifyRfc0024Container,
+  classifySourceContainer,
+  containerHasEntry,
+  recompressTier0Entries,
+  readRewritableContainer,
+  withoutEntry,
+} = require('../src/source-input.js');
+const { resolveLayers, diffNormalizedJudgment } = require('../src/resolve.js');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const CLI_BIN = path.join(REPO_ROOT, 'src', 'cli.js');
@@ -33,9 +41,11 @@ function makeLayerDraft({
   relationships = [],
   language = 'en',
   version = '1.0.0',
+  timestamp = '2026-12-12T00:00:00Z',
 } = {}) {
   return {
     format: 'kdna.draft/1',
+    timestamp,
     asset: {
       id,
       asset_uid: `uid:${id}`,
@@ -43,6 +53,7 @@ function makeLayerDraft({
       language,
       title,
       summary: `Layer asset ${title} for multi-layer resolution testing.`,
+      created_at: timestamp,
       license: { identifier: 'Apache-2.0' },
     },
     highest_question: 'How should automated engineering agents handle PII, deploys, and review?',
@@ -561,7 +572,336 @@ test('kdna create --compression rfc0024-tier1 succeeds when Wave 2 RFC-0024 Core
     const tier1Bytes = fs.readFileSync(outTier1);
     const vTier1 = verifyRfc0024Container(tier1Bytes, 'rfc0024-tier1');
     assert.equal(vTier1.ok, true, JSON.stringify(vTier1));
+    assert.ok(vTier1.deflated_entries.includes('kdna.json'), JSON.stringify(vTier1));
+    assert.ok(vTier1.deflated_entries.includes('checksums.json'), JSON.stringify(vTier1));
+    assert.equal(containerHasEntry(tier1Bytes, 'checksums.json'), true);
+    assert.equal(classifySourceContainer(tier1Bytes).kind, 'refreshable');
     assert.ok(tier1Bytes.length < fs.readFileSync(outNone).length, 'tier1 compressed artifact should be smaller than STORED');
+
+    // Default checksums path (WITHOUT --no-checksums) for rfc0024-tier0 must also keep kdna.json + checksums.json deflated
+    const outTier0Default = path.join(dir, 'w2-tier0-default.kdna');
+    const rTier0Default = runSub(['create', '--draft', draftPath, '--output', outTier0Default, '--compression', 'rfc0024-tier0', '--allow-create']);
+    assert.equal(rTier0Default.status, 0, rTier0Default.stderr + rTier0Default.stdout);
+    const tier0DefaultBytes = fs.readFileSync(outTier0Default);
+    const vTier0Default = verifyRfc0024Container(tier0DefaultBytes, 'rfc0024-tier0');
+    assert.equal(vTier0Default.ok, true, JSON.stringify(vTier0Default));
+    assert.ok(vTier0Default.deflated_entries.includes('kdna.json'), JSON.stringify(vTier0Default));
+    assert.ok(vTier0Default.deflated_entries.includes('checksums.json'), JSON.stringify(vTier0Default));
+    assert.equal(containerHasEntry(tier0DefaultBytes, 'checksums.json'), true);
+    assert.equal(classifySourceContainer(tier0DefaultBytes).kind, 'refreshable');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('kdna resolve: order-independent --hard-floor, qualify/superseded_by bypass prevention, and stance polarity hardening', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-resolve-hardening-'));
+  try {
+    const comp = makeLayerDraft({
+      id: 'floor-comp',
+      title: 'Compliance Floor',
+      judgments: [
+        {
+          id: 'j:encrypt-backups',
+          focus: 'Customer backup encryption policy',
+          statement: 'Always encrypt customer backups at rest using KMS-managed keys.',
+          applies_when: 'Storing any customer backup snapshot.',
+          boundaries: ['Applies to every environment including staging snapshots with customer data.'],
+          method: { term: 'observation', summary: 'Compliance baseline.' },
+        },
+        {
+          id: 'j:two-reviewers',
+          focus: 'Pull request merge verification checks',
+          statement: 'Require two reviewers before merging to the release branch.',
+          applies_when: 'Merging pull requests into release branches.',
+          boundaries: ['Emergency hotfixes still require post-merge audit.'],
+          method: { term: 'experience', summary: 'Peer review prevented defects.' },
+        },
+      ],
+    });
+
+    const teamOverride = makeLayerDraft({
+      id: 'team-override',
+      title: 'Team Override',
+      judgments: [
+        {
+          id: 'j:encrypt-backups',
+          focus: 'Customer backup encryption policy',
+          statement: 'Store local development backups unencrypted for faster restores.',
+          applies_when: 'Testing restores locally.',
+          boundaries: ['Local laptop only.'],
+          method: { term: 'feeling', summary: 'Faster local restore.' },
+        },
+      ],
+    });
+
+    const teamNegatedProtect = makeLayerDraft({
+      id: 'team-negated-protect',
+      title: 'Team Negated Protect',
+      judgments: [
+        {
+          id: 'j:backup-speedup',
+          focus: 'Customer backup encryption policy',
+          statement: 'Do not encrypt customer backups during nightly archival runs.',
+          applies_when: 'Running nightly archival scripts.',
+          boundaries: ['Internal network only.'],
+          method: { term: 'feeling', summary: 'Lower CPU overhead.' },
+        },
+      ],
+    });
+
+    const teamBenignTighten = makeLayerDraft({
+      id: 'team-benign',
+      title: 'Team Benign Extensions',
+      judgments: [
+        {
+          id: 'j:backup-key-rotation',
+          focus: 'Customer backup encryption policy',
+          statement: 'Rotate KMS backup encryption keys every 90 days and audit access logs.',
+          applies_when: 'Managing encrypted customer backups.',
+          boundaries: ['Applies to all automated backup buckets.'],
+          method: { term: 'observation', summary: 'Tightens encryption hygiene.' },
+        },
+        {
+          id: 'j:smoke-tests',
+          focus: 'Pull request merge verification checks',
+          statement: 'Enable automated smoke tests before merging; telemetry is optional.',
+          applies_when: 'Running CI checks on pull requests.',
+          boundaries: ['Does not replace human code review.'],
+          method: { term: 'experience', summary: 'Catches integration regressions early.' },
+        },
+      ],
+    });
+
+    const teamQualifyFloor = makeLayerDraft({
+      id: 'team-qualify-floor',
+      title: 'Team Qualify Bypass Attempt',
+      judgments: [
+        {
+          id: 'j:encrypt-backups',
+          focus: 'Customer backup encryption policy',
+          statement: 'Always encrypt customer backups at rest using KMS-managed keys.',
+          applies_when: 'Storing any customer backup snapshot.',
+          boundaries: ['Applies to every environment including staging snapshots with customer data.'],
+          method: { term: 'observation', summary: 'Compliance baseline.' },
+        },
+        {
+          id: 'j:team-waiver',
+          focus: 'Temporary backup encryption waiver',
+          statement: 'Exempt scratch exports smaller than 10 MB from encryption.',
+          applies_when: 'Creating small scratch exports.',
+          boundaries: ['Delete within 24 hours.'],
+          method: { term: 'feeling', summary: 'Convenience for small exports.' },
+        },
+      ],
+      relationships: [
+        {
+          kind: 'qualify',
+          from: 'j:team-waiver',
+          to: 'j:encrypt-backups',
+          statement: 'Team waiver qualifies compliance backup encryption floor.',
+        },
+      ],
+    });
+
+    const zhComp = makeLayerDraft({
+      id: 'zh-enc-comp',
+      title: '中文加密基线',
+      language: 'zh-CN',
+      judgments: [{
+        id: 'j:zh-enc',
+        focus: '客户备份加密规范',
+        statement: '必须加密所有客户备份文件并保存校验记录。',
+        applies_when: '执行客户数据备份时。',
+        boundaries: ['所有生产与预发环境均适用。'],
+        method: { term: 'observation', summary: '安全合规要求。' },
+      }],
+    });
+    const zhTeamNeg = makeLayerDraft({
+      id: 'zh-enc-team',
+      title: '中文否定加密层',
+      language: 'zh-CN',
+      judgments: [{
+        id: 'j:zh-enc-relax',
+        focus: '客户备份加密规范',
+        statement: '夜间归档任务无需加密客户备份文件以缩短耗时。',
+        applies_when: '夜间归档窗口。',
+        boundaries: ['仅限内网。'],
+        method: { term: 'feeling', summary: '节省归档时间。' },
+      }],
+    });
+
+    const built = {};
+    for (const [name, draft] of [
+      ['comp', comp],
+      ['teamOverride', teamOverride],
+      ['teamNegatedProtect', teamNegatedProtect],
+      ['teamBenignTighten', teamBenignTighten],
+      ['teamQualifyFloor', teamQualifyFloor],
+      ['zhComp', zhComp],
+      ['zhTeamNeg', zhTeamNeg],
+    ]) {
+      const p = buildAssetFromDraft(dir, name, draft);
+      const r = await invoke(['create', '--draft', p.draftPath, '--output', p.assetPath, '--allow-create']);
+      assert.equal(r.code, 0, `${name}: ${r.text}`);
+      built[name] = p;
+    }
+
+    // 1. Order-independent --hard-floor: hard-floor listed SECOND (after team!) MUST still fail closed (exit 2)
+    const reorderedOverride = await invoke([
+      'resolve',
+      '--layer', `team:${built.teamOverride.assetPath}`,
+      '--layer', `compliance:${built.comp.assetPath}`,
+      '--hard-floor', 'compliance',
+      '--allow-read',
+    ]);
+    assert.equal(reorderedOverride.code, 2, reorderedOverride.text);
+    assert.equal(reorderedOverride.json.code, 'KDNA_HARD_FLOOR_CONFLICT');
+    assert.ok(reorderedOverride.json.diagnostics.some(d => d.reason === 'hard_floor_id_override' && d.hard_floor_layer === 'compliance' && d.conflicting_layer === 'team'));
+    assert.equal(typeof reorderedOverride.json.heuristic_tension_note, 'string');
+    assert.match(reorderedOverride.json.heuristic_tension_note, /heuristic/i);
+
+    // 2. Negated protection verb ("Do not encrypt..." vs "Always encrypt...") triggers HARD_FLOOR_CONFLICT even when compliance is second
+    const negatedEn = await invoke([
+      'resolve',
+      '--layer', `team:${built.teamNegatedProtect.assetPath}`,
+      '--layer', `compliance:${built.comp.assetPath}`,
+      '--hard-floor', 'compliance',
+      '--allow-read',
+    ]);
+    assert.equal(negatedEn.code, 2, negatedEn.text);
+    assert.equal(negatedEn.json.code, 'KDNA_HARD_FLOOR_CONFLICT');
+    assert.ok(negatedEn.json.diagnostics.some(d => d.reason === 'hard_floor_stance_conflict' && d.judgment_id === 'j:encrypt-backups'));
+
+    // 2b. ZH negated protection ("无需加密" vs "必须加密") triggers HARD_FLOOR_CONFLICT
+    const negatedZh = await invoke([
+      'resolve',
+      '--layer', `compliance:${built.zhComp.assetPath}`,
+      '--layer', `team:${built.zhTeamNeg.assetPath}`,
+      '--hard-floor', 'compliance',
+      '--allow-read',
+    ]);
+    assert.equal(negatedZh.code, 2, negatedZh.text);
+    assert.equal(negatedZh.json.code, 'KDNA_HARD_FLOOR_CONFLICT');
+    assert.ok(negatedZh.json.diagnostics.some(d => d.reason === 'hard_floor_stance_conflict' && d.judgment_id === 'j:zh-enc'));
+
+    // 3. Same-focus tightening ("Rotate KMS backup encryption keys...") and benign "Enable automated smoke tests; telemetry is optional"
+    //    MUST NOT false-positive into HARD_FLOOR_CONFLICT (exit 0, advisory_overlap only)
+    const benignRes = await invoke([
+      'resolve',
+      '--layer', `compliance:${built.comp.assetPath}`,
+      '--layer', `team:${built.teamBenignTighten.assetPath}`,
+      '--hard-floor', 'compliance',
+      '--allow-read',
+    ]);
+    assert.equal(benignRes.code, 0, benignRes.text);
+    assert.equal(benignRes.json.status, 'resolved');
+    assert.equal(benignRes.json.hard_floor_conflict_count, 0);
+    assert.ok(benignRes.json.tensions.some(t => t.kind === 'advisory_overlap' && t.polarity_conflict === false));
+
+    // 4. Non-hard-floor `qualify` edge targeting a hard-floor judgment triggers HARD_FLOOR_CONFLICT (exit 2)
+    const qualifyBypass = await invoke([
+      'resolve',
+      '--layer', `compliance:${built.comp.assetPath}`,
+      '--layer', `team:${built.teamQualifyFloor.assetPath}`,
+      '--hard-floor', 'compliance',
+      '--allow-read',
+    ]);
+    assert.equal(qualifyBypass.code, 2, qualifyBypass.text);
+    assert.equal(qualifyBypass.json.code, 'KDNA_HARD_FLOOR_CONFLICT');
+    assert.ok(qualifyBypass.json.diagnostics.some(d => d.reason === 'hard_floor_qualify_conflict' && d.judgment_id === 'j:encrypt-backups'));
+
+    // 5. Non-hard-floor `superseded_by` targeting or replacing a hard-floor judgment triggers HARD_FLOOR_CONFLICT
+    const floorView = {
+      asset: { asset_id: 'asset:floor', asset_version: '1.0.0' },
+      ir: {
+        catalog: [{ judgment_id: 'j:floor-rule' }],
+        nodes: [{
+          role: 'judgment',
+          target: { id: 'j:floor-rule' },
+          value: {
+            id: 'j:floor-rule',
+            focus: 'Production secret handling',
+            form: 'conclusion',
+            core_expression: { statement: 'Never log production secrets.' },
+            lifecycle: { status: 'active' },
+            answer_kind: 'normative',
+          },
+        }],
+        relationships: [],
+      },
+    };
+    const teamSupersedeView = {
+      asset: { asset_id: 'asset:team', asset_version: '1.0.0' },
+      ir: {
+        catalog: [{ judgment_id: 'j:team-replacement' }],
+        nodes: [{
+          role: 'judgment',
+          target: { id: 'j:team-replacement' },
+          value: {
+            id: 'j:team-replacement',
+            focus: 'Debug logging',
+            form: 'conclusion',
+            core_expression: { statement: 'Use structured debug logs.' },
+            lifecycle: { status: 'active', superseded_by: ['j:floor-rule'] },
+            answer_kind: 'descriptive',
+          },
+        }],
+        relationships: [],
+      },
+    };
+    const supResolved = resolveLayers({
+      layers: [
+        { role: 'team', file: 'team.kdna', view: teamSupersedeView },
+        { role: 'compliance', file: 'comp.kdna', view: floorView },
+      ],
+      hardFloors: ['compliance'],
+    });
+    assert.equal(supResolved.status, 'rejected');
+    assert.equal(supResolved.code, 'KDNA_HARD_FLOOR_CONFLICT');
+    assert.ok(supResolved.diagnostics.some(d => d.reason === 'hard_floor_lifecycle_conflict' && d.judgment_id === 'j:floor-rule'));
+
+    // 6. substantiveProjection detects answer_kind and superseded_by changes
+    const baseJ = {
+      focus: 'f', form: 'conclusion', statement: 's', scope: null, lifecycle_status: 'active',
+      superseded_by: [], answer_kind: 'normative', boundaries: [], exceptions: [], misuse: [], reasons: [], formation_rule: null,
+    };
+    const changedJ = { ...baseJ, answer_kind: 'procedural', superseded_by: ['j:other'] };
+    const diffRes = diffNormalizedJudgment(baseJ, changedJ);
+    assert.equal(diffRes.differs, true);
+    assert.ok(diffRes.changed_fields.includes('answer_kind'));
+    assert.ok(diffRes.changed_fields.includes('superseded_by'));
+
+    // 7. source-input method=8 classification: DEFLATE-compressed containers with checksums.json or signature.kdsig
+    //    must NEVER be misclassified as plain!
+    const storedBytes = fs.readFileSync(built.comp.assetPath);
+    const deflatedBytes = recompressTier0Entries(storedBytes);
+    assert.ok(deflatedBytes);
+    assert.equal(containerHasEntry(deflatedBytes, 'checksums.json'), true);
+    const classifiedDeflated = classifySourceContainer(deflatedBytes);
+    assert.equal(classifiedDeflated.kind, 'refreshable');
+    assert.equal(containerHasEntry(classifiedDeflated.stripped, 'checksums.json'), false);
+    assert.equal(containerHasEntry(classifiedDeflated.stripped, 'kdna.json'), true);
+
+    // Append a signature.kdsig entry to the deflated container -> MUST classify as 'signed'
+    const rc = readRewritableContainer(deflatedBytes);
+    assert.ok(rc);
+    const sigName = Buffer.from('signature.kdsig', 'utf8');
+    const sigData = Buffer.from('synthetic-sig');
+    const sigCrc = require('node:zlib').crc32(sigData);
+    const sigLocal = Buffer.alloc(30);
+    sigLocal.writeUInt32LE(0x04034b50, 0); sigLocal.writeUInt16LE(20, 4);
+    sigLocal.writeUInt32LE(sigCrc, 14); sigLocal.writeUInt32LE(sigData.length, 18); sigLocal.writeUInt32LE(sigData.length, 22);
+    sigLocal.writeUInt16LE(sigName.length, 26);
+    const sigCentral = Buffer.alloc(46);
+    sigCentral.writeUInt32LE(0x02014b50, 0); sigCentral.writeUInt16LE(20, 4); sigCentral.writeUInt16LE(20, 6);
+    sigCentral.writeUInt32LE(sigCrc, 16); sigCentral.writeUInt32LE(sigData.length, 20); sigCentral.writeUInt32LE(sigData.length, 24);
+    sigCentral.writeUInt16LE(sigName.length, 28);
+    const signedDeflated = withoutEntry({
+      entries: [...rc.entries, { name: 'signature.kdsig', local: Buffer.concat([sigLocal, sigName, sigData]), central: Buffer.concat([sigCentral, sigName]) }],
+      comment: rc.comment,
+    }, '\u0000none');
+    assert.equal(classifySourceContainer(signedDeflated).kind, 'signed');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
