@@ -760,17 +760,17 @@ function rewriteStoredZipEntry(zipBytes, entryName, replacementBytes) {
   return Buffer.concat([...localParts, cdBuf, eocd]);
 }
 
-test('bundled Core 0.37.16 + Read 0.13.10 live contracts: catalog_overview, deferred_summary, preserved closure constraints, doctor tuple, and pre-schema LOADER_VERSION_UNSUPPORTED', () => {
+test('bundled Core 0.37.17 + Read 0.13.11 live contracts: catalog_overview, deferred_summary, preserved closure constraints, doctor tuple, and pre-schema LOADER_VERSION_UNSUPPORTED', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-live-contracts-'));
   try {
-    // 1. Doctor reports exact 0.47.8 / 0.37.16 / 0.13.10 tuple as ok
+    // 1. Doctor reports exact 0.47.8 / 0.37.17 / 0.13.11 tuple as ok
     const docRes = runCli(['doctor']);
     assert.equal(docRes.status, 0, docRes.stdout + docRes.stderr);
     const doc = JSON.parse(docRes.stdout);
     assert.equal(doc.status, 'ok');
     assert.equal(doc.packages.cli.version, '0.47.8');
-    assert.equal(doc.packages.core.version, '0.37.16');
-    assert.equal(doc.packages.read.version, '0.13.10');
+    assert.equal(doc.packages.core.version, '0.37.17');
+    assert.equal(doc.packages.read.version, '0.13.11');
 
     // Create a rich asset via real CLI
     const draftPath = path.join(dir, 'live.draft.json');
@@ -823,7 +823,7 @@ test('bundled Core 0.37.16 + Read 0.13.10 live contracts: catalog_overview, defe
     const valCode = valFutureJson.code ?? valFutureJson.reason ?? valFutureJson.diagnostics?.[0]?.code;
     assert.equal(valCode, 'LOADER_VERSION_UNSUPPORTED', JSON.stringify(valFutureJson));
     assert.match(valFuture.stdout, /99\.0\.0/);
-    assert.match(valFuture.stdout, /0\.37\.16/);
+    assert.match(valFuture.stdout, /0\.37\.17/);
 
     const readFuture = runCli(['read', futureAssetPath, '--mode', 'catalog', '--allow-read']);
     assert.equal(readFuture.status, 1);

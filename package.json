@@ -74,8 +74,8 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@aikdna/kdna-core": "0.37.16",
-    "@aikdna/kdna-read": "0.13.10"
+    "@aikdna/kdna-core": "0.37.17",
+    "@aikdna/kdna-read": "0.13.11"
   },
   "directories": {
     "doc": "docs",

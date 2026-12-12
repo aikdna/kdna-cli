@@ -13,7 +13,7 @@ Reports should identify the exact package version or source commit affected.
 `source-pack`, `inspect`, `validate`, `read`, `doctor`, and `explain`, including a process-local
 retained Read session (`read --session`). It delegates native container
 production, admission, disclosure, migration, and Source operations to the exact
-`@aikdna/kdna-core@0.37.16` and `@aikdna/kdna-read@0.13.10` archives bound in
+`@aikdna/kdna-core@0.37.17` and `@aikdna/kdna-read@0.13.11` archives bound in
 [`public-contract-binding.json`](./public-contract-binding.json). Matching
 version strings alone do not substitute for those archive digests.
 
