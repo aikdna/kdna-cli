@@ -1,4 +1,5 @@
 'use strict';
+const zlib = require('node:zlib');
 const { parseJsonBytes, readBoundedFile } = require('./authored-input.js');
 const EDIT_LIMIT = 20 * 1024 * 1024;
 const invalid = diagnostic => {
@@ -165,4 +166,95 @@ function containerHasEntry(bytes, name) {
   return Boolean(container && container.entries.some(e => e.name === name));
 }
 
-module.exports = { readSourceEdits, CHECKSUMS_ENTRY, SIGNATURE_ENTRY, readStoredContainer, withoutEntry, classifySourceContainer, containerHasEntry };
+function readZipEntryTable(bytes) {
+  const buf = asBuffer(bytes);
+  const eocd = findEocd(buf);
+  if (eocd < 0) return null;
+  if (buf.readUInt16LE(eocd + 4) !== 0 || buf.readUInt16LE(eocd + 6) !== 0) return null;
+  const count = buf.readUInt16LE(eocd + 10);
+  if (count !== buf.readUInt16LE(eocd + 8) || count === 0xffff) return null;
+  const cdSize = buf.readUInt32LE(eocd + 12);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  if (cdOffset === 0xffffffff || cdOffset + cdSize !== eocd) return null;
+  const entries = new Map();
+  let p = cdOffset;
+  for (let n = 0; n < count; n++) {
+    if (p + 46 > eocd || buf.readUInt32LE(p) !== CENTRAL_SIG) return null;
+    const flags = buf.readUInt16LE(p + 8);
+    const method = buf.readUInt16LE(p + 10);
+    const csize = buf.readUInt32LE(p + 20);
+    const usize = buf.readUInt32LE(p + 24);
+    const nlen = buf.readUInt16LE(p + 28), xlen = buf.readUInt16LE(p + 30), clen = buf.readUInt16LE(p + 32);
+    const local = buf.readUInt32LE(p + 42);
+    const centralEnd = p + 46 + nlen + xlen + clen;
+    if (centralEnd > eocd || (flags & 0x0008) !== 0 || csize === 0xffffffff || local === 0xffffffff) return null;
+    if (local + 30 > cdOffset || buf.readUInt32LE(local) !== LOCAL_SIG) return null;
+    const dataStart = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+    const localEnd = dataStart + csize;
+    if (localEnd > cdOffset) return null;
+    const name = buf.toString('utf8', p + 46, p + 46 + nlen);
+    const raw = buf.subarray(dataStart, localEnd);
+    let decoded = null;
+    if (method === 0) decoded = raw;
+    else if (method === 8) {
+      try { decoded = zlib.inflateRawSync(raw, { maxOutputLength: Math.max(usize + 1024, 16 * 1024 * 1024) }); }
+      catch { decoded = null; }
+    }
+    entries.set(name, { name, method, csize, usize, decoded });
+    p = centralEnd;
+  }
+  if (p !== eocd) return null;
+  return entries;
+}
+
+function verifyRfc0024Container(bytes, compression) {
+  if (compression === 'none') return { ok: true };
+  if (compression !== 'rfc0024-tier0' && compression !== 'rfc0024-tier1') {
+    return { ok: false, reason: 'invalid_compression_mode' };
+  }
+  const entries = readZipEntryTable(bytes);
+  if (!entries || !entries.has('kdna.json')) {
+    return { ok: false, reason: 'unreadable_container_entries' };
+  }
+  const manifestEntry = entries.get('kdna.json');
+  if (!manifestEntry.decoded) return { ok: false, reason: 'unreadable_manifest' };
+  let manifest;
+  try { manifest = JSON.parse(manifestEntry.decoded.toString('utf8')); }
+  catch { return { ok: false, reason: 'invalid_manifest_json' }; }
+
+  const deflatedEntries = [...entries.values()].filter(e => e.method === 8).map(e => e.name);
+  if (compression === 'rfc0024-tier1') {
+    const tables = manifest?.payload?.tables;
+    const hasCompressedFrames = manifest?.payload?.encoding === 'strict-cbor-frames-compressed/1'
+      && Array.isArray(tables)
+      && tables.every(row => row && (row.compression === 'none' || row.compression === 'deflate-raw'));
+    if (!hasCompressedFrames) {
+      return { ok: false, reason: 'core_rfc0024_tier1_unsupported' };
+    }
+    return { ok: true, encoding: manifest.payload.encoding, deflated_entries: deflatedEntries };
+  }
+
+  // rfc0024-tier0: eligible non-section entries that shrink under DEFLATE MUST use method 8.
+  for (const entry of entries.values()) {
+    const eligible = entry.name !== 'mimetype' && entry.name !== 'payload.kdnab' && !entry.name.startsWith('sections/');
+    if (!eligible || !entry.decoded || entry.decoded.length === 0) continue;
+    if (entry.method !== 8) {
+      const deflated = zlib.deflateRawSync(entry.decoded, { level: 6 });
+      if (deflated.length > 0 && deflated.length < entry.decoded.length) {
+        return { ok: false, reason: 'core_rfc0024_tier0_unsupported' };
+      }
+    }
+  }
+  return { ok: true, encoding: manifest?.payload?.encoding ?? null, deflated_entries: deflatedEntries };
+}
+
+module.exports = {
+  readSourceEdits,
+  CHECKSUMS_ENTRY,
+  SIGNATURE_ENTRY,
+  readStoredContainer,
+  withoutEntry,
+  classifySourceContainer,
+  containerHasEntry,
+  verifyRfc0024Container,
+};

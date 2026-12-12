@@ -22,6 +22,7 @@
     "src/activate.js",
     "src/pull.js",
     "src/test-suite.js",
+    "src/resolve.js",
     "src/protect.js",
     "src/diff.js",
     "src/human.js",
@@ -37,7 +38,7 @@
     "examples/team-update/README.md"
   ],
   "scripts": {
-    "build": "node --check src/cli.js && node --check src/public-cli.js && node --check src/authored-input.js && node --check src/source-input.js && node --check src/draft.js && node --check src/lint-core.js && node --check src/sidecars.js && node --check src/activate.js && node --check src/pull.js && node --check src/test-suite.js && node --check src/protect.js && node --check src/diff.js && node --check src/human.js",
+    "build": "node --check src/cli.js && node --check src/public-cli.js && node --check src/authored-input.js && node --check src/source-input.js && node --check src/draft.js && node --check src/lint-core.js && node --check src/sidecars.js && node --check src/activate.js && node --check src/pull.js && node --check src/test-suite.js && node --check src/resolve.js && node --check src/protect.js && node --check src/diff.js && node --check src/human.js",
     "check:surface": "node scripts/check-surface.cjs",
     "check:inventory": "node scripts/check-inventory.cjs",
     "check:packaged-readme": "node scripts/check-packaged-readme.js",
