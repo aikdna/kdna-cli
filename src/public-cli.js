@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
-const { parseJsonBytes, readAuthoredInput, readAssetBytes, readBoundedFile, saveNewAsset } = require('./authored-input.js');
+const { parseJsonBytes, readAuthoredInput, readAssetBytes, readBoundedFile, saveNewAsset, isValidPathString } = require('./authored-input.js');
 const {
   FORMAT: DRAFT_FORMAT, INIT_MODES, INIT_LANGS, DUPLICATE_ROLE_FIX_HINT,
   inspectMethodComponents, checkVersionPairAlignment, scaffoldDraft, compileDraft,
@@ -230,8 +230,8 @@ const COMMAND_HELP = {
     '  from an environment variable, hidden TTY prompt (confirmed twice), inherited descriptor (3 or higher), or file,',
     '  one trailing newline stripped; it is never accepted on the command line. Outer manifest fields (title, summary,',
     '  creator, keywords, version) remain unencrypted in kdna.json so readers can identify the file; only payload.kdnab',
-    '  is AEAD-encrypted. Retain the unencrypted public .kdna or authoring draft (or use kdna unprotect) for future',
-    '  revisions; source-open accepts public containers only.',
+    '  is AEAD-encrypted. Retain the unencrypted public .kdna or authoring draft (or pass your passphrase to',
+    '  kdna unprotect, kdna source-open, or kdna source-pack) for future revisions.',
   ],
   unprotect: [
     'kdna unprotect <protected.kdna> --output <plain.kdna> (--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>) [--format json|human]',
@@ -554,6 +554,23 @@ function parse(argv) {
       ? `\`kdna ${command}\` verifies structure without reading judgment bodies and does not accept --allow-read; remove --allow-read.`
       : `Allowed flags for \`kdna ${command}\`: ${allowed.join(', ')}.`;
     return badArg(disallowedFlag, options[disallowedFlag] === true ? undefined : options[disallowedFlag], 'flag_not_allowed_for_command', tailoredHint);
+  }
+  const pathOptions = [
+    '--output', '--target', '--restore', '--archive-dir', '--draft', '--patch', '--edits',
+    '--from-attribution', '--password-file', '--left-password-file', '--right-password-file',
+  ];
+  for (const pathFlag of pathOptions) {
+    if (options[pathFlag] !== undefined && !isValidPathString(options[pathFlag])) {
+      return badArg(pathFlag, options[pathFlag], 'invalid_file_path', `${pathFlag} must be a non-empty file path without null bytes.`);
+    }
+  }
+  if (command !== 'explain') {
+    if (file !== undefined && !isValidPathString(file)) {
+      return badArg(null, file, 'invalid_file_path', 'File path argument must be non-empty and contain no null bytes.');
+    }
+    if (second !== undefined && !isValidPathString(second)) {
+      return badArg(null, second, 'invalid_file_path', 'Second file path argument must be non-empty and contain no null bytes.');
+    }
   }
   if ((command === 'create' || command === 'protect' || command === 'unprotect') && (!options['--output'] || !options['--output'].endsWith('.kdna'))) {
     return badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command}\` requires --output <path.kdna> ending in ".kdna".`);
@@ -1195,7 +1212,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           status: 'rejected',
           code: 'KDNA_SOURCE_SIGNED_CHECKSUMS_REFUSED',
           reason: 'the original container is signed; its checksums.json is covered by the signature and cannot be regenerated',
-          next: 'revise from the public authored input with `kdna create`, then sign the new asset again',
+          next: 'revise from the public authored input with `kdna create`, then re-sign the new asset through your signing authority',
           action_authorized: false,
           creation_accepted: false,
         });
@@ -1318,7 +1335,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       if (classified.kind === 'signed' && containerHasEntry(bytes, CHECKSUMS_ENTRY)) {
         await emit({ status: 'rejected', code: 'KDNA_SOURCE_SIGNED_CHECKSUMS_REFUSED',
           reason: 'the original container is signed; its checksums.json is covered by the signature and cannot be regenerated',
-          next: 'revise from the public authored input with `kdna create`, then sign the new asset again',
+          next: 'revise from the public authored input with `kdna create`, then re-sign the new asset through your signing authority',
           action_authorized: false, creation_accepted: false });
         return 1;
       }
@@ -2104,7 +2121,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       return unavailable('KDNA_ASSET_INPUT_INVALID', { value: file, reason: 'unreadable_or_over_limit' }, { human: humanOutput, commandName: 'lint', noWrap });
     }
     assertActive();
-    const isKdnaContainer = file.endsWith('.kdna') || (probeBytes.length >= 4 && probeBytes[0] === 0x50 && probeBytes[1] === 0x4b);
+    const isKdnaContainer = file.toLowerCase().endsWith('.kdna') || (probeBytes.length >= 4 && probeBytes[0] === 0x50 && probeBytes[1] === 0x4b);
 
     const decideLintExit = (errors, sysWarns, closureInfo, craftAdvisories) => {
       if (errors.length > 0) return 1;

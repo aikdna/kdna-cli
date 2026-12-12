@@ -438,7 +438,7 @@ const ERROR_CODES = Object.freeze({
     category: 'source',
     exit_code: 1,
     summary: 'Cannot regenerate checksums.json on a cryptographically signed container during source-pack.',
-    next: 'Revise from the public authored input with `kdna create`, then sign the new asset again.',
+    next: 'Revise from the public authored input with `kdna create`, then re-sign the new asset through your signing authority.',
   },
   KDNA_SOURCE_ORIGINAL_UNVERIFIED: {
     category: 'source',

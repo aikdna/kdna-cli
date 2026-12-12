@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
+const { isValidPathString, isSameCanonicalPath, isPathInsideRoot } = require('./authored-input.js');
 const { isProtectedBytes, readUnencryptedManifestSummary } = require('./protect.js');
 const { systemWarnings, affectedByChange } = require('./lint-core.js');
 const { diffViews } = require('./diff.js');
@@ -64,30 +65,92 @@ function compareSemver(aText, bText) {
   return a.pre > b.pre ? 1 : -1;
 }
 
-async function writeAtomicFile(destPath, bytes, mode, assertActive) {
-  const dir = path.dirname(destPath);
-  const base = path.basename(destPath);
-  const tmpPath = path.join(dir, `.${base}.stage-${process.pid}-${randomUUID()}.tmp`);
+const WIN_REPLACE_RETRY_CODES = new Set(['EEXIST', 'EPERM', 'EACCES', 'EBUSY']);
+const WIN_RETRY_DELAYS_MS = [10, 25, 50];
+
+async function writeAtomicFile(destPath, bytes, mode, assertActive = () => {}, deps = {}) {
+  const fsPromises = deps.fsPromises ?? fs.promises;
+  const platform = deps.platform ?? process.platform;
+  const isWin32 = platform === 'win32';
+  const pathImpl = isWin32 ? path.win32 : path.posix;
+  const randomId = deps.randomId ?? randomUUID;
+  const sleep = deps.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+
+  const dir = pathImpl.dirname(destPath);
+  const base = pathImpl.basename(destPath);
+  const tmpPath = pathImpl.join(dir, `.${base}.stage-${process.pid}-${randomId()}.tmp`);
+  const stageMode = isWin32 ? (mode | 0o200) : mode;
   let fh = null;
   let renamed = false;
   try {
     assertActive();
-    fh = await fs.promises.open(tmpPath, 'wx', mode);
+    fh = await fsPromises.open(tmpPath, 'wx', stageMode);
     await fh.writeFile(bytes);
     await fh.sync();
-    await fh.chmod(mode);
+    if (!isWin32) await fh.chmod(mode);
     await fh.close();
     fh = null;
     assertActive();
-    await fs.promises.rename(tmpPath, destPath);
-    renamed = true;
-    await fs.promises.chmod(destPath, mode);
+
+    if (!isWin32) {
+      await fsPromises.rename(tmpPath, destPath);
+      renamed = true;
+      await fsPromises.chmod(destPath, mode);
+    } else {
+      try {
+        await fsPromises.rename(tmpPath, destPath);
+        renamed = true;
+      } catch (err) {
+        if (!err || !WIN_REPLACE_RETRY_CODES.has(err.code)) throw err;
+        let destStat = null;
+        try {
+          destStat = await fsPromises.lstat(destPath);
+        } catch (statErr) {
+          if (!statErr || statErr.code !== 'ENOENT') throw err;
+        }
+        if (destStat) {
+          if (destStat.isSymbolicLink() || !destStat.isFile()) throw err;
+          try { await fsPromises.chmod(destPath, 0o600); } catch { /* best-effort clear READONLY */ }
+        }
+        let lastErr = err;
+        for (const delayMs of WIN_RETRY_DELAYS_MS) {
+          await sleep(delayMs);
+          assertActive();
+          try {
+            await fsPromises.rename(tmpPath, destPath);
+            renamed = true;
+            break;
+          } catch (retryErr) {
+            lastErr = retryErr;
+            if (!retryErr || !WIN_REPLACE_RETRY_CODES.has(retryErr.code)) throw retryErr;
+          }
+        }
+        if (!renamed && destStat && ['EEXIST', 'EPERM', 'EACCES'].includes(lastErr?.code)) {
+          const rollbackPath = pathImpl.join(dir, `.${base}.prev-${process.pid}-${randomId()}.tmp`);
+          await fsPromises.rename(destPath, rollbackPath);
+          try {
+            await fsPromises.rename(tmpPath, destPath);
+            renamed = true;
+          } catch (swapErr) {
+            try { await fsPromises.rename(rollbackPath, destPath); } catch { /* best-effort rollback */ }
+            throw swapErr;
+          }
+          try { await fsPromises.chmod(rollbackPath, 0o600); } catch { /* ignore */ }
+          try { await fsPromises.unlink(rollbackPath); } catch { /* ignore */ }
+        }
+        if (!renamed) throw lastErr;
+      }
+      await fsPromises.chmod(destPath, mode);
+    }
   } finally {
     if (fh) {
       try { await fh.close(); } catch { /* ignore */ }
     }
     if (!renamed) {
-      try { await fs.promises.unlink(tmpPath); } catch { /* ignore */ }
+      if (isWin32) {
+        try { await fsPromises.chmod(tmpPath, 0o600); } catch { /* ignore */ }
+      }
+      try { await fsPromises.unlink(tmpPath); } catch { /* ignore */ }
     }
   }
 }
@@ -105,9 +168,18 @@ async function activateAsset({
   viewOf,
   assertActive,
 }) {
+  if (!isValidPathString(targetFile) || !isValidPathString(incomingFile)) {
+    return {
+      status: 'rejected',
+      code: 'KDNA_ASSET_INPUT_INVALID',
+      reason: 'invalid_path',
+      message: 'Candidate/restore path and --target path must be valid non-empty file paths.',
+      action_authorized: false,
+    };
+  }
   const resolvedTarget = path.resolve(targetFile);
   const resolvedIncoming = path.resolve(incomingFile);
-  if (resolvedTarget === resolvedIncoming) {
+  if (resolvedTarget === resolvedIncoming || isSameCanonicalPath(resolvedTarget, resolvedIncoming)) {
     return {
       status: 'rejected',
       code: 'KDNA_ARGUMENT_CONFLICT',
@@ -404,6 +476,15 @@ async function activateAsset({
       const verSeg = sanitizeFilenameSegment(targetVersion ?? '0.0.0');
       const shortHex = previousA.slice('sha256:'.length, 'sha256:'.length + 12);
       const archiveFile = path.join(archiveDir, `${slug}-${verSeg}-${shortHex}.kdna`);
+      if (!isPathInsideRoot(archiveDir, archiveFile)) {
+        return {
+          status: 'rejected',
+          code: 'KDNA_ACTIVATE_SYMLINK_REFUSED',
+          archive_dir: archiveDir,
+          message: 'Archive backup path escaped the target archive directory.',
+          action_authorized: false,
+        };
+      }
 
       let archiveAlreadyPresent = false;
       try {
@@ -494,5 +575,6 @@ async function activateAsset({
 module.exports = {
   parseStrictSemver,
   compareSemver,
+  writeAtomicFile,
   activateAsset,
 };

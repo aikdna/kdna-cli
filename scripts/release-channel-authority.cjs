@@ -63,6 +63,7 @@ const SOURCE_FILES = Object.freeze([
   'src/human.js',
   'SECURITY.md',
   'docs/authoring-field-reference.md',
+  'docs/draft-format-reference.md',
   'docs/asset-authorization.md',
   'docs/consumption-runtime.md',
   'docs/native-delivery.md',
