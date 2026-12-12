@@ -1,8 +1,8 @@
-# KDNA CLI `0.47.7`
+# KDNA CLI `0.47.8`
 
-Official command-line interface (`@aikdna/kdna-cli@0.47.7`) for authoring, linting, patching, activating, password-protecting/unprotecting, validating, reading, and comparing `.kdna` judgment works.
+Official command-line interface (`@aikdna/kdna-cli@0.47.8`) for authoring, linting, patching, activating, password-protecting/unprotecting, validating, reading, and comparing `.kdna` judgment works.
 
-Public, local, and password-protected `.kdna` workflows in `@aikdna/kdna-cli@0.47.7` run offline on **Node.js `>=22`** and **permanently require no online account**.
+Public, local, and password-protected `.kdna` workflows in `@aikdna/kdna-cli@0.47.8` run offline on **Node.js `>=22`** and **permanently require no online account**.
 
 For a desktop workspace that uses local `.kdna` assets, see [KDNA Work](https://github.com/aikdna/kdna-work).
 
@@ -16,14 +16,14 @@ For a desktop workspace that uses local `.kdna` assets, see [KDNA Work](https://
 
 ## Quick Start
 
-The install and password-slot examples use `0.47.7`. Use Node.js `>=22`.
+The install and password-slot examples use `0.47.8`. Use Node.js `>=22`.
 
 ```sh
 # Option A — Install globally so the `kdna` command is on PATH
-npm install -g @aikdna/kdna-cli@0.47.7
+npm install -g @aikdna/kdna-cli@0.47.8
 
-# Option B — Run any command below without installing globally by prefixing `npx -y @aikdna/kdna-cli@0.47.7`
-npx -y @aikdna/kdna-cli@0.47.7 --help
+# Option B — Run any command below without installing globally by prefixing `npx -y @aikdna/kdna-cli@0.47.8`
+npx -y @aikdna/kdna-cli@0.47.8 --help
 ```
 
 Five everyday workflows with a `.kdna` judgment work—every command below runs directly:
@@ -167,7 +167,7 @@ const exitCode = await run(['validate', '/absolute/path/asset.kdna'], process.st
 
 ## Offline Verification & Contract Boundaries
 
-`@aikdna/kdna-cli@0.47.7` binds to exact companion packages (`@aikdna/kdna-core@0.37.16` and `@aikdna/kdna-read@0.13.10`, container `0.6.0`, recorded in [`public-contract-binding.json`](./public-contract-binding.json)). See [`docs/native-delivery.md`](./docs/native-delivery.md) and [`examples/team-update/README.md`](./examples/team-update/README.md) for offline host setup:
+`@aikdna/kdna-cli@0.47.8` binds to exact companion packages (`@aikdna/kdna-core@0.37.16` and `@aikdna/kdna-read@0.13.10`, container `0.6.0`, recorded in [`public-contract-binding.json`](./public-contract-binding.json)). See [`docs/native-delivery.md`](./docs/native-delivery.md) and [`examples/team-update/README.md`](./examples/team-update/README.md) for offline host setup:
 
 ```sh
 npm ci --prefix release-surface/native-offline-host --offline --ignore-scripts --omit=optional --no-audit --no-fund
