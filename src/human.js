@@ -614,6 +614,84 @@ const ERROR_CODES = Object.freeze({
     summary: '`kdna.proposal/1.0.0` `base_asset` does not match the target `kdna.draft/1` asset identity (`asset_id` / `asset_uid`).',
     next: 'Apply the proposal only to a draft matching `base_asset.asset_id` and `base_asset.asset_uid`.',
   },
+  KDNA_PULL_INSECURE_TRANSPORT: {
+    category: 'io',
+    exit_code: 1,
+    summary: '`kdna pull` refused an insecure HTTP, file://, or credential-bearing transport URL.',
+    next: 'Use https:// for remote hubs (loopback http://127.0.0.1 or file:// is permitted only via explicit --index-url for local tests).',
+  },
+  KDNA_PULL_INDEX_FAILED: {
+    category: 'io',
+    exit_code: 1,
+    summary: '`kdna pull` could not fetch or read the hub index JSON.',
+    next: 'Verify network connectivity or the --index-url path and retry.',
+  },
+  KDNA_PULL_INVALID_INDEX: {
+    category: 'io',
+    exit_code: 1,
+    summary: 'The hub index failed strict JSON or kdna.hub.index/1 schema validation.',
+    next: 'Verify the hub index contains a valid assets[] array and safe .kdna filenames.',
+  },
+  KDNA_PULL_NOT_FOUND: {
+    category: 'io',
+    exit_code: 1,
+    summary: 'No matching asset, version, or language edition was found in the hub index.',
+    next: 'Check the `<owner>/<slug>`, `--version`, and `--lang` values against the hub index.',
+  },
+  KDNA_PULL_AMBIGUOUS: {
+    category: 'io',
+    exit_code: 1,
+    summary: 'The requested `<slug>` matched multiple owners or duplicate entries in the hub index.',
+    next: 'Specify `<owner>/<slug>` explicitly to disambiguate.',
+  },
+  KDNA_PULL_EDITION_AMBIGUOUS: {
+    category: 'io',
+    exit_code: 1,
+    summary: 'The asset declares multiple editions and no unique default could be selected.',
+    next: 'Pass `--lang <lang>` to choose the exact edition to download.',
+  },
+  KDNA_PULL_DIGEST_MISSING: {
+    category: 'security',
+    exit_code: 1,
+    summary: 'The hub index entry does not provide a valid 64-character SHA-256 digest.',
+    next: 'Refuse unverified downloads; fix the hub index entry so it publishes an exact sha256 digest.',
+  },
+  KDNA_PULL_DIGEST_MISMATCH: {
+    category: 'security',
+    exit_code: 1,
+    summary: 'The downloaded artifact failed byte-for-byte SHA-256 or size verification against the hub index.',
+    next: 'Temporary bytes were discarded without modifying the destination; inspect the mirror/CDN and retry.',
+  },
+  KDNA_PULL_ADMISSION_FAILED: {
+    category: 'core',
+    exit_code: 1,
+    summary: 'The downloaded `.kdna` bytes failed Core 0.6.0 container structural admission.',
+    next: 'Temporary bytes were discarded without modifying the destination; verify the published container with `kdna validate`.',
+  },
+  KDNA_PULL_FETCH_FAILED: {
+    category: 'io',
+    exit_code: 1,
+    summary: 'Downloading the `.kdna` artifact failed due to HTTP error, network failure, or size limit.',
+    next: 'Temporary bytes were discarded; retry or verify the artifact URL.',
+  },
+  KDNA_PULL_SYMLINK_REFUSED: {
+    category: 'security',
+    exit_code: 1,
+    summary: '`kdna pull` refused a symbolic link on the destination file or directory.',
+    next: 'Pass a canonical regular file or real directory path without symbolic links.',
+  },
+  KDNA_TEST_SUITE_INVALID: {
+    category: 'authoring',
+    exit_code: 2,
+    summary: 'The declarative JSON test suite passed to `kdna test --suite` could not be read or failed schema validation.',
+    next: 'Fix the reported JSON or suite schema diagnostics (`asset_id`, `min_version`, `required_judgment_ids`, `closure_assertions`, `content_assertions`).',
+  },
+  KDNA_TEST_FAILED: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'One or more regression, closure, or content assertions in `kdna test` failed.',
+    next: 'Inspect the reported `failures[]` diagnostics and fix the asset or closure edges before merging.',
+  },
   KDNA_CLI_UNAVAILABLE: {
     category: 'cli',
     exit_code: 1,
@@ -626,6 +704,7 @@ const CONFLICT_REASON_NEXT_STEPS = Object.freeze({
   cannot_combine_code_and_list: 'Pass either an error code or --list, not both.',
   cannot_combine_positional_file_and_assets: 'Use either a single positional <asset.kdna> or --assets <a.kdna,b.kdna>, not both.',
   cannot_combine_draft_and_authored_file: 'Pass either `--draft <draft.json>` or a positional `<authored.json>`, not both.',
+  cannot_combine_out_and_dir: 'Pass either `--out <file.kdna>` or `--dir <dir>`, not both.',
   multiple_password_sources: 'Provide at most one passphrase source per side.',
   mixed_shared_and_sided_password_sources: 'Use either shared --password-* OR side-specific --left-password-* / --right-password-*, not both.',
   metadata_conflicts_with_password: '`--metadata` reads only the unencrypted outer manifest and takes no password source.',
@@ -2928,6 +3007,41 @@ function renderProposalPack(result, options = {}) {
   return `Packed ${result.proposal_count ?? files.length} kdna.proposal/1.0.0 envelope(s) (mode 0600, agent_suggested) -> ${files.join(', ')}`;
 }
 
+function renderPull(result, options = {}) {
+  if (!isObject(result) || result.status !== 'pulled') {
+    return renderRejection('pull', result, options).trimEnd();
+  }
+  const a = result.asset ?? {};
+  const o = result.output ?? {};
+  const v = result.verified ?? {};
+  const slugLabel = a.owner ? `${a.owner}/${a.slug}` : (a.slug ?? a.asset_id ?? '?');
+  const langPart = a.lang ? ` [${a.lang}]` : '';
+  return [
+    `Pulled ${slugLabel}@${a.version ?? '?'}${langPart} -> ${o.file ?? '?'}`,
+    `  Asset: ${a.asset_id ?? '?'} (${pluralJudgments(v.judgment_count ?? 0)}, ${o.bytes ?? 0} bytes, mode ${o.mode ?? '0644'})`,
+    `  Verified: sha256=${o.sha256 ?? '?'} (sha256_match=${Boolean(v.sha256_match)}, container_admitted=${Boolean(v.container_admitted)})`,
+  ].join('\n');
+}
+
+function renderTest(result, options = {}) {
+  if (!isObject(result) || (result.status !== 'passed' && result.status !== 'failed')) {
+    return renderRejection('test', result, options).trimEnd();
+  }
+  const wrapOpts = { noWrap: options?.noWrap === true };
+  const s = result.summary ?? {};
+  const a = result.asset ?? {};
+  const suiteLabel = result.suite?.name ? `${result.suite.name} (${result.suite.file})` : (result.suite?.file ?? 'suite');
+  const lines = [
+    `KDNA Test [${result.status.toUpperCase()}] — ${a.asset_id ?? '?'}@${a.asset_version ?? '?'} (${s.passed ?? 0}/${s.total ?? 0} passed, ${result.duration_ms ?? 0}ms)`,
+    `  Suite: ${suiteLabel}`,
+  ];
+  for (const item of result.assertions ?? []) {
+    const mark = item.passed ? 'PASS' : 'FAIL';
+    lines.push(wrap(`  [${mark}] (${item.kind}) ${item.name}${item.message ? ` — ${item.message}` : ''}`, '', WIDTH, wrapOpts));
+  }
+  return lines.join('\n');
+}
+
 function renderProtectHuman(result, options) { return safe(r => renderProtect(r, options), result, 'protect'); }
 function renderUnprotectHuman(result, options) { return safe(r => renderUnprotect(r, options), result, 'unprotect'); }
 function renderReviewHuman(review) { return safe(renderReviewMarkdown, review, 'review'); }
@@ -2938,6 +3052,8 @@ function renderActivateHuman(result, options) { return safe(r => renderActivate(
 function renderAttributionCheckHuman(result, options) { return safe(r => renderAttributionCheck(r, options), result, 'attribution-check'); }
 function renderProposalCheckHuman(result, options) { return safe(r => renderProposalCheck(r, options), result, 'proposal-check'); }
 function renderProposalPackHuman(result, options) { return safe(r => renderProposalPack(r, options), result, 'proposal-pack'); }
+function renderPullHuman(result, options) { return safe(r => renderPull(r, options), result, 'pull'); }
+function renderTestHuman(result, options) { return safe(r => renderTest(r, options), result, 'test'); }
 
 module.exports = {
   wrap,
@@ -2964,6 +3080,8 @@ module.exports = {
   renderAttributionCheckHuman,
   renderProposalCheckHuman,
   renderProposalPackHuman,
+  renderPullHuman,
+  renderTestHuman,
   compactReadResult,
   buildReviewDocument,
   renderReviewMarkdown,

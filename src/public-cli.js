@@ -14,22 +14,25 @@ const {
 const {
   validateAttributionTrace, validateProposalEnvelope, compileProposalsFromAttribution,
 } = require('./sidecars.js');
-const { activateAsset } = require('./activate.js');
+const { activateAsset, parseStrictSemver } = require('./activate.js');
 const {
   renderInspectHuman, renderValidateHuman, renderValidateInputHuman, renderReadHuman,
   renderRejectionHuman, renderProtectHuman, renderUnprotectHuman, renderCreateHuman,
   renderCompileHuman, renderDoctorHuman, renderExplainHuman, renderLintHuman,
   renderExportDraftHuman, renderDraftPatchHuman, renderActivateHuman,
   renderAttributionCheckHuman, renderProposalCheckHuman, renderProposalPackHuman,
+  renderPullHuman, renderTestHuman,
   compactReadResult, buildReviewDocument,
   renderReviewHuman, ERROR_CODES, pluralJudgments, extractReadingSections, summarizeDeferredFromIndex,
 } = require('./human.js');
 const { readSourceEdits, CHECKSUMS_ENTRY, classifySourceContainer, containerHasEntry } = require('./source-input.js');
 const { Readable, Writable } = require('node:stream');
 const binding = require('../public-contract-binding.json');
-let _protect = null, _diff = null, _sectionsNode = null, _sectionsBytesNode = null, _retainedCore = null, _retainedRead = null, _creationNode = null, _sourceNode = null, _migrationNode = null;
+let _protect = null, _diff = null, _pull = null, _testSuite = null, _sectionsNode = null, _sectionsBytesNode = null, _retainedCore = null, _retainedRead = null, _creationNode = null, _sourceNode = null, _migrationNode = null;
 const getProtect = () => _protect ?? (_protect = require('./protect.js'));
 const getDiff = () => _diff ?? (_diff = require('./diff.js'));
+const getPull = () => _pull ?? (_pull = require('./pull.js'));
+const getTestSuite = () => _testSuite ?? (_testSuite = require('./test-suite.js'));
 const getSectionsNode = () => _sectionsNode ?? (_sectionsNode = require('@aikdna/kdna-core/sections-node'));
 const getSectionsBytesNode = () => _sectionsBytesNode ?? (_sectionsBytesNode = require('@aikdna/kdna-core/sections-bytes-node'));
 const getRetainedCore = () => _retainedCore ?? (_retainedCore = require('@aikdna/kdna-core/retained-sections-node'));
@@ -121,6 +124,7 @@ function authoringGuidance(input,rejected){
 const commands = new Set([
   'init', 'compile', 'validate-input', 'lint', 'create', 'export-draft', 'draft-patch',
   'activate', 'attribution-check', 'proposal-check', 'proposal-pack',
+  'pull', 'test',
   'protect', 'unprotect', 'diff', 'review', 'source-open', 'source-pack', 'convert',
   'inspect', 'validate', 'read', 'doctor', 'explain', 'plan', 'load',
 ]);
@@ -337,6 +341,21 @@ const COMMAND_HELP = {
     '  Explains a public CLI, Read, or Core error code (category, exit code, summary, and next step),',
     '  or lists all documented codes with --list.',
   ],
+  pull: [
+    'kdna pull <owner/slug | slug> [--version <semver>] [--lang <lang>] [--out <file.kdna> | --dir <dir>]',
+    '  [--index-url <https-url | local-test-url-or-file>] [--format json|human] [--no-wrap] [--json]',
+    '  Account-free retrieval from https://kdnahub.com/index.json (or an explicit --index-url): resolves',
+    '  <owner>/<slug> (or unambiguous <slug>), downloads to a temporary file in the destination directory,',
+    '  verifies exact byte-for-byte SHA-256 and full 0.6.0 container structural admission BEFORE atomically',
+    '  placing the output file. Refuses insecure remote http:// and symlink targets.',
+  ],
+  test: [
+    'kdna test <asset.kdna> --suite <suite.json> --allow-read [--format json|human] [--no-wrap] [--json]',
+    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
+    '  Deterministic, offline CI regression & brake-closure gate (zero LLM calls): checks asset_id,',
+    '  min_version, optional artifact_digest/ir_digest, required_judgment_ids, Step-2 selective-read',
+    '  closure_assertions (must_include / must_not_include / relationship_types), and content_assertions.',
+  ],
   plan: ['plan/load are unavailable until public Plan admission and execution exist.'],
   load: ['plan/load are unavailable until public Plan admission and execution exist.'],
 };
@@ -352,6 +371,8 @@ const help = [
   ...COMMAND_HELP['attribution-check'],
   ...COMMAND_HELP['proposal-check'],
   ...COMMAND_HELP['proposal-pack'],
+  ...COMMAND_HELP.pull,
+  ...COMMAND_HELP.test,
   ...COMMAND_HELP['source-open'],
   ...COMMAND_HELP['source-pack'],
   ...COMMAND_HELP.convert,
@@ -437,6 +458,7 @@ function parse(argv) {
     '--budget-strategy', '--max-inline-brake-hops', '--expand-target', '--artifact-digest',
     '--output', '--expected-a', '--expect-a', '--target', '--archive-dir', '--restore',
     '--receipt', '--from-attribution',
+    '--index-url', '--version', '--out', '--dir', '--suite',
     '--edits', '--patch', '--view', '--view-accept', '--draft',
     '--as-of', '--stale-after-days', '--fail-on',
     '--password-fd', '--password-file', '--password-env',
@@ -536,6 +558,8 @@ function parse(argv) {
     : command === 'attribution-check' ? ['--receipt', '--format', '--no-wrap', '--json']
     : command === 'proposal-check' ? ['--format', '--no-wrap', '--json']
     : command === 'proposal-pack' ? ['--from-attribution', '--receipt', '--output', '--format', '--no-wrap', '--json']
+    : command === 'pull' ? ['--index-url', '--version', '--lang', '--out', '--dir', '--format', '--no-wrap', '--json']
+    : command === 'test' ? ['--suite', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'protect' ? ['--output', '--format', '--no-wrap', '--json', ...sharedPw]
     : command === 'unprotect' ? ['--output', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'diff' ? ['--format', '--verbose', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
@@ -557,7 +581,8 @@ function parse(argv) {
   }
   const pathOptions = [
     '--output', '--target', '--restore', '--archive-dir', '--draft', '--patch', '--edits',
-    '--from-attribution', '--password-file', '--left-password-file', '--right-password-file',
+    '--from-attribution', '--out', '--dir', '--suite',
+    '--password-file', '--left-password-file', '--right-password-file',
   ];
   for (const pathFlag of pathOptions) {
     if (options[pathFlag] !== undefined && !isValidPathString(options[pathFlag])) {
@@ -660,6 +685,28 @@ function parse(argv) {
   }
   if (command === 'proposal-pack' && (!options['--output'] || options['--output'].trim() === '')) {
     return badArg('--output', options['--output'], 'missing_required_flag', '`kdna proposal-pack` requires `--output <proposal.json | dir>`.');
+  }
+  if (command === 'pull') {
+    if (options['--out'] !== undefined && options['--dir'] !== undefined) {
+      return conflict(['--out', '--dir'], 'cannot_combine_out_and_dir', 'Pass either `--out <file.kdna>` or `--dir <dir>`, not both.');
+    }
+    if (options['--out'] !== undefined && !options['--out'].endsWith('.kdna')) {
+      return badArg('--out', options['--out'], 'invalid_output_extension', '`kdna pull --out` requires a path ending in ".kdna".');
+    }
+    if (options['--version'] !== undefined && !parseStrictSemver(options['--version'])) {
+      return badArg('--version', options['--version'], 'invalid_semver', '--version must be a valid SemVer string (e.g. 1.0.2).');
+    }
+    if (options['--lang'] !== undefined && options['--lang'].trim() === '') {
+      return badArg('--lang', options['--lang'], 'empty_lang', '--lang must be a non-empty language tag (e.g. en, zh-CN).');
+    }
+    if (options['--index-url'] !== undefined && !isValidPathString(options['--index-url'])) {
+      return badArg('--index-url', options['--index-url'], 'invalid_index_url', '--index-url must be a non-empty URL or file path without null bytes.');
+    }
+  }
+  if (command === 'test') {
+    if (!options['--suite'] || options['--suite'].trim() === '') {
+      return badArg('--suite', options['--suite'], 'missing_required_flag', '`kdna test` requires `--suite <suite.json>`.');
+    }
   }
   if (options['--expand-target'] !== undefined) {
     if (!parseExpandTargetSpec(options['--expand-target'])) {
@@ -1130,6 +1177,21 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   if (command === 'plan' || command === 'load') {
     await emit({ status: 'unavailable', code: command === 'plan' ? 'KDNA_PLAN_ADMISSION_UNAVAILABLE' : 'KDNA_PLAN_EXECUTION_UNAVAILABLE', action_authorized: false, creation_accepted: false });
     return 2;
+  }
+  if (command === 'pull') {
+    const { pullAsset } = getPull();
+    const pullRes = await pullAsset({
+      targetSpec: file,
+      indexUrl: options['--index-url'],
+      version: options['--version'],
+      lang: options['--lang'],
+      outOption: options['--out'],
+      dirOption: options['--dir'],
+      assertActive,
+    });
+    if (options['--format'] === 'human') await write(renderPullHuman(pullRes, { noWrap }) + '\n');
+    else await emit(pullRes);
+    return pullRes.status === 'pulled' ? 0 : 1;
   }
   const {
     protectAsset, unprotectAsset, openProtectedSource, packProtectedSource,
@@ -1962,6 +2024,171 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     });
     await emitResult(actRes, renderActivateHuman);
     return (actRes.status === 'activated' || actRes.status === 'restored') ? 0 : 1;
+  }
+  if (command === 'test') {
+    if (options['--allow-read'] !== true) {
+      await emitResult({ status: 'rejected', code: 'KDNA_READ_PERMISSION_REQUIRED', action_authorized: false }, renderTestHuman);
+      return 1;
+    }
+    const { validateTestSuite, runTestSuite } = getTestSuite();
+    let suiteBytes;
+    try {
+      suiteBytes = await readBoundedFile(options['--suite'], 5 * 1024 * 1024, 'KDNA_TEST_SUITE_INVALID', assertActive);
+    } catch {
+      assertActive();
+      return unavailable('KDNA_TEST_SUITE_INVALID', { file: options['--suite'], reason: 'unreadable_or_over_limit' }, { human: humanOutput, commandName: 'test', noWrap });
+    }
+    let suiteObj;
+    try {
+      suiteObj = parseJsonBytes(suiteBytes);
+    } catch (error) {
+      return unavailable('KDNA_TEST_SUITE_INVALID', error?.diagnostic ?? { file: options['--suite'], reason: 'not_json' }, { human: humanOutput, commandName: 'test', noWrap });
+    }
+    const suiteCheck = validateTestSuite(suiteObj);
+    if (!suiteCheck.ok) {
+      return unavailable('KDNA_TEST_SUITE_INVALID', { file: options['--suite'], diagnostics: suiteCheck.diagnostics }, { human: humanOutput, commandName: 'test', noWrap });
+    }
+
+    const admission = await whole(file, 'whole_asset');
+    if (admission.status !== 'accepted') {
+      await emitResult(admission, r => renderRejectionHuman('test', r, { noWrap }));
+      return 1;
+    }
+    const view = viewOf(admission);
+    if (!view) {
+      await emitResult({ status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED', action_authorized: false }, r => renderRejectionHuman('test', r, { noWrap }));
+      return 1;
+    }
+
+    const { admitRetainedSectionRequest, createRetainedSectionReadAuthority, prepareRetainedSectionRead } = getRetainedCore();
+    const { createTrustedHostReadProvider, readRetainedSection } = getRetainedRead();
+    const modelView = loadModelView();
+    const compactView = loadCompactView();
+    const catalogIds = (view.ir?.catalog ?? []).map(c => c.judgment_id).filter(Boolean);
+    const catalogSet = new Set(catalogIds);
+
+    let retainedHost = null;
+    let retainedDeliveredRaw = null;
+    const retainedAuthority = createRetainedSectionReadAuthority(() => true);
+    if (!admission.protectedAdmission) {
+      retainedHost = createTrustedHostReadProvider({
+        observe({ request, preparation }) {
+          const observedAt = now();
+          return {
+            host_id: 'kdna-cli:local',
+            host_epoch: 'process:' + process.pid,
+            decision_id: 'decision:' + request.request_id,
+            operation_id: preparation.intent.operation_id,
+            request_id: request.request_id,
+            request_digest: preparation.request_digest,
+            origin: preparation.origin,
+            intent_digest: preparation.intent_digest,
+            asset: preparation.asset,
+            tuple: preparation.tuple,
+            scope: view.ir ? view.ir.nodes.map(node => node.id) : [...new Set([...preparation.intent.projection_node_ids, ...preparation.intent.descriptor_node_ids])],
+            issued_at: observedAt,
+            expires_at: observedAt + 60000,
+            decision: 'allow',
+            policy_id: 'kdna-cli:explicit-local-read-consent',
+            current_ms: observedAt,
+          };
+        },
+        async deliver(result) {
+          retainedDeliveredRaw = result;
+          return true;
+        },
+      });
+    }
+
+    const runExactSelection = async (selectIds) => {
+      const unknown = selectIds.filter(id => !catalogSet.has(id));
+      if (unknown.length > 0) {
+        return {
+          ok: false,
+          code: 'KDNA_JUDGMENT_ID_UNKNOWN',
+          message: `Selection judgment ID(s) not in catalog: ${unknown.join(', ')}.`,
+        };
+      }
+      const orderedIds = catalogIds.filter(id => selectIds.includes(id));
+      const selection = {
+        asset_id: view.asset.asset_id,
+        asset_version: view.asset.asset_version,
+        judgment_ids: orderedIds,
+      };
+      let rawResult;
+      if (admission.protectedAdmission) {
+        rawResult = await readProtected(admission.protectedAdmission, {
+          mode: 'exact_selection',
+          budget_bytes: RAW_PROJECTED_CEILING,
+          selection,
+          handle: null,
+        });
+      } else {
+        const reqObj = {
+          request_id: 'cli:' + randomUUID(),
+          tuple: binding.tuple,
+          budget_bytes: RAW_PROJECTED_CEILING,
+          mode: 'exact_selection',
+          selection,
+          handle: null,
+        };
+        const admitted = admitRetainedSectionRequest(reqObj);
+        if (admitted.status !== 'admitted_request') {
+          return { ok: false, code: admitted.code ?? 'READ_INPUT_INVALID', message: admitted.reason ?? 'request rejected' };
+        }
+        const preparation = await prepareRetainedSectionRead(admission.snapshot, admitted.request, retainedAuthority);
+        if (preparation.status !== 'prepared') {
+          return { ok: false, code: preparation.code ?? 'READ_CORE_INVALID', message: preparation.reason ?? 'preparation rejected' };
+        }
+        retainedDeliveredRaw = null;
+        rawResult = await readRetainedSection(preparation.prepared, retainedHost);
+        if (retainedDeliveredRaw) rawResult = retainedDeliveredRaw;
+      }
+
+      if (rawResult?.channel !== 'read_envelope' || rawResult.envelope?.status !== 'ready') {
+        const diagCode = rawResult?.envelope?.diagnostics?.[0]?.code ?? rawResult?.diagnostic?.code ?? rawResult?.code ?? 'READ_FAILED';
+        return { ok: false, code: diagCode, message: rawResult?.message ?? diagCode };
+      }
+
+      if (modelView && compactView) {
+        const proj = modelView.projectModelView(rawResult, {
+          view: 'body',
+          mode: 'exact_selection',
+          accept: REQUIRED_MODEL_VIEW,
+        });
+        const compact = compactView.compactReadResult(proj, {
+          includeHandles: false,
+          envelope: rawResult.envelope,
+        });
+        const loadedIds = Array.isArray(compact?.loaded_judgment_ids)
+          ? compact.loaded_judgment_ids
+          : [...(compact?.judgments ?? []).map(j => j.id), ...(compact?.related_judgments ?? []).map(j => j.id)].filter(Boolean);
+        const relTypes = (Array.isArray(compact?.relationships) ? compact.relationships : [])
+          .map(r => r?.kind?.term ?? r?.kind)
+          .filter(Boolean);
+        return { ok: true, loaded_judgment_ids: loadedIds, relationship_types: relTypes };
+      }
+
+      const closure = Array.isArray(rawResult.envelope?.content?.closure) ? rawResult.envelope.content.closure : [];
+      const loadedIds = closure
+        .filter(n => n?.role === 'judgment')
+        .map(n => n.target?.id ?? n.value?.id)
+        .filter(Boolean);
+      const relTypes = closure
+        .filter(n => n?.role === 'relationship')
+        .map(n => n.value?.kind?.term ?? n.value?.kind)
+        .filter(Boolean);
+      return { ok: true, loaded_judgment_ids: loadedIds, relationship_types: relTypes };
+    };
+
+    const testRes = await runTestSuite({
+      suite: suiteObj,
+      suiteFile: options['--suite'],
+      view,
+      runExactSelection,
+    });
+    await emitResult(testRes, renderTestHuman);
+    return testRes.status === 'passed' ? 0 : 1;
   }
   if (command === 'protect') {
     let bytes, password;

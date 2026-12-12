@@ -1,0 +1,957 @@
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const { URL, fileURLToPath } = require('node:url');
+const { createHash, randomUUID } = require('node:crypto');
+const {
+  parseJsonBytes,
+  readBoundedFile,
+  isValidPathString,
+  isPathInsideRoot,
+  validateExplicitFilePath,
+} = require('./authored-input.js');
+const {
+  parseStrictSemver,
+  compareSemver,
+  writeAtomicFile,
+} = require('./activate.js');
+const { isProtectedBytes } = require('./protect.js');
+const binding = require('../public-contract-binding.json');
+
+let _sectionsNode = null;
+let _sectionsBytesNode = null;
+const getSectionsNode = () => _sectionsNode ?? (_sectionsNode = require('@aikdna/kdna-core/sections-node'));
+const getSectionsBytesNode = () => _sectionsBytesNode ?? (_sectionsBytesNode = require('@aikdna/kdna-core/sections-bytes-node'));
+
+const DEFAULT_INDEX_URL = 'https://kdnahub.com/index.json';
+const INDEX_LIMIT = 5 * 1024 * 1024;
+const ASSET_LIMIT = 25 * 1024 * 1024;
+const MAX_REDIRECTS = 5;
+const REQUEST_TIMEOUT_MS = 30000;
+const SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+function rejectPull(code, detail = {}) {
+  return {
+    status: 'rejected',
+    code,
+    ...detail,
+    action_authorized: false,
+  };
+}
+
+function normalizeSha256Hex(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const hex = trimmed.startsWith('sha256:') ? trimmed.slice('sha256:'.length) : trimmed;
+  if (!SHA256_HEX_RE.test(hex)) return null;
+  return hex.toLowerCase();
+}
+
+function parsePullTarget(rawTarget) {
+  if (typeof rawTarget !== 'string' || rawTarget.length === 0 || /\s|\0|\\/.test(rawTarget)) {
+    return null;
+  }
+  if (rawTarget.includes('..')) return null;
+  const parts = rawTarget.split('/');
+  if (parts.length === 1) {
+    if (!SEGMENT_RE.test(parts[0])) return null;
+    return { owner: null, slug: parts[0] };
+  }
+  if (parts.length === 2) {
+    if (!SEGMENT_RE.test(parts[0]) || !SEGMENT_RE.test(parts[1])) return null;
+    return { owner: parts[0], slug: parts[1] };
+  }
+  return null;
+}
+
+function isLocalPathCandidate(raw) {
+  if (typeof raw !== 'string' || !isValidPathString(raw)) return false;
+  if (/^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith('\\\\')) return true;
+  return !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw);
+}
+
+function validatePullTransportUrl(rawLocation, {
+  allowLocalTestSources = false,
+  allowLocalFiles = allowLocalTestSources,
+  baseLocalDir = null,
+} = {}) {
+  if (typeof rawLocation !== 'string' || !isValidPathString(rawLocation)) {
+    return { ok: false, code: 'KDNA_PULL_INSECURE_TRANSPORT', reason: 'invalid_url_or_path' };
+  }
+  const trimmed = rawLocation.trim();
+
+  if (isLocalPathCandidate(trimmed)) {
+    if (!allowLocalFiles) {
+      return {
+        ok: false,
+        code: 'KDNA_PULL_INSECURE_TRANSPORT',
+        url: trimmed,
+        reason: 'local_path_not_allowed_without_local_index',
+        message: 'Local file paths are only permitted when explicitly testing via a local --index-url.',
+      };
+    }
+    const resolved = baseLocalDir ? path.resolve(baseLocalDir, trimmed) : path.resolve(trimmed);
+    if (baseLocalDir && !isPathInsideRoot(baseLocalDir, resolved)) {
+      return {
+        ok: false,
+        code: 'KDNA_PULL_INSECURE_TRANSPORT',
+        url: trimmed,
+        reason: 'relative_path_escapes_index_dir',
+        message: 'Relative artifact path inside local index escapes the index directory.',
+      };
+    }
+    return { ok: true, kind: 'file', filePath: resolved, displayUrl: resolved };
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, code: 'KDNA_PULL_INSECURE_TRANSPORT', url: trimmed, reason: 'malformed_url' };
+  }
+
+  if (parsed.protocol === 'https:') {
+    if (parsed.username || parsed.password) {
+      return { ok: false, code: 'KDNA_PULL_INSECURE_TRANSPORT', url: parsed.origin + parsed.pathname, reason: 'credentials_in_url_forbidden' };
+    }
+    return { ok: true, kind: 'http', url: parsed.toString(), displayUrl: parsed.toString() };
+  }
+
+  if (parsed.protocol === 'http:') {
+    if (!allowLocalTestSources || !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return {
+        ok: false,
+        code: 'KDNA_PULL_INSECURE_TRANSPORT',
+        url: parsed.toString(),
+        reason: 'insecure_http_forbidden',
+        message: 'Remote URLs must use https:// (http:// is permitted only for loopback 127.0.0.1/localhost/[::1] when explicitly testing via --index-url).',
+      };
+    }
+    if (parsed.username || parsed.password) {
+      return { ok: false, code: 'KDNA_PULL_INSECURE_TRANSPORT', url: parsed.origin + parsed.pathname, reason: 'credentials_in_url_forbidden' };
+    }
+    return { ok: true, kind: 'http', url: parsed.toString(), displayUrl: parsed.toString() };
+  }
+
+  if (parsed.protocol === 'file:') {
+    if (!allowLocalFiles) {
+      return {
+        ok: false,
+        code: 'KDNA_PULL_INSECURE_TRANSPORT',
+        url: parsed.toString(),
+        reason: 'file_url_not_allowed_with_remote_index',
+        message: 'file:// URLs are permitted only when explicitly testing via a local file --index-url.',
+      };
+    }
+    let filePath;
+    try {
+      filePath = fileURLToPath(parsed);
+    } catch {
+      return { ok: false, code: 'KDNA_PULL_INSECURE_TRANSPORT', url: parsed.toString(), reason: 'invalid_file_url' };
+    }
+    if (baseLocalDir && !isPathInsideRoot(baseLocalDir, filePath)) {
+      return {
+        ok: false,
+        code: 'KDNA_PULL_INSECURE_TRANSPORT',
+        url: parsed.toString(),
+        reason: 'file_url_escapes_index_dir',
+      };
+    }
+    return { ok: true, kind: 'file', filePath, displayUrl: parsed.toString() };
+  }
+
+  return {
+    ok: false,
+    code: 'KDNA_PULL_INSECURE_TRANSPORT',
+    url: parsed.toString(),
+    reason: 'unsupported_scheme',
+    message: `Unsupported URL scheme "${parsed.protocol}"; only https:// is allowed by default.`,
+  };
+}
+
+async function fetchUrlResponseWithRedirects(startUrl, transportOpts, fetchImpl, assertActive) {
+  let currentUrl = startUrl;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    assertActive();
+    const check = validatePullTransportUrl(currentUrl, transportOpts);
+    if (!check.ok || check.kind !== 'http') {
+      throw Object.assign(new Error(check.message || check.reason || 'insecure redirect'), {
+        pullCode: 'KDNA_PULL_INSECURE_TRANSPORT',
+        detail: check,
+      });
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    let response;
+    try {
+      response = await fetchImpl(check.url, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          accept: 'application/json, application/octet-stream;q=0.9, */*;q=0.8',
+          'user-agent': 'kdna-cli',
+        },
+      });
+    } catch (err) {
+      throw Object.assign(new Error(err?.message || 'network_error'), {
+        pullCode: 'KDNA_PULL_FETCH_FAILED',
+        url: check.url,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    assertActive();
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      try { await response.body?.cancel?.(); } catch { /* ignore */ }
+      const location = response.headers?.get?.('location');
+      if (!location) {
+        throw Object.assign(new Error(`HTTP ${response.status} redirect without Location header`), {
+          pullCode: 'KDNA_PULL_FETCH_FAILED',
+          url: check.url,
+        });
+      }
+      currentUrl = new URL(location, check.url).toString();
+      continue;
+    }
+    if (!response.ok) {
+      try { await response.body?.cancel?.(); } catch { /* ignore */ }
+      throw Object.assign(new Error(`HTTP ${response.status}`), {
+        pullCode: 'KDNA_PULL_FETCH_FAILED',
+        httpStatus: response.status,
+        url: check.url,
+      });
+    }
+    return { response, finalUrl: check.url };
+  }
+  throw Object.assign(new Error(`Too many redirects (>${MAX_REDIRECTS})`), {
+    pullCode: 'KDNA_PULL_FETCH_FAILED',
+    url: startUrl,
+  });
+}
+
+async function readBoundedResponseBuffer(response, maxBytes, assertActive) {
+  const lenHeader = response.headers?.get?.('content-length');
+  if (lenHeader !== null && lenHeader !== undefined && lenHeader !== '') {
+    const declared = Number(lenHeader);
+    if (!Number.isSafeInteger(declared) || declared < 0 || declared > maxBytes) {
+      try { await response.body?.cancel?.(); } catch { /* ignore */ }
+      throw Object.assign(new Error(`Response content-length (${lenHeader}) exceeds limit ${maxBytes}`), {
+        pullCode: 'KDNA_PULL_FETCH_FAILED',
+      });
+    }
+  }
+  if (!response.body || typeof response.body[Symbol.asyncIterator] !== 'function') {
+    const ab = await response.arrayBuffer();
+    if (ab.byteLength > maxBytes) {
+      throw Object.assign(new Error(`Response size ${ab.byteLength} exceeds limit ${maxBytes}`), {
+        pullCode: 'KDNA_PULL_FETCH_FAILED',
+      });
+    }
+    return Buffer.from(ab);
+  }
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of response.body) {
+    assertActive();
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      try { await response.body?.cancel?.(); } catch { /* ignore */ }
+      throw Object.assign(new Error(`Response size exceeds limit ${maxBytes} bytes`), {
+        pullCode: 'KDNA_PULL_FETCH_FAILED',
+      });
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, total);
+}
+
+async function streamResponseToTempFile(response, tmpPath, maxBytes, assertActive) {
+  const lenHeader = response.headers?.get?.('content-length');
+  if (lenHeader !== null && lenHeader !== undefined && lenHeader !== '') {
+    const declared = Number(lenHeader);
+    if (!Number.isSafeInteger(declared) || declared < 0 || declared > maxBytes) {
+      try { await response.body?.cancel?.(); } catch { /* ignore */ }
+      throw Object.assign(new Error(`Artifact content-length (${lenHeader}) exceeds 25 MiB limit`), {
+        pullCode: 'KDNA_PULL_FETCH_FAILED',
+      });
+    }
+  }
+  const hash = createHash('sha256');
+  let total = 0;
+  const fh = await fs.promises.open(tmpPath, 'wx', 0o600);
+  try {
+    if (!response.body || typeof response.body[Symbol.asyncIterator] !== 'function') {
+      const buf = Buffer.from(await response.arrayBuffer());
+      if (buf.length > maxBytes) {
+        throw Object.assign(new Error(`Artifact size ${buf.length} exceeds limit ${maxBytes}`), {
+          pullCode: 'KDNA_PULL_FETCH_FAILED',
+        });
+      }
+      hash.update(buf);
+      await fh.writeFile(buf);
+      total = buf.length;
+    } else {
+      for await (const chunk of response.body) {
+        assertActive();
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > maxBytes) {
+          try { await response.body?.cancel?.(); } catch { /* ignore */ }
+          throw Object.assign(new Error(`Artifact size exceeds limit ${maxBytes} bytes`), {
+            pullCode: 'KDNA_PULL_FETCH_FAILED',
+          });
+        }
+        if (buf.length > 0) {
+          hash.update(buf);
+          await fh.writeFile(buf);
+        }
+      }
+    }
+    await fh.sync();
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+  return { bytesCount: total, sha256Hex: hash.digest('hex') };
+}
+
+function sanitizeIndexFilename(rawName, fallbackName) {
+  const candidate = (typeof rawName === 'string' && rawName.trim() !== '') ? rawName.trim() : fallbackName;
+  if (typeof candidate !== 'string' || candidate.length === 0 || candidate.includes('\0')
+    || candidate.includes('/') || candidate.includes('\\') || candidate.includes('..')
+    || !candidate.endsWith('.kdna') || candidate === '.kdna') {
+    return null;
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,190}\.kdna$/.test(candidate)) return null;
+  return candidate;
+}
+
+function resolveHubAsset(indexObj, { target, version = null, lang = null }) {
+  if (!indexObj || typeof indexObj !== 'object' || Array.isArray(indexObj) || !Array.isArray(indexObj.assets)) {
+    return {
+      ok: false,
+      code: 'KDNA_PULL_INVALID_INDEX',
+      message: 'Hub index must be a JSON object containing an assets[] array.',
+    };
+  }
+  if (indexObj.schema !== undefined && indexObj.schema !== 'kdna.hub.index/1') {
+    return {
+      ok: false,
+      code: 'KDNA_PULL_INVALID_INDEX',
+      schema: indexObj.schema,
+      message: `Unsupported hub index schema "${String(indexObj.schema)}"; expected "kdna.hub.index/1".`,
+    };
+  }
+
+  let matches = indexObj.assets.filter((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    if (entry.slug !== target.slug) return false;
+    if (target.owner !== null && entry.owner !== target.owner) return false;
+    return true;
+  });
+
+  if (matches.length === 0) {
+    return {
+      ok: false,
+      code: 'KDNA_PULL_NOT_FOUND',
+      requested: target.owner ? `${target.owner}/${target.slug}` : target.slug,
+      message: `No asset matching "${target.owner ? `${target.owner}/${target.slug}` : target.slug}" was found in the hub index.`,
+    };
+  }
+
+  if (target.owner === null) {
+    const distinctOwners = [...new Set(matches.map(m => (typeof m.owner === 'string' ? m.owner : '')))];
+    if (distinctOwners.length > 1) {
+      return {
+        ok: false,
+        code: 'KDNA_PULL_AMBIGUOUS',
+        requested: target.slug,
+        candidates: matches.map(m => `${m.owner || '?'}/${m.slug}${m.version ? '@' + m.version : ''}`),
+        message: `Slug "${target.slug}" matches multiple owners (${distinctOwners.join(', ')}); specify <owner>/<slug>.`,
+      };
+    }
+  }
+
+  if (version !== null && version !== undefined) {
+    matches = matches.filter(m => m.version === version);
+    if (matches.length === 0) {
+      return {
+        ok: false,
+        code: 'KDNA_PULL_NOT_FOUND',
+        requested: target.owner ? `${target.owner}/${target.slug}@${version}` : `${target.slug}@${version}`,
+        message: `Asset "${target.slug}" version "${version}" was not found in the hub index.`,
+      };
+    }
+  }
+
+  // Filter out retired/inactive unless only inactive entries remain, then sort highest SemVer first.
+  const activeMatches = matches.filter(m => m.status === undefined || m.status === 'active');
+  const pool = activeMatches.length > 0 ? activeMatches : matches;
+  pool.sort((a, b) => {
+    const cmp = compareSemver(String(b.version || ''), String(a.version || ''));
+    return cmp ?? 0;
+  });
+
+  if (pool.length > 1) {
+    const top = pool[0];
+    const sameTop = pool.filter(m => m.version === top.version);
+    if (sameTop.length > 1) {
+      return {
+        ok: false,
+        code: 'KDNA_PULL_AMBIGUOUS',
+        requested: target.owner ? `${target.owner}/${target.slug}` : target.slug,
+        message: `Multiple duplicate entries exist for "${target.slug}@${top.version}".`,
+      };
+    }
+  }
+
+  const asset = pool[0];
+  if (typeof asset.slug !== 'string' || typeof asset.version !== 'string' || !parseStrictSemver(asset.version)) {
+    return {
+      ok: false,
+      code: 'KDNA_PULL_INVALID_INDEX',
+      message: 'Selected hub asset entry is missing a valid slug or SemVer version.',
+    };
+  }
+
+  let edition = null;
+  let availableLangs = [];
+  if (Array.isArray(asset.editions)) {
+    if (asset.editions.length === 0) {
+      return {
+        ok: false,
+        code: 'KDNA_PULL_NOT_FOUND',
+        message: `Asset "${asset.owner ? asset.owner + '/' : ''}${asset.slug}@${asset.version}" declares zero downloadable editions.`,
+      };
+    }
+    availableLangs = asset.editions.map(e => e?.lang).filter(l => typeof l === 'string' && l);
+    if (lang !== null && lang !== undefined) {
+      const exact = asset.editions.filter(e => e?.lang === lang);
+      const folded = exact.length > 0
+        ? exact
+        : asset.editions.filter(e => typeof e?.lang === 'string' && e.lang.toLowerCase() === lang.toLowerCase());
+      if (folded.length === 0) {
+        return {
+          ok: false,
+          code: 'KDNA_PULL_NOT_FOUND',
+          requested_lang: lang,
+          available_langs: availableLangs,
+          message: `Edition language "${lang}" not found for "${asset.slug}@${asset.version}" (available: ${availableLangs.join(', ') || 'none'}).`,
+        };
+      }
+      if (folded.length > 1) {
+        return {
+          ok: false,
+          code: 'KDNA_PULL_EDITION_AMBIGUOUS',
+          requested_lang: lang,
+          available_langs: availableLangs,
+          message: `Multiple editions match language "${lang}".`,
+        };
+      }
+      edition = folded[0];
+    } else if (asset.editions.length === 1) {
+      edition = asset.editions[0];
+    } else {
+      const enEditions = asset.editions.filter(e => typeof e?.lang === 'string' && e.lang.toLowerCase() === 'en');
+      if (enEditions.length === 1) {
+        edition = enEditions[0];
+      } else {
+        return {
+          ok: false,
+          code: 'KDNA_PULL_EDITION_AMBIGUOUS',
+          available_langs: availableLangs,
+          message: `Asset "${asset.slug}@${asset.version}" has multiple editions (${availableLangs.join(', ')}); pass --lang <lang>.`,
+        };
+      }
+    }
+  } else {
+    edition = {
+      lang: typeof asset.lang === 'string' ? asset.lang : null,
+      filename: asset.filename ?? `${asset.slug}-${asset.version}.kdna`,
+      url: asset.url,
+      ...(asset.github_fallback_url ? { github_fallback_url: asset.github_fallback_url } : {}),
+      sha256: asset.sha256,
+      ...(asset.size_bytes !== undefined ? { size_bytes: asset.size_bytes } : {}),
+    };
+  }
+
+  const sha256Hex = normalizeSha256Hex(edition?.sha256);
+  if (!sha256Hex) {
+    return {
+      ok: false,
+      code: 'KDNA_PULL_DIGEST_MISSING',
+      asset: `${asset.owner ? asset.owner + '/' : ''}${asset.slug}@${asset.version}`,
+      message: 'Hub index entry is missing a valid 64-character SHA-256 digest; refusing unverified download.',
+    };
+  }
+
+  if (typeof edition?.url !== 'string' || edition.url.trim() === '') {
+    return {
+      ok: false,
+      code: 'KDNA_PULL_INVALID_INDEX',
+      message: 'Hub index edition is missing a download URL.',
+    };
+  }
+
+  const defaultName = `${asset.slug}-${asset.version}${edition.lang ? `.${edition.lang}` : ''}.kdna`;
+  const safeFilename = sanitizeIndexFilename(edition.filename, defaultName);
+  if (!safeFilename) {
+    return {
+      ok: false,
+      code: 'KDNA_PULL_INVALID_INDEX',
+      filename: edition.filename ?? null,
+      message: 'Hub index edition filename is unsafe or invalid (must be a plain basename ending in .kdna).',
+    };
+  }
+
+  return {
+    ok: true,
+    asset,
+    edition,
+    sha256Hex,
+    safeFilename,
+    availableLangs,
+  };
+}
+
+async function resolvePullDestination({ outOption, dirOption, safeFilename }) {
+  if (outOption !== undefined) {
+    if (!isValidPathString(outOption) || !outOption.endsWith('.kdna')) {
+      return {
+        ok: false,
+        code: 'KDNA_ARGUMENT_INVALID',
+        message: '--out must be a valid file path ending in ".kdna".',
+      };
+    }
+    const resolvedDest = path.resolve(outOption);
+    const destDir = path.dirname(resolvedDest);
+    let dirStat;
+    try {
+      dirStat = await fs.promises.lstat(destDir);
+    } catch {
+      return {
+        ok: false,
+        code: 'KDNA_SAVE_FAILED',
+        reason: 'target_parent_directory_missing',
+        message: `Parent directory for --out does not exist: ${destDir}`,
+      };
+    }
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+      return {
+        ok: false,
+        code: 'KDNA_PULL_SYMLINK_REFUSED',
+        message: 'Parent directory of --out must be a real directory (symlinks refused).',
+      };
+    }
+    let existingStat = null;
+    try {
+      existingStat = await fs.promises.lstat(resolvedDest);
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') {
+        return { ok: false, code: 'KDNA_SAVE_FAILED', message: `Cannot inspect destination path "${resolvedDest}".` };
+      }
+    }
+    if (existingStat) {
+      if (existingStat.isSymbolicLink()) {
+        return { ok: false, code: 'KDNA_PULL_SYMLINK_REFUSED', message: `Refusing to write to symbolic link destination "${outOption}".` };
+      }
+      if (!existingStat.isFile()) {
+        return { ok: false, code: 'KDNA_ASSET_INPUT_INVALID', message: `Destination "${outOption}" exists and is not a regular file.` };
+      }
+    }
+    return { ok: true, destDir, destPath: resolvedDest, displayPath: outOption };
+  }
+
+  const destDir = dirOption !== undefined ? path.resolve(dirOption) : process.cwd();
+  let dirStat = null;
+  try {
+    dirStat = await fs.promises.lstat(destDir);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') {
+      return { ok: false, code: 'KDNA_SAVE_FAILED', message: `Cannot inspect destination directory "${destDir}".` };
+    }
+  }
+  if (dirStat) {
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return { ok: false, code: 'KDNA_PULL_SYMLINK_REFUSED', message: 'Destination --dir must be a real directory (symlinks refused).' };
+    }
+  } else {
+    await fs.promises.mkdir(destDir, { recursive: true, mode: 0o755 });
+    const afterStat = await fs.promises.lstat(destDir);
+    if (afterStat.isSymbolicLink() || !afterStat.isDirectory()) {
+      return { ok: false, code: 'KDNA_PULL_SYMLINK_REFUSED', message: 'Destination --dir must be a real directory (symlinks refused).' };
+    }
+  }
+
+  const resolvedDest = path.join(destDir, safeFilename);
+  if (!isPathInsideRoot(destDir, resolvedDest)) {
+    return { ok: false, code: 'KDNA_PULL_INVALID_INDEX', message: 'Resolved output path escaped destination directory.' };
+  }
+  let existingStat = null;
+  try {
+    existingStat = await fs.promises.lstat(resolvedDest);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') {
+      return { ok: false, code: 'KDNA_SAVE_FAILED', message: `Cannot inspect destination path "${resolvedDest}".` };
+    }
+  }
+  if (existingStat) {
+    if (existingStat.isSymbolicLink()) {
+      return { ok: false, code: 'KDNA_PULL_SYMLINK_REFUSED', message: `Refusing to write to symbolic link destination "${resolvedDest}".` };
+    }
+    if (!existingStat.isFile()) {
+      return { ok: false, code: 'KDNA_ASSET_INPUT_INVALID', message: `Destination "${resolvedDest}" exists and is not a regular file.` };
+    }
+  }
+  const displayPath = dirOption !== undefined ? path.join(dirOption, safeFilename) : safeFilename;
+  return { ok: true, destDir, destPath: resolvedDest, displayPath };
+}
+
+async function admitDownloadedContainer(tempFilePath, bytes, assertActive) {
+  if (isProtectedBytes(bytes)) {
+    return {
+      ok: false,
+      code: 'KDNA_PULL_ADMISSION_FAILED',
+      reason: 'protected_container_requires_unlock',
+      message: 'Downloaded container is password-protected and cannot be structurally admitted without unlocking.',
+    };
+  }
+  const { admitSectionRequest, createSectionReadAuthority, admitSectionNode, inspectWholeSectionSnapshot } = getSectionsNode();
+  const { createNativeSectionByteReadAuthority, admitSectionBytesNode } = getSectionsBytesNode();
+  const req = admitSectionRequest({
+    request_id: 'cli:' + randomUUID(),
+    tuple: binding.tuple,
+    budget_bytes: 100000000,
+    mode: 'whole_asset',
+    selection: null,
+    handle: null,
+  });
+  let admission = await admitSectionNode(tempFilePath, req, createSectionReadAuthority(() => { assertActive(); return true; }));
+  assertActive();
+  if (admission.status !== 'accepted') {
+    const req2 = admitSectionRequest({
+      request_id: 'cli:' + randomUUID(),
+      tuple: binding.tuple,
+      budget_bytes: 100000000,
+      mode: 'whole_asset',
+      selection: null,
+      handle: null,
+    });
+    admission = await admitSectionBytesNode(bytes, req2, createNativeSectionByteReadAuthority(() => { assertActive(); return true; }));
+    assertActive();
+  }
+  if (admission.status !== 'accepted') {
+    return {
+      ok: false,
+      code: 'KDNA_PULL_ADMISSION_FAILED',
+      core_status: admission.status,
+      reason: admission.reason ?? null,
+      diagnostics: admission.core?.diagnostics ?? admission.diagnostics ?? [],
+      message: 'Downloaded file failed KDNA 0.6.0 container structural admission.',
+    };
+  }
+  const view = inspectWholeSectionSnapshot(admission.snapshot);
+  if (!view) {
+    return {
+      ok: false,
+      code: 'KDNA_PULL_ADMISSION_FAILED',
+      reason: 'READ_SNAPSHOT_UNATTESTED',
+      message: 'Downloaded container snapshot could not be attested.',
+    };
+  }
+  return { ok: true, view };
+}
+
+async function pullAsset({
+  targetSpec,
+  indexUrl = undefined,
+  version = undefined,
+  lang = undefined,
+  outOption = undefined,
+  dirOption = undefined,
+  fetchImpl = globalThis.fetch,
+  assertActive = () => {},
+} = {}) {
+  const target = parsePullTarget(targetSpec);
+  if (!target) {
+    return rejectPull('KDNA_ARGUMENT_INVALID', {
+      value: targetSpec ?? null,
+      reason: 'invalid_pull_target',
+      message: 'Specify `<owner>/<slug>` or `<slug>` using ASCII letters, digits, `.`, `_`, or `-`.',
+    });
+  }
+
+  const allowLocalTestSources = indexUrl !== undefined;
+  const effectiveIndexUrl = indexUrl !== undefined ? indexUrl : DEFAULT_INDEX_URL;
+  const indexTransport = validatePullTransportUrl(effectiveIndexUrl, { allowLocalTestSources });
+  if (!indexTransport.ok) {
+    return rejectPull(indexTransport.code, {
+      index_url: effectiveIndexUrl,
+      reason: indexTransport.reason,
+      message: indexTransport.message || 'Index URL rejected by transport security policy.',
+    });
+  }
+
+  let indexBytes;
+  let baseLocalDir = null;
+  if (indexTransport.kind === 'file') {
+    const checked = validateExplicitFilePath(indexTransport.filePath);
+    if (!checked.ok) {
+      return rejectPull('KDNA_PULL_INDEX_FAILED', {
+        index_url: effectiveIndexUrl,
+        reason: checked.reason,
+        message: `Cannot read local index file "${indexTransport.filePath}": ${checked.reason}.`,
+      });
+    }
+    try {
+      indexBytes = await readBoundedFile(indexTransport.filePath, INDEX_LIMIT, 'KDNA_PULL_INDEX_FAILED', assertActive);
+      baseLocalDir = path.dirname(path.resolve(indexTransport.filePath));
+    } catch {
+      assertActive();
+      return rejectPull('KDNA_PULL_INDEX_FAILED', {
+        index_url: effectiveIndexUrl,
+        reason: 'unreadable_or_over_limit',
+        message: `Failed to read bounded index file "${indexTransport.filePath}".`,
+      });
+    }
+  } else {
+    if (typeof fetchImpl !== 'function') {
+      return rejectPull('KDNA_PULL_FETCH_FAILED', { message: 'Global fetch is unavailable in this Node.js runtime.' });
+    }
+    try {
+      const { response } = await fetchUrlResponseWithRedirects(indexTransport.url, { allowLocalTestSources }, fetchImpl, assertActive);
+      indexBytes = await readBoundedResponseBuffer(response, INDEX_LIMIT, assertActive);
+    } catch (err) {
+      assertActive();
+      return rejectPull(err?.pullCode || 'KDNA_PULL_INDEX_FAILED', {
+        index_url: effectiveIndexUrl,
+        ...(err?.httpStatus ? { http_status: err.httpStatus } : {}),
+        message: `Failed to fetch hub index from "${effectiveIndexUrl}": ${err?.message || 'error'}.`,
+      });
+    }
+  }
+
+  let indexObj;
+  try {
+    indexObj = parseJsonBytes(indexBytes);
+  } catch {
+    return rejectPull('KDNA_PULL_INVALID_INDEX', {
+      index_url: effectiveIndexUrl,
+      message: 'Hub index is not valid strict UTF-8 JSON.',
+    });
+  }
+
+  const resolved = resolveHubAsset(indexObj, { target, version, lang });
+  if (!resolved.ok) {
+    return rejectPull(resolved.code, {
+      index_url: effectiveIndexUrl,
+      ...resolved,
+    });
+  }
+
+  const { asset, edition, sha256Hex, safeFilename, availableLangs } = resolved;
+  const isRemoteHttpsIndex = indexTransport.kind === 'http' && indexTransport.url.startsWith('https://');
+  const artifactTransportOpts = {
+    allowLocalTestSources: allowLocalTestSources && !isRemoteHttpsIndex,
+    allowLocalFiles: indexTransport.kind === 'file',
+    baseLocalDir,
+  };
+
+  const candidateUrls = [edition.url, ...(edition.github_fallback_url ? [edition.github_fallback_url] : [])];
+  const primaryTransport = validatePullTransportUrl(candidateUrls[0], artifactTransportOpts);
+  if (!primaryTransport.ok) {
+    return rejectPull(primaryTransport.code, {
+      url: candidateUrls[0],
+      reason: primaryTransport.reason,
+      message: primaryTransport.message || 'Artifact download URL rejected by transport security policy.',
+    });
+  }
+
+  const dest = await resolvePullDestination({ outOption, dirOption, safeFilename });
+  if (!dest.ok) {
+    return rejectPull(dest.code, dest);
+  }
+
+  const tmpPath = path.join(dest.destDir, `.kdna-pull-${process.pid}-${randomUUID()}.tmp`);
+  let downloadResult = null;
+  let usedUrl = primaryTransport.displayUrl;
+
+  try {
+    if (primaryTransport.kind === 'file') {
+      const checked = validateExplicitFilePath(primaryTransport.filePath, {
+        ...(baseLocalDir ? { allowedRoot: baseLocalDir } : {}),
+      });
+      if (!checked.ok) {
+        return rejectPull(checked.reason === 'symlink_refused' || checked.reason === 'symlink_escape_refused'
+          ? 'KDNA_PULL_SYMLINK_REFUSED'
+          : 'KDNA_PULL_FETCH_FAILED', {
+          url: primaryTransport.displayUrl,
+          reason: checked.reason,
+          message: `Refused local artifact path: ${checked.reason}.`,
+        });
+      }
+      const localBytes = await readBoundedFile(primaryTransport.filePath, ASSET_LIMIT, 'KDNA_PULL_FETCH_FAILED', assertActive);
+      const fh = await fs.promises.open(tmpPath, 'wx', 0o600);
+      try {
+        await fh.writeFile(localBytes);
+        await fh.sync();
+      } finally {
+        await fh.close().catch(() => undefined);
+      }
+      downloadResult = {
+        bytesCount: localBytes.length,
+        sha256Hex: createHash('sha256').update(localBytes).digest('hex'),
+      };
+    } else {
+      let lastFetchError = null;
+      for (let i = 0; i < candidateUrls.length; i += 1) {
+        const candidateCheck = validatePullTransportUrl(candidateUrls[i], artifactTransportOpts);
+        if (!candidateCheck.ok || candidateCheck.kind !== 'http') {
+          if (i === 0) {
+            return rejectPull(candidateCheck.code || 'KDNA_PULL_INSECURE_TRANSPORT', candidateCheck);
+          }
+          continue;
+        }
+        try {
+          const { response, finalUrl } = await fetchUrlResponseWithRedirects(candidateCheck.url, artifactTransportOpts, fetchImpl, assertActive);
+          downloadResult = await streamResponseToTempFile(response, tmpPath, ASSET_LIMIT, assertActive);
+          usedUrl = finalUrl;
+          lastFetchError = null;
+          break;
+        } catch (err) {
+          lastFetchError = err;
+          try { await fs.promises.unlink(tmpPath); } catch { /* ignore */ }
+          if (err?.pullCode === 'KDNA_PULL_INSECURE_TRANSPORT') {
+            return rejectPull('KDNA_PULL_INSECURE_TRANSPORT', {
+              url: candidateUrls[i],
+              message: err.message,
+            });
+          }
+        }
+      }
+      if (lastFetchError || !downloadResult) {
+        return rejectPull('KDNA_PULL_FETCH_FAILED', {
+          url: candidateUrls[0],
+          ...(lastFetchError?.httpStatus ? { http_status: lastFetchError.httpStatus } : {}),
+          message: `Failed to download artifact: ${lastFetchError?.message || 'unknown_error'}.`,
+        });
+      }
+    }
+
+    assertActive();
+    if (Number.isSafeInteger(edition.size_bytes) && edition.size_bytes >= 0 && downloadResult.bytesCount !== edition.size_bytes) {
+      return rejectPull('KDNA_PULL_DIGEST_MISMATCH', {
+        expected_size_bytes: edition.size_bytes,
+        observed_size_bytes: downloadResult.bytesCount,
+        expected_sha256: `sha256:${sha256Hex}`,
+        observed_sha256: `sha256:${downloadResult.sha256Hex}`,
+        message: `Downloaded byte count (${downloadResult.bytesCount}) does not match hub index size_bytes (${edition.size_bytes}).`,
+      });
+    }
+
+    if (downloadResult.sha256Hex !== sha256Hex) {
+      return rejectPull('KDNA_PULL_DIGEST_MISMATCH', {
+        expected_sha256: `sha256:${sha256Hex}`,
+        observed_sha256: `sha256:${downloadResult.sha256Hex}`,
+        message: `SHA-256 mismatch: expected sha256:${sha256Hex}, got sha256:${downloadResult.sha256Hex}.`,
+      });
+    }
+
+    const tempBytes = await readBoundedFile(tmpPath, ASSET_LIMIT, 'KDNA_PULL_FETCH_FAILED', assertActive);
+    const actualHex = createHash('sha256').update(tempBytes).digest('hex');
+    if (actualHex !== sha256Hex) {
+      return rejectPull('KDNA_PULL_DIGEST_MISMATCH', {
+        expected_sha256: `sha256:${sha256Hex}`,
+        observed_sha256: `sha256:${actualHex}`,
+        message: 'Post-download SHA-256 verification failed.',
+      });
+    }
+
+    const admitted = await admitDownloadedContainer(tmpPath, tempBytes, assertActive);
+    if (!admitted.ok) {
+      return rejectPull(admitted.code, admitted);
+    }
+
+    if (typeof asset.asset_id === 'string' && admitted.view.asset?.asset_id !== asset.asset_id) {
+      return rejectPull('KDNA_PULL_ADMISSION_FAILED', {
+        reason: 'asset_id_mismatch',
+        expected_asset_id: asset.asset_id,
+        observed_asset_id: admitted.view.asset?.asset_id ?? null,
+        message: `Container asset_id "${admitted.view.asset?.asset_id}" does not match index asset_id "${asset.asset_id}".`,
+      });
+    }
+
+    // Re-check destination before atomic rename to guard against symlink race
+    try {
+      const preTarget = await fs.promises.lstat(dest.destPath);
+      if (preTarget.isSymbolicLink()) {
+        return rejectPull('KDNA_PULL_SYMLINK_REFUSED', {
+          output: dest.displayPath,
+          message: `Refusing to replace symbolic link "${dest.displayPath}".`,
+        });
+      }
+      if (!preTarget.isFile()) {
+        return rejectPull('KDNA_ASSET_INPUT_INVALID', {
+          output: dest.displayPath,
+          message: `Destination "${dest.displayPath}" is not a regular file.`,
+        });
+      }
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') {
+        return rejectPull('KDNA_SAVE_FAILED', { output: dest.displayPath, message: 'Destination stat failed.' });
+      }
+    }
+
+    await writeAtomicFile(dest.destPath, tempBytes, 0o644, assertActive);
+    const finalBytes = await fs.promises.readFile(dest.destPath);
+    const finalHex = createHash('sha256').update(finalBytes).digest('hex');
+    if (finalHex !== sha256Hex) {
+      return rejectPull('KDNA_PULL_DIGEST_MISMATCH', {
+        expected_sha256: `sha256:${sha256Hex}`,
+        observed_sha256: `sha256:${finalHex}`,
+        message: 'Post-placement SHA-256 check failed.',
+      });
+    }
+
+    return {
+      status: 'pulled',
+      asset: {
+        ...(asset.owner ? { owner: asset.owner } : {}),
+        slug: asset.slug,
+        asset_id: admitted.view.asset?.asset_id ?? asset.asset_id ?? null,
+        version: admitted.view.asset?.asset_version ?? asset.version,
+        ...(edition.lang ? { lang: edition.lang } : {}),
+        ...(availableLangs.length > 1 ? { available_langs: availableLangs } : {}),
+      },
+      output: {
+        file: dest.displayPath,
+        bytes: finalBytes.length,
+        sha256: `sha256:${finalHex}`,
+        mode: '0644',
+      },
+      verified: {
+        sha256_match: true,
+        container_admitted: true,
+        judgment_count: Array.isArray(admitted.view.ir?.catalog) ? admitted.view.ir.catalog.length : 0,
+      },
+      source: {
+        index_url: effectiveIndexUrl,
+        download_url: usedUrl,
+      },
+      action_authorized: false,
+    };
+  } finally {
+    try { await fs.promises.unlink(tmpPath); } catch { /* already cleaned */ }
+  }
+}
+
+module.exports = {
+  DEFAULT_INDEX_URL,
+  parsePullTarget,
+  validatePullTransportUrl,
+  resolveHubAsset,
+  pullAsset,
+};
