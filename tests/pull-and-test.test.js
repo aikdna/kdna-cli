@@ -10,7 +10,7 @@ const { createHash } = require('node:crypto');
 const { Readable, Writable } = require('node:stream');
 
 const { run } = require('../src/public-cli.js');
-const { parsePullTarget, validatePullTransportUrl } = require('../src/pull.js');
+const { parsePullTarget, validatePullTransportUrl, pullAsset } = require('../src/pull.js');
 const { buildJudgmentCorpusMap } = require('../src/test-suite.js');
 
 async function invoke(argv, { input = '' } = {}) {
@@ -789,6 +789,12 @@ test('kdna pull: SSRF host/IP/redirect blocking, default non-overwrite vs --forc
       'https://169.254.169.254/latest/meta-data',
       'https://[::ffff:169.254.169.254]/a.kdna',
       'https://[::ffff:127.0.0.1]/a.kdna',
+      'https://[::ffff:0:127.0.0.1]/a.kdna',
+      'https://[::ffff:0:169.254.169.254]/a.kdna',
+      'https://[::ffff:0:10.0.0.1]/a.kdna',
+      'https://[2002:7f00:0001::1]/a.kdna',
+      'https://[2002:a9fe:a9fe::1]/a.kdna',
+      'https://[2002:0a00:0001::1]/a.kdna',
       'https://[fe80::1]/a.kdna',
       'https://[fc00::1]/a.kdna',
       'https://0.0.0.0/a.kdna',
@@ -971,6 +977,26 @@ test('kdna pull: SSRF host/IP/redirect blocking, default non-overwrite vs --forc
     ]);
     assert.equal(symOutPull.code, 1);
     assert.equal(symOutPull.json.code, 'KDNA_PULL_SYMLINK_REFUSED');
+
+    // 2f. Custom remote https:// --index-url MUST NOT allow 302 downgrade redirect to http://127.0.0.1
+    const fetchedUrls = [];
+    const downgradeRes = await pullAsset({
+      targetSpec: 'aikdna/pull-sec',
+      indexUrl: 'https://custom-hub.example/index.json',
+      dirOption: outDir,
+      fetchImpl: async (url) => {
+        fetchedUrls.push(url);
+        return {
+          status: 302,
+          ok: false,
+          headers: { get: (k) => (k.toLowerCase() === 'location' ? 'http://127.0.0.1:9999/secret' : null) },
+          body: { cancel: async () => {} },
+        };
+      },
+    });
+    assert.equal(downgradeRes.status, 'rejected');
+    assert.equal(downgradeRes.code, 'KDNA_PULL_INSECURE_TRANSPORT');
+    assert.deepEqual(fetchedUrls, ['https://custom-hub.example/index.json'], 'must never fetch http://127.0.0.1 after HTTPS index 302');
   } finally {
     if (srv) await srv.close();
     fs.rmSync(dir, { recursive: true, force: true });
