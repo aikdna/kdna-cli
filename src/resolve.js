@@ -7,7 +7,9 @@
  *       1) same judgment_id overridden across layers with differing conclusion/boundaries/scope
  *       2) topic/question stance tensions across layers (opposing polarity or divergent conclusions on matching topics)
  *       3) intra-layer & cross-layer `conflict` / `qualify` relation edges
- *   - Fail-closed `--hard-floor <role>` enforcement emitting `HARD_FLOOR_CONFLICT` diagnostics.
+ *   - Fail-closed `--hard-floor <role>` enforcement for explicit evidence (same-ID override,
+ *     `conflict`/`qualify` edges, `superseded_by`) emitting `HARD_FLOOR_CONFLICT`; lexical
+ *     topic/stance heuristics escalate only to non-blocking `HARD_FLOOR_ADVISORY`.
  *   - Mandatory brake closure (`support` / `qualify` / `conflict`) view for immediate Agent consumption.
  */
 
@@ -317,7 +319,7 @@ function jaccard(a, b) {
   return inter / (a.size + b.size - inter);
 }
 
-const HEURISTIC_TENSION_NOTE = 'Natural-language topic/stance tension checks are advisory lexical heuristics and do not guarantee semantic conflict completeness across paraphrases or languages.';
+const HEURISTIC_TENSION_NOTE = 'Natural-language topic/stance tension checks are advisory lexical heuristics and do not guarantee semantic conflict completeness across paraphrases or languages. Opposing-stance heuristic hits involving a --hard-floor layer are reported as HARD_FLOOR_ADVISORY and never block resolution; only explicit same-ID overrides, conflict/qualify edges, and superseded_by against a hard-floor judgment fail closed.';
 
 const NEGATED_ALLOW_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|not|forbid|prohibit|ban)\s+(?:to\s+)?(?:allow|permit|enable|skip|bypass|waive|accept|upload|send|transmit|auto[- ]?approve|auto[- ]?deploy)\b|(?:禁止|严禁|不得|不允许|不可|不准)(?:允许|放行|跳过|绕过|免除|直接|自动)/giu;
 const NEGATED_PROTECT_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|avoid|stop|skip|bypass|waive|disable|no\s+need\s+to)\s+(?:to\s+)?(?:encrypt(?:ing|ed|ion)?|redact(?:ing|ed|ion)?|anonymiz(?:e|ing|ed|ation)|mask(?:ing|ed)?|sanitiz(?:e|ing|ed)|verify(?:ing)?|validat(?:e|ing|ion)|review(?:ing|s|ers?)?|canary(?:\s+approval)?|audit(?:ing)?|hash(?:ing)?|sign(?:ing)?|enforc(?:e|ing))\b|(?:无需|不用|不必|不要|不|避免|取消|跳过|绕过|免除|关闭)(?:加密|脱敏|审核|复核|审批|校验|验证|签名|审计)/giu;
@@ -615,6 +617,7 @@ function resolveLayers({
   const overriddenJudgments = [];
   const tensions = [];
   const hardFloorConflicts = [];
+  const hardFloorAdvisories = [];
   const diagnostics = [];
 
   // 1. Precedence merge (highest priority layer wins) + order-independent same-ID hard-floor protection
@@ -769,17 +772,22 @@ function resolveLayers({
             higher_statement: jH.statement,
             lower_statement: jL.statement,
             hard_floor_involved: hardFloorInvolved,
+            advisory: hardFloorInvolved ? true : undefined,
             message: `Cross-layer topic/stance tension between "${higherLayer.layer.role}:${jH.judgment_id}" and "${lowerLayer.layer.role}:${jL.judgment_id}" (${tension.match_basis}).`,
           });
           if (hardFloorInvolved) {
+            // Lexical word-bag stance detection cannot reliably distinguish a genuine contradiction
+            // from a legitimate exception/refinement sentence (paraphrase, policy exception, scoped
+            // allowance). It is therefore a NON-BLOCKING advisory. Only explicit evidence (same-ID
+            // override, `conflict`/`qualify` edges, `superseded_by`) fails closed.
             const floorIsHigher = higherLayer.layer.hard_floor;
             const floorLayerRole = floorIsHigher ? higherLayer.layer.role : lowerLayer.layer.role;
             const otherLayerRole = floorIsHigher ? lowerLayer.layer.role : higherLayer.layer.role;
             const floorJ = floorIsHigher ? jH : jL;
             const otherJ = floorIsHigher ? jL : jH;
-            const conflictEntry = {
-              code: 'HARD_FLOOR_CONFLICT',
-              reason: 'hard_floor_stance_conflict',
+            const advisoryEntry = {
+              code: 'HARD_FLOOR_ADVISORY',
+              reason: 'hard_floor_stance_heuristic',
               hard_floor_layer: floorLayerRole,
               conflicting_layer: otherLayerRole,
               judgment_id: floorJ.judgment_id,
@@ -789,17 +797,17 @@ function resolveLayers({
               shared_topic_tokens: tension.shared_topic_tokens,
               higher_statement: jH.statement,
               lower_statement: jL.statement,
-              message: `Layer "${otherLayerRole}" judgment "${otherJ.judgment_id}" conflicts with hard-floor "${floorLayerRole}" judgment "${floorJ.judgment_id}" on topic [${tension.shared_topic_tokens.slice(0, 5).join(', ')}].`,
+              message: `Lexical stance heuristic suggests layer "${otherLayerRole}" judgment "${otherJ.judgment_id}" may oppose hard-floor "${floorLayerRole}" judgment "${floorJ.judgment_id}" on topic [${tension.shared_topic_tokens.slice(0, 5).join(', ')}]. Advisory only: not an explicit conflict, and resolution is not blocked.`,
             };
-            hardFloorConflicts.push(conflictEntry);
+            hardFloorAdvisories.push(advisoryEntry);
             diagnostics.push({
-              code: 'HARD_FLOOR_CONFLICT',
-              reason: 'hard_floor_stance_conflict',
+              code: 'HARD_FLOOR_ADVISORY',
+              reason: 'hard_floor_stance_heuristic',
               judgment_id: floorJ.judgment_id,
               conflicting_judgment_id: otherJ.judgment_id,
               hard_floor_layer: floorLayerRole,
               conflicting_layer: otherLayerRole,
-              message: conflictEntry.message,
+              message: advisoryEntry.message,
             });
           }
         }
@@ -1021,6 +1029,8 @@ function resolveLayers({
     heuristic_tension_note: HEURISTIC_TENSION_NOTE,
     hard_floor_conflict_count: hardFloorConflicts.length,
     hard_floor_conflicts: hardFloorConflicts,
+    hard_floor_advisory_count: hardFloorAdvisories.length,
+    hard_floor_advisories: hardFloorAdvisories,
     diagnostics,
     mandatory_brake_closure: mandatoryBrakeClosure,
     action_authorized: false,

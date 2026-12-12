@@ -695,7 +695,7 @@ const ERROR_CODES = Object.freeze({
   KDNA_HARD_FLOOR_CONFLICT: {
     category: 'resolution',
     exit_code: 2,
-    summary: 'Another layer attempted to override, contradict, qualify, or supersede a judgment in a `--hard-floor` layer (enforced regardless of `--layer` order).',
+    summary: 'Another layer explicitly overrides, qualifies, supersedes, or declares an explicit conflict against a judgment in a `--hard-floor` layer (enforced regardless of `--layer` order). Lexical stance heuristics alone never trigger this code.',
     next: 'Remove or reconcile the conflicting judgment or edge in the non-hard-floor layer, or pass `--report-only` to inspect without failing closed.',
   },
   KDNA_COMPRESSION_UNSUPPORTED: {
@@ -3065,6 +3065,7 @@ function renderResolve(result, options = {}) {
   const overridden = Array.isArray(result.overridden_judgments) ? result.overridden_judgments : [];
   const tensions = Array.isArray(result.tensions) ? result.tensions : [];
   const hardConflicts = Array.isArray(result.hard_floor_conflicts) ? result.hard_floor_conflicts : [];
+  const hardAdvisories = Array.isArray(result.hard_floor_advisories) ? result.hard_floor_advisories : [];
   const closure = isObject(result.mandatory_brake_closure) ? result.mandatory_brake_closure : null;
   const statusTag = hardConflicts.length > 0
     ? (result.report_only ? 'CONFLICT_REPORTED' : 'HARD_FLOOR_CONFLICT')
@@ -3081,6 +3082,12 @@ function renderResolve(result, options = {}) {
     lines.push('', `Hard-floor conflicts (${hardConflicts.length}):`);
     for (const c of hardConflicts) {
       lines.push(wrap(`  ! [${c.code ?? 'HARD_FLOOR_CONFLICT'}] (${c.reason ?? 'conflict'}) ${c.message ?? ''}`, '', WIDTH, wrapOpts));
+    }
+  }
+  if (hardAdvisories.length > 0) {
+    lines.push('', `Hard-floor advisories (${hardAdvisories.length}, non-blocking):`);
+    for (const a of hardAdvisories) {
+      lines.push(wrap(`  ~ [${a.code ?? 'HARD_FLOOR_ADVISORY'}] (${a.reason ?? 'advisory'}) ${a.message ?? ''}`, '', WIDTH, wrapOpts));
     }
   }
   if (overridden.length > 0) {
