@@ -1,5 +1,12 @@
 # Stable CLI change notes
 
+## CLI 0.47.8
+
+- Stays on the `0.47.x` minor (Core `0.37.16`, Read `0.13.10`) so the MCP runtime guard (`MIN_RUNTIME_VERSIONS.cli = "0.47.7"`, same-minor forward compatibility) accepts the release.
+- Ships account-free `kdna pull`, multi-layer `kdna resolve`, deterministic `kdna test --suite`, and `create --compression rfc0024-tier0|rfc0024-tier1` (default `none`), and pins `docs/examples/kdna-ci.yml` to `0.47.8`.
+- Refuses compression for protected containers by default (`KDNA_COMPRESSION_PROTECTED_CONTAINER`): password-protected (`payload.kdnab`, `manifest.protection`/`manifest.encryption`) and `access: licensed` assets stay STORED unless `--allow-compressed-protected` is passed, because the shipped macOS Reader and iOS unlock paths reject `method !== 0`.
+- Marks the new commands as requiring `@aikdna/kdna-cli >= 0.47.8` in the public README.
+
 ## CLI 0.47.7
 
 - Binds Core `0.37.16` and Read `0.13.10` under the pre-`1.0` 3-package exact-pin atomic lockstep policy (`@aikdna/kdna-core`, `@aikdna/kdna-read`, `@aikdna/kdna-cli` until `1.0` ABI stabilization).

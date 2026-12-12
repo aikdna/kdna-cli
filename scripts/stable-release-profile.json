@@ -1,6 +1,6 @@
 {
   "channel": "stable",
-  "version": "0.47.7",
+  "version": "0.47.8",
   "base_commit": "cea7bd0ceeed9b8721ae0b3386593cf6b44290e8",
   "companions": [
     {
