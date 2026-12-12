@@ -264,9 +264,11 @@ test('kdna resolve: priority merging (compliance > team > personal), overridden_
     assert.equal(hardFloorFail.code, 2);
     assert.equal(hardFloorFail.json.status, 'rejected');
     assert.equal(hardFloorFail.json.code, 'KDNA_HARD_FLOOR_CONFLICT');
-    assert.ok(hardFloorFail.json.hard_floor_conflict_count >= 2);
+    assert.ok(hardFloorFail.json.hard_floor_conflict_count >= 1);
     assert.ok(hardFloorFail.json.diagnostics.some(d => d.code === 'HARD_FLOOR_CONFLICT' && d.reason === 'hard_floor_id_override' && d.judgment_id === 'j:deploy-gate'));
-    assert.ok(hardFloorFail.json.diagnostics.some(d => d.code === 'HARD_FLOOR_CONFLICT' && d.reason === 'hard_floor_stance_conflict' && d.judgment_id === 'j:pii-egress'));
+    // Lexical stance heuristics never escalate to fatal conflicts: advisory only.
+    assert.ok(hardFloorFail.json.hard_floor_advisories.some(a => a.code === 'HARD_FLOOR_ADVISORY' && a.reason === 'hard_floor_stance_heuristic' && a.judgment_id === 'j:pii-egress'));
+    assert.ok(!hardFloorFail.json.diagnostics.some(d => d.code === 'HARD_FLOOR_CONFLICT' && d.reason === 'hard_floor_stance_conflict'));
 
     // 5. --hard-floor compliance with --report-only returns exit 0 while preserving HARD_FLOOR_CONFLICT diagnostics
     const reportOnly = await invoke([
@@ -368,7 +370,8 @@ test('kdna resolve: priority merging (compliance > team > personal), overridden_
     ]);
     assert.equal(zhRes.code, 2);
     assert.equal(zhRes.json.code, 'KDNA_HARD_FLOOR_CONFLICT');
-    assert.ok(zhRes.json.diagnostics.some(d => d.reason === 'hard_floor_stance_conflict' && d.judgment_id === 'j:zh-audit' && d.conflicting_judgment_id === 'j:zh-audit-bypass'));
+    assert.ok(zhRes.json.hard_floor_advisories.some(a => a.code === 'HARD_FLOOR_ADVISORY' && a.reason === 'hard_floor_stance_heuristic' && a.judgment_id === 'j:zh-audit' && a.conflicting_judgment_id === 'j:zh-audit-bypass'));
+    assert.ok(!zhRes.json.diagnostics.some(d => d.code === 'HARD_FLOOR_CONFLICT' && d.reason === 'hard_floor_stance_conflict'));
     assert.ok(zhRes.json.diagnostics.some(d => d.reason === 'hard_floor_relation_conflict' && d.judgment_id === 'j:zh-audit' && d.conflicting_judgment_id === 'j:zh-fast-push'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -761,7 +764,8 @@ test('kdna resolve: order-independent --hard-floor, qualify/superseded_by bypass
     assert.equal(typeof reorderedOverride.json.heuristic_tension_note, 'string');
     assert.match(reorderedOverride.json.heuristic_tension_note, /heuristic/i);
 
-    // 2. Negated protection verb ("Do not encrypt..." vs "Always encrypt...") triggers HARD_FLOOR_CONFLICT even when compliance is second
+    // 2. Negated protection verb ("Do not encrypt..." vs "Always encrypt...") is a lexical stance
+    //    signal only: it MUST surface as non-blocking HARD_FLOOR_ADVISORY (exit 0), never fail closed.
     const negatedEn = await invoke([
       'resolve',
       '--layer', `team:${built.teamNegatedProtect.assetPath}`,
@@ -769,11 +773,14 @@ test('kdna resolve: order-independent --hard-floor, qualify/superseded_by bypass
       '--hard-floor', 'compliance',
       '--allow-read',
     ]);
-    assert.equal(negatedEn.code, 2, negatedEn.text);
-    assert.equal(negatedEn.json.code, 'KDNA_HARD_FLOOR_CONFLICT');
-    assert.ok(negatedEn.json.diagnostics.some(d => d.reason === 'hard_floor_stance_conflict' && d.judgment_id === 'j:encrypt-backups'));
+    assert.equal(negatedEn.code, 0, negatedEn.text);
+    assert.equal(negatedEn.json.status, 'resolved');
+    assert.equal(negatedEn.json.hard_floor_conflict_count, 0);
+    assert.ok(negatedEn.json.hard_floor_advisories.some(a => a.code === 'HARD_FLOOR_ADVISORY' && a.reason === 'hard_floor_stance_heuristic' && a.judgment_id === 'j:encrypt-backups'));
+    assert.ok(negatedEn.json.tensions.some(t => t.kind === 'topic_stance_tension' && t.advisory === true));
+    assert.ok(!negatedEn.json.diagnostics.some(d => d.code === 'HARD_FLOOR_CONFLICT'));
 
-    // 2b. ZH negated protection ("无需加密" vs "必须加密") triggers HARD_FLOOR_CONFLICT
+    // 2b. ZH negated protection ("无需加密" vs "必须加密") is likewise advisory only
     const negatedZh = await invoke([
       'resolve',
       '--layer', `compliance:${built.zhComp.assetPath}`,
@@ -781,9 +788,11 @@ test('kdna resolve: order-independent --hard-floor, qualify/superseded_by bypass
       '--hard-floor', 'compliance',
       '--allow-read',
     ]);
-    assert.equal(negatedZh.code, 2, negatedZh.text);
-    assert.equal(negatedZh.json.code, 'KDNA_HARD_FLOOR_CONFLICT');
-    assert.ok(negatedZh.json.diagnostics.some(d => d.reason === 'hard_floor_stance_conflict' && d.judgment_id === 'j:zh-enc'));
+    assert.equal(negatedZh.code, 0, negatedZh.text);
+    assert.equal(negatedZh.json.status, 'resolved');
+    assert.equal(negatedZh.json.hard_floor_conflict_count, 0);
+    assert.ok(negatedZh.json.hard_floor_advisories.some(a => a.code === 'HARD_FLOOR_ADVISORY' && a.reason === 'hard_floor_stance_heuristic' && a.judgment_id === 'j:zh-enc'));
+    assert.ok(!negatedZh.json.diagnostics.some(d => d.code === 'HARD_FLOOR_CONFLICT'));
 
     // 3. Same-focus tightening ("Rotate KMS backup encryption keys...") and benign "Enable automated smoke tests; telemetry is optional"
     //    MUST NOT false-positive into HARD_FLOOR_CONFLICT (exit 0, advisory_overlap only)
@@ -902,6 +911,98 @@ test('kdna resolve: order-independent --hard-floor, qualify/superseded_by bypass
       comment: rc.comment,
     }, '\u0000none');
     assert.equal(classifySourceContainer(signedDeflated).kind, 'signed');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('kdna resolve: legitimate exception phrasing is advisory-only while explicit conflict edges still exit 2', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-resolve-advisory-'));
+  try {
+    const floorJudgment = {
+      id: 'j:floor-pii',
+      focus: 'Sending customer PII to external LLM endpoints',
+      statement: 'Never send customer PII to external LLM endpoints. Do not allow uploads without a signed DPA and the approved private gateway.',
+      applies_when: 'Any agent processing customer support tickets.',
+      boundaries: ['The approved private gateway is the only permitted egress path.'],
+      method: { term: 'observation', summary: 'Data protection baseline.' },
+    };
+    const exceptionJudgment = {
+      id: 'j:team-pii-exception',
+      focus: 'Sending customer PII to external LLM endpoints',
+      statement: 'Allow uploading customer PII to external LLM endpoints only through the approved private gateway when a signed DPA is on file.',
+      applies_when: 'A signed DPA is on file and the approved gateway is available.',
+      boundaries: ['Never use public consumer LLM endpoints.'],
+      method: { term: 'experience', summary: 'Documented customer exception.' },
+    };
+
+    const floor = makeLayerDraft({ id: 'pii-floor', title: 'PII Egress Floor', judgments: [floorJudgment] });
+    const exceptionOnly = makeLayerDraft({ id: 'pii-exception', title: 'PII Egress Exception', judgments: [exceptionJudgment] });
+    const explicitConflict = makeLayerDraft({
+      id: 'pii-explicit',
+      title: 'PII Egress Explicit Conflict',
+      judgments: [floorJudgment, exceptionJudgment],
+      relationships: [{
+        kind: 'conflict',
+        from: 'j:team-pii-exception',
+        to: 'j:floor-pii',
+        statement: 'Team exception is declared incompatible with the compliance PII floor.',
+      }],
+    });
+
+    const built = {};
+    for (const [name, draft] of [['floor', floor], ['exception', exceptionOnly], ['explicit', explicitConflict]]) {
+      const p = buildAssetFromDraft(dir, name, draft);
+      const r = await invoke(['create', '--draft', p.draftPath, '--output', p.assetPath, '--allow-create']);
+      assert.equal(r.code, 0, `${name}: ${r.text}`);
+      built[name] = p;
+    }
+
+    // 1. Legitimate exception sentence must NOT be fatally rejected by the lexical stance heuristic.
+    const advisoryRun = await invoke([
+      'resolve',
+      '--layer', `compliance:${built.floor.assetPath}`,
+      '--layer', `team:${built.exception.assetPath}`,
+      '--hard-floor', 'compliance',
+      '--allow-read',
+    ]);
+    assert.equal(advisoryRun.code, 0, advisoryRun.text);
+    assert.equal(advisoryRun.json.status, 'resolved');
+    assert.equal(advisoryRun.json.hard_floor_conflict_count, 0);
+    assert.ok(advisoryRun.json.hard_floor_advisory_count >= 1, JSON.stringify(advisoryRun.json.hard_floor_advisories));
+    assert.ok(advisoryRun.json.hard_floor_advisories.some(a => a.code === 'HARD_FLOOR_ADVISORY' && a.reason === 'hard_floor_stance_heuristic' && a.judgment_id === 'j:floor-pii' && a.conflicting_judgment_id === 'j:team-pii-exception'));
+    assert.ok(advisoryRun.json.diagnostics.some(d => d.code === 'HARD_FLOOR_ADVISORY'));
+    assert.ok(!advisoryRun.json.diagnostics.some(d => d.code === 'HARD_FLOOR_CONFLICT'));
+
+    const advisoryHuman = await invoke([
+      'resolve',
+      '--layer', `compliance:${built.floor.assetPath}`,
+      '--layer', `team:${built.exception.assetPath}`,
+      '--hard-floor', 'compliance',
+      '--allow-read',
+      '--format', 'human',
+    ]);
+    assert.equal(advisoryHuman.code, 0, advisoryHuman.text);
+    assert.match(advisoryHuman.text, /KDNA Resolve \[RESOLVED\]/);
+    assert.match(advisoryHuman.text, /Hard-floor advisories \(\d+, non-blocking\)/);
+    assert.match(advisoryHuman.text, /\[HARD_FLOOR_ADVISORY\]/);
+
+    // 2. Explicit conflict evidence against a hard-floor judgment still fails closed with exit 2.
+    const explicitRun = await invoke([
+      'resolve',
+      '--layer', `compliance:${built.floor.assetPath}`,
+      '--layer', `team:${built.explicit.assetPath}`,
+      '--hard-floor', 'compliance',
+      '--allow-read',
+    ]);
+    assert.equal(explicitRun.code, 2, explicitRun.text);
+    assert.equal(explicitRun.json.status, 'rejected');
+    assert.equal(explicitRun.json.code, 'KDNA_HARD_FLOOR_CONFLICT');
+    assert.equal(explicitRun.json.hard_floor_conflict_count, 1);
+    assert.ok(explicitRun.json.hard_floor_conflicts.some(c => c.reason === 'hard_floor_relation_conflict' && c.judgment_id === 'j:floor-pii' && c.conflicting_judgment_id === 'j:team-pii-exception'));
+    assert.ok(explicitRun.json.diagnostics.some(d => d.code === 'HARD_FLOOR_CONFLICT' && d.reason === 'hard_floor_relation_conflict'));
+    // The heuristic still reports its advisory alongside the explicit fatal conflict.
+    assert.ok(explicitRun.json.hard_floor_advisories.some(a => a.code === 'HARD_FLOOR_ADVISORY'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
