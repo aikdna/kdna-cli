@@ -141,7 +141,20 @@ function readPasswordSource({ fd, file, env } = {}) {
     return normalizePasswordBytes(raw);
   }
   let raw;
-  try { raw = fd !== undefined && fd !== null ? fs.readFileSync(Number(fd)) : fs.readFileSync(file); }
+  try {
+    if (fd !== undefined && fd !== null) {
+      raw = fs.readFileSync(Number(fd));
+    } else {
+      if (typeof file !== 'string' || file.trim() === '' || file.includes('\0')) {
+        throw Object.assign(new Error('KDNA_PASSWORD_SOURCE_UNREADABLE'), { code: 'KDNA_PASSWORD_SOURCE_UNREADABLE' });
+      }
+      const st = fs.lstatSync(file);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw Object.assign(new Error('KDNA_PASSWORD_SOURCE_UNREADABLE'), { code: 'KDNA_PASSWORD_SOURCE_UNREADABLE' });
+      }
+      raw = fs.readFileSync(file);
+    }
+  }
   catch { throw Object.assign(new Error('KDNA_PASSWORD_SOURCE_UNREADABLE'), { code: 'KDNA_PASSWORD_SOURCE_UNREADABLE' }); }
   return normalizePasswordBytes(raw);
 }

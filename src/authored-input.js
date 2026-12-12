@@ -1,8 +1,139 @@
 'use strict';
 const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
 const { constants } = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+
+function pathModuleFor(platform = process.platform) {
+  return platform === 'win32' ? path.win32 : path.posix;
+}
+
+function isValidPathString(inputPath) {
+  return typeof inputPath === 'string' && inputPath.trim() !== '' && !inputPath.includes('\0');
+}
+
+function normalizePathForPlatform(inputPath, platform = process.platform) {
+  if (!isValidPathString(inputPath)) {
+    throw Object.assign(new Error('KDNA_PATH_INVALID'), { code: 'KDNA_PATH_INVALID' });
+  }
+  const p = pathModuleFor(platform);
+  if (platform === 'win32') {
+    const slashed = inputPath.replace(/\//g, '\\');
+    return p.resolve(slashed);
+  }
+  return p.resolve(inputPath);
+}
+
+function stripTrailingSeparators(resolvedPath, platform = process.platform) {
+  if (platform === 'win32') {
+    if (/^[a-zA-Z]:\\$/.test(resolvedPath)) return resolvedPath;
+    if (/^\\\\\?\\[a-zA-Z]:\\$/.test(resolvedPath)) return resolvedPath;
+    if (/^\\\\[^\\]+\\[^\\]+\\?$/.test(resolvedPath)) {
+      return resolvedPath.endsWith('\\') ? resolvedPath : `${resolvedPath}\\`;
+    }
+    return resolvedPath.replace(/\\+$/, '');
+  }
+  if (resolvedPath === '/') return '/';
+  return resolvedPath.replace(/\/+$/, '');
+}
+
+function resolveWithExistingAncestor(normalized, { platform = process.platform, realpathSync = fsSync.realpathSync, allowMissing = true } = {}) {
+  const p = pathModuleFor(platform);
+  try {
+    return realpathSync(normalized);
+  } catch (err) {
+    if (!allowMissing || err?.code !== 'ENOENT') throw err;
+  }
+  let cursor = normalized;
+  const tail = [];
+  for (let depth = 0; depth < 256; depth += 1) {
+    const parent = p.dirname(cursor);
+    if (parent === cursor) break;
+    tail.unshift(p.basename(cursor));
+    cursor = parent;
+    try {
+      const realAncestor = realpathSync(cursor);
+      return p.join(realAncestor, ...tail);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+  }
+  return normalized;
+}
+
+function canonicalPathKey(inputPath, { platform = process.platform, realpathSync = fsSync.realpathSync, allowMissing = true } = {}) {
+  const normalized = normalizePathForPlatform(inputPath, platform);
+  const resolved = resolveWithExistingAncestor(normalized, { platform, realpathSync, allowMissing });
+  const normalizedResolved = normalizePathForPlatform(resolved, platform);
+  const stripped = stripTrailingSeparators(normalizedResolved, platform);
+  return platform === 'win32' ? stripped.toLowerCase() : stripped;
+}
+
+function isSameCanonicalPath(leftPath, rightPath, opts = {}) {
+  return canonicalPathKey(leftPath, opts) === canonicalPathKey(rightPath, opts);
+}
+
+function isPathInsideRoot(rootDir, candidatePath, opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  const p = pathModuleFor(platform);
+  const realRoot = canonicalPathKey(rootDir, opts);
+  const realCandidate = canonicalPathKey(candidatePath, opts);
+  if (opts.allowSelf && realRoot === realCandidate) return true;
+  const rel = p.relative(realRoot, realCandidate);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel);
+}
+
+function validateExplicitFilePath(inputPath, {
+  platform = process.platform,
+  lstatSync = fsSync.lstatSync,
+  realpathSync = fsSync.realpathSync,
+  allowedRoot = null,
+} = {}) {
+  if (!isValidPathString(inputPath)) {
+    return { ok: false, reason: 'invalid_path' };
+  }
+  if (inputPath.endsWith('/') || inputPath.endsWith('\\')) {
+    return { ok: false, reason: 'directory_path_trailing_separator' };
+  }
+  let normalized;
+  try {
+    normalized = normalizePathForPlatform(inputPath, platform);
+  } catch {
+    return { ok: false, reason: 'invalid_path' };
+  }
+  let stat;
+  try {
+    stat = lstatSync(normalized);
+  } catch (err) {
+    return { ok: false, reason: err?.code === 'ENOENT' ? 'missing_file' : 'unreadable_path' };
+  }
+  if (stat.isSymbolicLink()) {
+    return { ok: false, reason: 'symlink_refused' };
+  }
+  if (stat.isDirectory()) {
+    return { ok: false, reason: 'directory_refused' };
+  }
+  if (!stat.isFile()) {
+    return { ok: false, reason: 'not_regular_file' };
+  }
+  let canonicalKey;
+  try {
+    canonicalKey = canonicalPathKey(normalized, { platform, realpathSync, allowMissing: false });
+  } catch {
+    return { ok: false, reason: 'realpath_failed' };
+  }
+  if (allowedRoot !== null && allowedRoot !== undefined) {
+    try {
+      if (!isPathInsideRoot(allowedRoot, normalized, { platform, realpathSync, allowMissing: false })) {
+        return { ok: false, reason: 'symlink_escape_refused', canonicalKey };
+      }
+    } catch {
+      return { ok: false, reason: 'symlink_escape_refused' };
+    }
+  }
+  return { ok: true, normalized, canonicalKey };
+}
 
 const INPUT_LIMIT = 20 * 1024 * 1024;
 const ASSET_LIMIT = 25 * 1024 * 1024;
@@ -91,16 +222,27 @@ function keys(value, expected, field) {
   }
 }
 
-async function readBoundedFile(file, limit, code, assertActive = () => {}) {
+async function readBoundedFile(file, limit, code, assertActive = () => {}, deps = {}) {
   // Do not wait for a FIFO writer before verifying the opened descriptor.
   assertActive();
+  if (!isValidPathString(file)) throw new Error(code);
+  const fsPromises = deps.fsPromises ?? fs;
+  const openFlags = deps.openFlags ?? (constants.O_RDONLY | (constants.O_NONBLOCK || 0) | (constants.O_NOFOLLOW || 0));
   let handle;
   try {
-    handle = await fs.open(file, constants.O_RDONLY | (constants.O_NONBLOCK || 0) | (constants.O_NOFOLLOW || 0));
+    // Windows lacks O_NOFOLLOW; verify via lstat before open and compare identity
+    // against the opened descriptor to block symlinks/junctions on all platforms.
+    const preStat = await fsPromises.lstat(file);
+    assertActive();
+    if (preStat.isSymbolicLink() || !preStat.isFile() || preStat.size > limit) throw new Error(code);
+    handle = await fsPromises.open(file, openFlags);
     assertActive();
     const stat = await handle.stat();
     assertActive();
     if (!stat.isFile() || stat.size > limit) throw new Error(code);
+    if (preStat.ino !== 0 && stat.ino !== 0 && (preStat.ino !== stat.ino || preStat.dev !== stat.dev)) {
+      throw new Error(code);
+    }
     // Bound actual reads too: the file may grow after stat().
     const parts = []; let size = 0;
     for (;;) {
@@ -185,12 +327,14 @@ async function readAuthoredInput(file) {
 }
 
 async function saveNewAsset(file, bytes, assertActive = () => {}, options = {}) {
+  if (!isValidPathString(file)) throw new Error('KDNA_SAVE_FAILED');
   const mode = Number.isInteger(options?.mode) ? options.mode : 0o644;
+  const stageMode = process.platform === 'win32' ? (mode | 0o200) : mode;
   const temporary = path.join(path.dirname(file), '.kdna-save-' + randomUUID());
   let handle, owned = false, published = false;
   try {
     assertActive();
-    handle = await fs.open(temporary, 'wx', mode); owned = true;
+    handle = await fs.open(temporary, 'wx', stageMode); owned = true;
     await handle.writeFile(bytes); await handle.sync(); await handle.close(); handle = null;
     assertActive();
     // link() commits the complete file atomically and never replaces a target.
@@ -200,7 +344,7 @@ async function saveNewAsset(file, bytes, assertActive = () => {}, options = {}) 
       // On Windows volumes where hard links are unsupported/denied (FAT32/exFAT -> EINVAL, restricted shares -> EACCES/EPERM),
       // fall back to exclusive O_CREAT|O_EXCL write ('wx') so existing targets are still never replaced.
       if (process.platform === 'win32' && ['EPERM', 'ENOTSUP', 'ENOSYS', 'EXDEV', 'EINVAL', 'EACCES'].includes(linkError?.code)) {
-        const direct = await fs.open(file, 'wx', mode);
+        const direct = await fs.open(file, 'wx', stageMode);
         try {
           await direct.writeFile(bytes);
           await direct.sync();
@@ -215,12 +359,16 @@ async function saveNewAsset(file, bytes, assertActive = () => {}, options = {}) 
         throw linkError;
       }
     }
+    if (process.platform === 'win32' && stageMode !== mode) {
+      await fs.chmod(file, mode).catch(() => undefined);
+    }
   } catch (error) {
     if (error.code === 'EEXIST') throw new Error('KDNA_OUTPUT_EXISTS');
     throw new Error('KDNA_SAVE_FAILED');
   } finally {
     if (handle) await handle.close().catch(() => undefined);
     if (owned) {
+      if (process.platform === 'win32') await fs.chmod(temporary, 0o600).catch(() => undefined);
       try { await fs.unlink(temporary); }
       catch { if (published) return { cleanup: 'temporary_retained' }; }
     }
@@ -228,4 +376,16 @@ async function saveNewAsset(file, bytes, assertActive = () => {}, options = {}) 
   return { cleanup: 'complete' };
 }
 
-module.exports = { parseJsonBytes, readAuthoredInput, readAssetBytes, readBoundedFile, saveNewAsset };
+module.exports = {
+  parseJsonBytes,
+  readAuthoredInput,
+  readAssetBytes,
+  readBoundedFile,
+  saveNewAsset,
+  isValidPathString,
+  normalizePathForPlatform,
+  canonicalPathKey,
+  isSameCanonicalPath,
+  isPathInsideRoot,
+  validateExplicitFilePath,
+};

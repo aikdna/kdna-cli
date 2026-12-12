@@ -7,7 +7,9 @@ coordinate this package ships against: container `0.6.0`, `kdna.core/0.8.2`,
 valid, and admission is not read permission.
 
 Working example: `examples/team-update/author.json` (the only input this
-repository ships that is known to create successfully).
+repository ships that is known to create successfully). For the human- and
+agent-friendly `kdna.draft/1` format (`init`, `create --draft`, `export-draft`,
+`draft-patch`), see [the draft format reference](./draft-format-reference.md).
 
 ## 1. Top level
 
