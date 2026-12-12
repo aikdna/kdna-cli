@@ -123,9 +123,15 @@ function checkBlockedIpv6(rawHost) {
   if ((groups[0] & 0xff00) === 0xff00) return 'blocked_multicast_ipv6';
   const isIpv4Mapped = groups.slice(0, 5).every(g => g === 0) && groups[5] === 0xffff;
   const isIpv4Compat = groups.slice(0, 6).every(g => g === 0);
+  const isSiit = groups.slice(0, 4).every(g => g === 0) && groups[4] === 0xffff && groups[5] === 0;
   const isNat64 = groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every(g => g === 0);
-  if (isIpv4Mapped || isIpv4Compat || isNat64) {
+  if (isIpv4Mapped || isIpv4Compat || isSiit || isNat64) {
     const octets = [groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff];
+    const v4Reason = checkBlockedIpv4Octets(octets);
+    if (v4Reason) return v4Reason;
+  }
+  if (groups[0] === 0x2002) {
+    const octets = [groups[1] >> 8, groups[1] & 0xff, groups[2] >> 8, groups[2] & 0xff];
     const v4Reason = checkBlockedIpv4Octets(octets);
     if (v4Reason) return v4Reason;
   }
@@ -876,6 +882,7 @@ async function pullAsset({
 
   let indexBytes;
   let baseLocalDir = null;
+  const isRemoteHttpsIndex = indexTransport.kind === 'http' && indexTransport.url.startsWith('https://');
   if (indexTransport.kind === 'file') {
     const checked = validateExplicitFilePath(indexTransport.filePath);
     if (!checked.ok) {
@@ -903,7 +910,7 @@ async function pullAsset({
     try {
       const { response } = await fetchUrlResponseWithRedirects(
         indexTransport.url,
-        { allowLocalTestSources, enforceDefaultHostAllowlist },
+        { allowLocalTestSources: allowLocalTestSources && !isRemoteHttpsIndex, enforceDefaultHostAllowlist },
         fetchImpl,
         assertActive,
       );
@@ -937,7 +944,6 @@ async function pullAsset({
   }
 
   const { asset, edition, sha256Hex, safeFilename, availableLangs } = resolved;
-  const isRemoteHttpsIndex = indexTransport.kind === 'http' && indexTransport.url.startsWith('https://');
   const artifactTransportOpts = {
     allowLocalTestSources: allowLocalTestSources && !isRemoteHttpsIndex,
     allowLocalFiles: indexTransport.kind === 'file',
