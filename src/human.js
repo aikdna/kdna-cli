@@ -692,6 +692,18 @@ const ERROR_CODES = Object.freeze({
     summary: 'One or more regression, closure, or content assertions in `kdna test` failed.',
     next: 'Inspect the reported `failures[]` diagnostics and fix the asset or closure edges before merging.',
   },
+  KDNA_HARD_FLOOR_CONFLICT: {
+    category: 'resolution',
+    exit_code: 2,
+    summary: 'A lower-priority layer attempted to override or contradict a judgment in a `--hard-floor` layer.',
+    next: 'Remove or reconcile the conflicting judgment in the lower layer, or pass `--report-only` to inspect without failing closed.',
+  },
+  KDNA_COMPRESSION_UNSUPPORTED: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'The installed `@aikdna/kdna-core` writer does not support the requested `--compression` profile.',
+    next: 'Use `--compression none` (default `0.6.0` STORED) or upgrade `@aikdna/kdna-core` to a release supporting RFC-0024 compression.',
+  },
   KDNA_CLI_UNAVAILABLE: {
     category: 'cli',
     exit_code: 1,
@@ -1006,6 +1018,7 @@ function renderCreate(result, options = {}) {
   const out = [`Asset created: ${result.output?.file ?? '?'}`];
   if (typeof result.output?.bytes === 'number') out.push(`Bytes: ${result.output.bytes}`);
   if (typeof result.output?.sha256 === 'string') out.push('SHA-256: ' + shortDigest('sha256:' + result.output.sha256));
+  if (typeof result.compression === 'string' && result.compression !== 'none') out.push(`Compression: ${result.compression}`);
   if (isObject(result.checksums)) {
     out.push(`Checksums: ${result.checksums.status ?? 'generated'} (${result.checksums.entry ?? 'checksums.json'}, self-check: ${result.checksums.self_check ?? 'accepted'})`);
   }
@@ -3042,6 +3055,80 @@ function renderTest(result, options = {}) {
   return lines.join('\n');
 }
 
+function renderResolve(result, options = {}) {
+  if (!isObject(result) || result.format !== 'kdna.resolve/1') {
+    return renderRejection('resolve', result, options).trimEnd();
+  }
+  const wrapOpts = { noWrap: options?.noWrap === true };
+  const layers = Array.isArray(result.layers) ? result.layers : [];
+  const effective = Array.isArray(result.effective_judgments) ? result.effective_judgments : [];
+  const overridden = Array.isArray(result.overridden_judgments) ? result.overridden_judgments : [];
+  const tensions = Array.isArray(result.tensions) ? result.tensions : [];
+  const hardConflicts = Array.isArray(result.hard_floor_conflicts) ? result.hard_floor_conflicts : [];
+  const closure = isObject(result.mandatory_brake_closure) ? result.mandatory_brake_closure : null;
+  const statusTag = hardConflicts.length > 0
+    ? (result.report_only ? 'CONFLICT_REPORTED' : 'HARD_FLOOR_CONFLICT')
+    : 'RESOLVED';
+  const lines = [
+    `KDNA Resolve [${statusTag}] — ${layers.length} layer(s), ${effective.length} effective judgment(s)`,
+    'Layers (highest priority first):',
+  ];
+  for (const l of layers) {
+    const floorTag = l.hard_floor ? ' [HARD FLOOR]' : '';
+    lines.push(wrap(`  ${l.priority + 1}. ${l.role}${floorTag}: ${l.asset_id ?? '?'}@${l.asset_version ?? '?'} (${pluralJudgments(l.judgment_count ?? 0)}) — ${l.file ?? '?'}`, '', WIDTH, wrapOpts));
+  }
+  if (hardConflicts.length > 0) {
+    lines.push('', `Hard-floor conflicts (${hardConflicts.length}):`);
+    for (const c of hardConflicts) {
+      lines.push(wrap(`  ! [${c.code ?? 'HARD_FLOOR_CONFLICT'}] (${c.reason ?? 'conflict'}) ${c.message ?? ''}`, '', WIDTH, wrapOpts));
+    }
+  }
+  if (overridden.length > 0) {
+    lines.push('', `Overridden judgments (${overridden.length}):`);
+    for (const o of overridden) {
+      const diffNote = o.differs ? ` [${(o.changed_fields ?? []).join(', ')}]` : ' [identical]';
+      lines.push(wrap(`  - ${o.judgment_id}: layer "${o.layer}" overridden_by "${o.overridden_by}"${diffNote}`, '', WIDTH, wrapOpts));
+    }
+  }
+  if (tensions.length > 0) {
+    lines.push('', `Cross-asset tensions & brake edges (${tensions.length}):`);
+    for (const t of tensions) {
+      lines.push(wrap(`  * [${t.kind}] ${t.message ?? ''}`, '', WIDTH, wrapOpts));
+    }
+  }
+  lines.push('', `Effective judgments (${effective.length}):`);
+  for (const j of effective) {
+    const floorTag = j.hard_floor ? ' [HARD FLOOR]' : '';
+    lines.push(wrap(`  - [${j.source_layer}${floorTag}] ${j.judgment_id}${j.focus ? ' — ' + j.focus : ''}`, '', WIDTH, wrapOpts));
+    if (j.statement) lines.push(wrap(`      ${j.statement}`, '', WIDTH, wrapOpts));
+    if (j.scope) lines.push(wrap(`      Scope: ${j.scope}`, '', WIDTH, wrapOpts));
+    for (const b of j.boundaries ?? []) {
+      if (b?.statement) lines.push(wrap(`      Boundary${b.effect ? ' [' + b.effect + ']' : ''}: ${b.statement}`, '', WIDTH, wrapOpts));
+    }
+    for (const e of j.exceptions ?? []) {
+      if (e?.statement) lines.push(wrap(`      Exception: ${e.statement}`, '', WIDTH, wrapOpts));
+    }
+    for (const m of j.misuse ?? []) {
+      if (m?.statement) lines.push(wrap(`      Misuse: ${m.statement}`, '', WIDTH, wrapOpts));
+    }
+  }
+  if (closure) {
+    const c = closure.counts ?? {};
+    lines.push('', `Mandatory brake closure (${c.total_judgments ?? 0} judgment(s), ${c.total_edges ?? 0} edge(s): support=${c.support ?? 0}, qualify=${c.qualify ?? 0}, conflict=${c.conflict ?? 0}):`);
+    if (Array.isArray(closure.closure_judgment_ids) && closure.closure_judgment_ids.length) {
+      lines.push(wrap(`  Closure IDs: ${closure.closure_judgment_ids.join(', ')}`, '', WIDTH, wrapOpts));
+    }
+    for (const edge of closure.edges ?? []) {
+      const stmtPart = edge.statement ? ` — ${edge.statement}` : '';
+      lines.push(wrap(`  - [${edge.kind}] (${edge.source_layer}) ${edge.from} -> ${edge.to}${stmtPart}`, '', WIDTH, wrapOpts));
+    }
+  }
+  if (hardConflicts.length > 0 && !result.report_only) {
+    lines.push('', wrap('Next: ' + nextStep('KDNA_HARD_FLOOR_CONFLICT', 'resolve'), '', WIDTH, wrapOpts));
+  }
+  return lines.join('\n');
+}
+
 function renderProtectHuman(result, options) { return safe(r => renderProtect(r, options), result, 'protect'); }
 function renderUnprotectHuman(result, options) { return safe(r => renderUnprotect(r, options), result, 'unprotect'); }
 function renderReviewHuman(review) { return safe(renderReviewMarkdown, review, 'review'); }
@@ -3054,6 +3141,7 @@ function renderProposalCheckHuman(result, options) { return safe(r => renderProp
 function renderProposalPackHuman(result, options) { return safe(r => renderProposalPack(r, options), result, 'proposal-pack'); }
 function renderPullHuman(result, options) { return safe(r => renderPull(r, options), result, 'pull'); }
 function renderTestHuman(result, options) { return safe(r => renderTest(r, options), result, 'test'); }
+function renderResolveHuman(result, options) { return safe(r => renderResolve(r, options), result, 'resolve'); }
 
 module.exports = {
   wrap,
@@ -3082,6 +3170,7 @@ module.exports = {
   renderProposalPackHuman,
   renderPullHuman,
   renderTestHuman,
+  renderResolveHuman,
   compactReadResult,
   buildReviewDocument,
   renderReviewMarkdown,
