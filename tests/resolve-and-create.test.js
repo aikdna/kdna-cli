@@ -459,7 +459,7 @@ test('kdna resolve: security guards (symlink refusal, directory refusal, duplica
   }
 });
 
-test('kdna create --compression: none default parity, invalid value rejection, and fail-closed KDNA_COMPRESSION_UNSUPPORTED on 0.37.16', async () => {
+test('kdna create --compression: none default parity, invalid value rejection, and RFC-0024 behavior on the bound Core', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-create-comp-'));
   try {
     const draft = makeLayerDraft({
@@ -498,9 +498,10 @@ test('kdna create --compression: none default parity, invalid value rejection, a
     assert.equal(rNone.json.compression, undefined);
     assert.equal(fs.readFileSync(defaultOut).equals(fs.readFileSync(noneOut)), true);
 
-    // 3. On bundled @aikdna/kdna-core@0.37.16 (no RFC-0024 writer), tier0 and tier1 MUST fail closed (never write uncompressed!)
-    const tier0Out = path.join(dir, 'tier0-should-not-exist.kdna');
-    const tier1Out = path.join(dir, 'tier1-should-not-exist.kdna');
+    // 3. The bound Core either writes RFC-0024 bytes or fails closed; it must never
+    // write an uncompressed file under a compression request.
+    const tier0Out = path.join(dir, 'tier0.kdna');
+    const tier1Out = path.join(dir, 'tier1.kdna');
     const rTier0 = await invoke(['create', '--draft', draftPath, '--output', tier0Out, '--compression', 'rfc0024-tier0', '--allow-create']);
     const rTier1 = await invoke(['create', '--draft', draftPath, '--output', tier1Out, '--compression', 'rfc0024-tier1', '--allow-create']);
 
@@ -515,6 +516,13 @@ test('kdna create --compression: none default parity, invalid value rejection, a
       assert.equal(rTier1.json.code, 'KDNA_COMPRESSION_UNSUPPORTED');
       assert.equal(rTier1.json.compression, 'rfc0024-tier1');
       assert.equal(fs.existsSync(tier1Out), false, 'must NOT write uncompressed output when rfc0024-tier1 is unsupported');
+    } else {
+      assert.equal(rTier0.code, 0, rTier0.text);
+      assert.equal(rTier0.json.compression, 'rfc0024-tier0');
+      assert.equal(verifyRfc0024Container(fs.readFileSync(tier0Out), 'rfc0024-tier0').ok, true);
+      assert.equal(rTier1.code, 0, rTier1.text);
+      assert.equal(rTier1.json.compression, 'rfc0024-tier1');
+      assert.equal(verifyRfc0024Container(fs.readFileSync(tier1Out), 'rfc0024-tier1').ok, true);
     }
 
     // 4. explain KDNA_COMPRESSION_UNSUPPORTED
@@ -581,11 +589,12 @@ test('kdna create --compression refuses protected containers by default (KDNA_CO
       '--compression', 'rfc0024-tier0', '--allow-create', '--allow-compressed-protected',
     ]);
     assert.notEqual(allowed.json?.code, 'KDNA_COMPRESSION_PROTECTED_CONTAINER', allowed.text);
-    assert.equal(fs.existsSync(allowedOut), false);
-    const coreVersion = require('@aikdna/kdna-core/package.json').version;
-    if (coreVersion === '0.37.16') {
-      assert.equal(allowed.code, 1, allowed.text);
-      assert.equal(allowed.json.code, 'KDNA_COMPRESSION_UNSUPPORTED');
+    if (allowed.code === 0) {
+      assert.equal(allowed.json.compression, 'rfc0024-tier0');
+      assert.equal(verifyRfc0024Container(fs.readFileSync(allowedOut), 'rfc0024-tier0').ok, true);
+    } else {
+      assert.equal(allowed.json.code, 'KDNA_COMPRESSION_UNSUPPORTED', allowed.text);
+      assert.equal(fs.existsSync(allowedOut), false);
     }
 
     // Unprotected containers keep their previous behavior: no protected rejection.
@@ -610,9 +619,11 @@ test('kdna create --compression refuses protected containers by default (KDNA_CO
       '--compression', 'rfc0024-tier0', '--allow-create',
     ]);
     assert.notEqual(publicTier0.json?.code, 'KDNA_COMPRESSION_PROTECTED_CONTAINER', publicTier0.text);
-    if (coreVersion === '0.37.16') {
-      assert.equal(publicTier0.code, 1, publicTier0.text);
-      assert.equal(publicTier0.json.code, 'KDNA_COMPRESSION_UNSUPPORTED');
+    if (publicTier0.code === 0) {
+      assert.equal(publicTier0.json.compression, 'rfc0024-tier0');
+      assert.equal(verifyRfc0024Container(fs.readFileSync(publicOut), 'rfc0024-tier0').ok, true);
+    } else {
+      assert.equal(publicTier0.json.code, 'KDNA_COMPRESSION_UNSUPPORTED', publicTier0.text);
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

@@ -4,7 +4,7 @@ The stable candidate is `@aikdna/kdna-cli@0.47.8`, Git tag `0.47.8`,
 repository `aikdna/kdna-cli` and npm dist-tag `latest`. Until `1.0` ABI
 stabilization, `@aikdna/kdna-core`, `@aikdna/kdna-read`, and `@aikdna/kdna-cli`
 use **3-package exact-pin atomic lockstep releases**; this channel binds exact
-Core `0.37.16` and Read `0.13.10` companion archives. The committed stable profile
+Core `0.37.17` and Read `0.13.11` companion archives. The committed stable profile
 selects their exact SHA256 identities. Version strings alone cannot substitute
 for those bytes. The committed binding's `route_contracts` digests name the
 exact contract bytes of the bound Core and move with it in the same commit as
@@ -20,7 +20,7 @@ The final release body must contain the exact source change notes followed by
 one `kdna-stable-release` JSON approval block. The approval binds the source
 commit/tree, DCO baseline, stable version, artifact and notes SHA256, and the
 exact companion archive SHA256/SRI/SHA1 identities. For this pair, record the
-matching `gitHead` observed for Core `0.37.16` and Read `0.13.10` after publication.
+matching `gitHead` observed for Core `0.37.17` and Read `0.13.11` after publication.
 The guard retains support for historical Read releases with an absent
 `gitHead`.
 

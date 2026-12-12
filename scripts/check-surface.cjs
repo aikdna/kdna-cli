@@ -7,7 +7,7 @@ const pkg = require('../package.json');
 const allow = require('../release-surface/npm-file-allowlist.json').files;
 assert.deepEqual([...pkg.files, 'package.json'].sort(), [...allow].sort());
 assert.notEqual(pkg.private, true, 'stable artifact path: package must not be private');
-assert.deepEqual(pkg.dependencies, {'@aikdna/kdna-core':'0.37.16','@aikdna/kdna-read':'0.13.10'});
+assert.deepEqual(pkg.dependencies, {'@aikdna/kdna-core':'0.37.17','@aikdna/kdna-read':'0.13.11'});
 assert.deepEqual(pkg.exports, {'.':'./src/public-cli.js','./draft':'./src/draft.js','./diff':'./src/diff.js','./lint-core':'./src/lint-core.js','./sidecars':'./src/sidecars.js','./package.json':'./package.json'});
 const sourceFiles = [];
 for (const entry of fs.readdirSync(path.join(root, 'src'), { withFileTypes: true })) {

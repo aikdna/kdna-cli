@@ -2,7 +2,7 @@
 
 ## 0.47.8
 
-- Binds Core `0.37.16` and Read `0.13.10` under the pre-`1.0` 3-package exact-pin atomic lockstep policy, staying on the `0.47.x` minor so the MCP runtime guard (`MIN_RUNTIME_VERSIONS.cli = "0.47.7"`, same-minor forward compatible) accepts it.
+- Binds Core `0.37.17` and Read `0.13.11` under the pre-`1.0` 3-package exact-pin atomic lockstep policy, staying on the `0.47.x` minor so the MCP runtime guard (`MIN_RUNTIME_VERSIONS.cli = "0.47.7"`, same-minor forward compatible) accepts it.
 - Ships the account-free `kdna pull` hub retrieval command, ordered multi-layer `kdna resolve` with hard-floor enforcement, deterministic `kdna test --suite` regression suites, and `kdna create --compression rfc0024-tier0|rfc0024-tier1` (default `none`), with the `docs/examples/kdna-ci.yml` template pinned to this release.
 - Refuses RFC-0024 Tier-0/Tier-1 compression for protected containers by default (`KDNA_COMPRESSION_PROTECTED_CONTAINER`): password-protected (`payload.kdnab`, `manifest.protection`/`manifest.encryption`) and `access: licensed` assets stay STORED so the shipped macOS Reader and iOS unlock paths (which reject `method !== 0`) can still read them. `--allow-compressed-protected` is an explicit opt-in for consumers that support compressed protected containers.
 - Marks `pull`, `resolve`, `test --suite`, and `--compression rfc0024-tier*` as requiring `@aikdna/kdna-cli >= 0.47.8` in the public README, and republishes the release coordinates (`stable-release-profile.json`, `stable-release-publisher.cjs`, `publish.yml`, `public-contract-binding.json`) at `0.47.8`.
