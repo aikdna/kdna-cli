@@ -66,6 +66,8 @@ Passwords are read only from `--password-env <var>`, `--password-prompt` (hidden
 | Pack a native `0.6.0` `.kdna` work | `create` | `--allow-create` (atomic no-replace save) |
 | Encrypt or decrypt payload locally with a password | `protect`, `unprotect` | `--password-env`, `--password-prompt`, `--password-file`, or `--password-fd` |
 | Inspect metadata, validate integrity, and lint closures | `inspect` (`--metadata`), `validate`, `lint` (`asset.kdna`) | Explicit file path (`--allow-read` on `lint` to disclose prose advisories; password source if protected) |
+| Run deterministic regression & brake-closure suite | `test` (`--suite <suite.json>`) | `--allow-read` (plus password source if protected) |
+| Pull verified public `.kdna` assets from a hub index | `pull` (`<owner/slug \| slug>`) | Account-free HTTPS (`--index-url` for custom/local hubs; verifies SHA-256 + Core admission) |
 | Read catalog, overview, selected judgments, or expansions | `read` | `--allow-read` (plus `--artifact-digest` when disambiguating bilingual editions, and password source if protected) |
 | Render a one-page author review sheet | `review` | `--allow-read` (plus password source if protected) |
 | Compare two `.kdna` versions | `diff` | Explicit file paths (shared `--password-*` or `--left-password-*` / `--right-password-*`) |
@@ -106,6 +108,11 @@ kdna read --assets work.zh-CN.kdna,work.en.kdna --artifact-digest 'sha256:<64-lo
 kdna read asset.kdna --session --allow-read
 kdna review asset.kdna --allow-read --format markdown --output review.md
 
+# Hub retrieval & deterministic CI regression testing
+kdna pull aikdna/code-review-system --lang en --dir ./assets
+kdna pull aikdna/kdna-whitepaper --version 2.1.2 --out ./whitepaper.kdna
+kdna test asset.kdna --suite tests/work.suite.json --allow-read --format human
+
 # Draft export, atomic draft patching, attribution/proposal sidecars, live activation & Source revision
 kdna attribution-check attribution.json --receipt read.json
 kdna proposal-pack --from-attribution attribution.json --receipt read.json --output proposal.json
@@ -134,6 +141,7 @@ select the slot on each side.
 - **Selective reading (`read` & `review`):** `catalog` lists judgment IDs without bodies; `exact_selection` returns the chosen judgments together with their mandatory supporting and qualifying context (`--judgment-id` may repeat or take a comma-separated list; `--compact` trims wrapper envelopes while keeping every safety boundary, conditional exception, reason, example, and relation intact; `--budget` defaults to `1000000` bytes on `catalog` / `exact_selection` and `4000000` bytes on `whole_asset`). `kdna review <asset.kdna> --allow-read [--format markdown|human|json] [--output <review.md>]` renders a complete one-page author review sheet (asset scope, shared declarations, every judgment, rule conditions, open-question markers, boundaries, conditional exceptions with trigger `when` and `replace_limit`/`waive`, misuse warnings, and related judgments) for human sign-off. `--format human` renders `inspect`, `validate`, `read`, `review`, `protect`, `unprotect`, and `diff` in clean plain text (using English method-role labels on English works and localized Chinese labels on Chinese works). See [`docs/consumption-runtime.md`](./docs/consumption-runtime.md).
 - **Local password protection (`protect`, `unprotect`):** `protect` encrypts `payload.kdnab` with a Container `0.6.0` offline AEAD envelope (`scrypt-sha256` / `argon2id` + `AES-256-KW` + `AES-256-GCM` per `kdna.envelope.aead`), noting explicitly that outer `kdna.json` manifest fields (`title`, `summary`, `creator`, `keywords`, `version`) remain unencrypted for file identification (`kdna inspect --metadata` reads only that outer manifest). Passphrases are read once per side from `--password-env <var>` (cross-platform), `--password-prompt` (hidden TTY with confirmation on `protect`; fails closed on non-TTY), `--password-file <path>`, or `--password-fd <fd>`, stripping one trailing newline and zeroing secret buffers on exit; `kdna diff` also supports `--left-password-*` and `--right-password-*` for rotated passphrases. `unprotect` decrypts a password-protected `0.6.0` container back into an unprotected `0.6.0` section container atomically. Wrong passwords fail with `PROTECTION_AUTHENTICATION_FAILED`; missing passwords fail with `KDNA_PASSWORD_REQUIRED`. Keep your unencrypted authoring draft or public `.kdna` (or run `kdna unprotect`) for future revisions.
 - **Safe saving & exit codes:** File saves never overwrite existing paths or symlinks—always choose a new filename for a revision. Exit codes: `0` on success/ready, `1` on validation/auth/save rejection, and `2` on invalid CLI arguments or retired commands.
+- **Account-free hub retrieval & PR CI governance (`pull`, `test`, `docs/examples/kdna-ci.yml`):** `kdna pull <owner/slug | slug>` fetches assets from `https://kdnahub.com/index.json` (or `--index-url` for enterprise private hubs and local tests) without any account, verifies exact SHA-256 and full `0.6.0` Core container admission on a temporary file before atomic placement, and fails closed on digest mismatches, insecure remote `http://` transport, or symlink destinations. `kdna test <asset.kdna> --suite <suite.json> --allow-read` runs deterministic, zero-LLM regression checks (`asset_id`, `min_version`, `artifact_digest`, `ir_digest`, `required_judgment_ids`, Step-2 `closure_assertions`, and `content_assertions`). See [`docs/examples/kdna-ci.yml`](./docs/examples/kdna-ci.yml) for a ready-to-use GitHub Actions PR workflow combining `kdna lint --closure`, `kdna diff --format human`, and `kdna test --suite`.
 
 ---
 

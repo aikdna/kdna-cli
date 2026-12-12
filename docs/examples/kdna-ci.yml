@@ -1,0 +1,61 @@
+# Example GitHub Actions workflow for PR CI governance on a .kdna judgment repository.
+# Copy to `.github/workflows/kdna-ci.yml` in your asset repository and adjust ASSET_PATH / SUITE_PATH.
+# Runs 100% offline with zero online account required (Node.js >= 22).
+
+name: KDNA Asset CI
+
+on:
+  pull_request:
+    paths:
+      - '**.kdna'
+      - '**.draft.json'
+      - 'tests/**'
+      - '.github/workflows/kdna-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ASSET_PATH: dist/work.kdna
+  SUITE_PATH: tests/work.suite.json
+  KDNA_CLI_PKG: '@aikdna/kdna-cli@0.47.7'
+
+jobs:
+  verify-kdna:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout PR head (with base history for diff)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install @aikdna/kdna-cli
+        run: npm install --global "${{ env.KDNA_CLI_PKG }}"
+
+      - name: Structural validation & closure lint
+        run: |
+          kdna validate "${{ env.ASSET_PATH }}" --system --format human
+          kdna lint "${{ env.ASSET_PATH }}" --closure --fail-on system --format human
+
+      - name: Semantic diff against PR base
+        if: github.event_name == 'pull_request'
+        run: |
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          if git cat-file -e "${BASE_SHA}:${{ env.ASSET_PATH }}" 2>/dev/null; then
+            mkdir -p .kdna-ci-tmp
+            git show "${BASE_SHA}:${{ env.ASSET_PATH }}" > .kdna-ci-tmp/base.kdna
+            kdna diff .kdna-ci-tmp/base.kdna "${{ env.ASSET_PATH }}" --format human
+            rm -rf .kdna-ci-tmp
+          else
+            echo "New asset on PR branch; no base revision to diff."
+          fi
+
+      - name: Deterministic regression & brake-closure suite
+        run: kdna test "${{ env.ASSET_PATH }}" --suite "${{ env.SUITE_PATH }}" --allow-read --format human
