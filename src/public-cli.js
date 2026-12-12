@@ -28,6 +28,7 @@ const {
 const {
   readSourceEdits, CHECKSUMS_ENTRY, classifySourceContainer, containerHasEntry,
   readZipEntryTable, recompressTier0Entries, verifyRfc0024Container,
+  inspectAuthoredProtection, inspectContainerProtection,
 } = require('./source-input.js');
 const { Readable, Writable } = require('node:stream');
 const binding = require('../public-contract-binding.json');
@@ -161,11 +162,12 @@ const COMMAND_HELP = {
     '  --staleness span locators (exit 0, zero synthetic diffs). Never quotes .kdna prose without --allow-read.',
   ],
   create: [
-    'kdna create --draft <draft.json> --output <new-asset.kdna> --allow-create [--compression none|rfc0024-tier0|rfc0024-tier1] [--format json|human] [--no-checksums]',
+    'kdna create --draft <draft.json> --output <new-asset.kdna> --allow-create [--compression none|rfc0024-tier0|rfc0024-tier1] [--allow-compressed-protected] [--format json|human] [--no-checksums]',
     '  Same as compile then create in one step, embedding checksums.json by default.',
-    'kdna create <authored.json> --output <new-asset.kdna> --allow-create [--compression none|rfc0024-tier0|rfc0024-tier1] [--format json|human] [--no-checksums]',
+    'kdna create <authored.json> --output <new-asset.kdna> --allow-create [--compression none|rfc0024-tier0|rfc0024-tier1] [--allow-compressed-protected] [--format json|human] [--no-checksums]',
     '  Input: {manifest,payload,members:[{name,type:"file",mode,bytes_base64}]}; never replaces a file.',
     '  --compression defaults to "none" (0.6.0 STORED); rfc0024-tier0/rfc0024-tier1 fail closed (KDNA_COMPRESSION_UNSUPPORTED) if the loaded Core lacks RFC-0024 writer support.',
+    '  Protected containers (payload.kdnab / manifest.encryption / manifest.protection / access: licensed) refuse RFC-0024 compression by default (KDNA_COMPRESSION_PROTECTED_CONTAINER) because the shipped macOS Reader and iOS unlock paths reject method != 0; --allow-compressed-protected is the explicit opt-in.',
   ],
   'export-draft': [
     'kdna export-draft <asset.kdna> --output <draft.json> (--allow-source | --allow-read) [--allow-lossy]',
@@ -488,6 +490,7 @@ function parse(argv) {
   ]);
   const booleanFlags = new Set([
     '--allow-create', '--allow-read', '--allow-source', '--allow-lossy', '--allow-same-version',
+    '--allow-compressed-protected',
     '--report-only', '--force',
     '--json', '--session',
     '--system', '--compact', '--example', '--verbose', '--metadata',
@@ -583,7 +586,7 @@ function parse(argv) {
     : command === 'compile' ? ['--output', '--format', '--no-wrap', '--json']
     : command === 'validate-input' ? ['--format', '--no-wrap', '--json']
     : command === 'lint' ? ['--closure', '--no-closure', '--staleness', '--as-of', '--stale-after-days', '--fail-on', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
-    : command === 'create' ? ['--output', '--allow-create', '--json', '--draft', '--compression', '--format', '--no-wrap', '--no-checksums']
+    : command === 'create' ? ['--output', '--allow-create', '--allow-compressed-protected', '--json', '--draft', '--compression', '--format', '--no-wrap', '--no-checksums']
     : command === 'export-draft' ? ['--output', '--allow-lossy', '--allow-source', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'draft-patch' ? ['--patch', '--output', '--format', '--no-wrap', '--json']
     : command === 'activate' ? ['--target', '--expect-a', '--archive-dir', '--restore', '--allow-same-version', '--format', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
@@ -1035,7 +1038,7 @@ function reconcileConclusionResults(sourcePayload, editedPayload) {
 // producer, then re-admits the result as a whole public asset before anything is
 // saved. Core's producer reads from a path, so the packed bytes pass through a
 // private temporary directory that is always removed.
-async function refreshContainerChecksums(packedBytes, assertActive, { compression = 'none' } = {}) {
+async function refreshContainerChecksums(packedBytes, assertActive, { compression = 'none', allowCompressedProtected = false } = {}) {
   const fs = require('node:fs');
   const os = require('node:os');
   const path = require('node:path');
@@ -1058,7 +1061,7 @@ async function refreshContainerChecksums(packedBytes, assertActive, { compressio
     let bytes = new Uint8Array(produced.bytes);
     let recompressed = false;
     if ((compression === 'rfc0024-tier0' || compression === 'rfc0024-tier1') && !verifyRfc0024Container(bytes, compression).ok) {
-      const candidate = recompressTier0Entries(bytes);
+      const candidate = recompressTier0Entries(bytes, { allowProtected: allowCompressedProtected });
       if (candidate) {
         bytes = candidate;
         recompressed = true;
@@ -1699,6 +1702,30 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       catch (error) { return unavailable('KDNA_AUTHORED_INPUT_INVALID', error?.diagnostic ?? null, { human: createHuman, commandName: 'create', noWrap }); }
     }
     const compression = options['--compression'] ?? 'none';
+    const allowCompressedProtected = options['--allow-compressed-protected'] === true;
+    const protectedCompressionRejection = (reasons, stage) => ({
+      status: 'rejected',
+      code: 'KDNA_COMPRESSION_PROTECTED_CONTAINER',
+      compression,
+      protected_reasons: reasons,
+      protected_stage: stage,
+      diagnostic: {
+        field: '--compression',
+        value: compression,
+        reason: 'protected_container_compression_refused',
+        protected_reasons: reasons,
+        hint: 'RFC-0024 Tier-0/Tier-1 compression is not supported by the shipped macOS Reader and iOS unlock paths for protected containers (they reject ZIP member method != 0). Use --compression none (default), or pass --allow-compressed-protected only when every consumer supports compressed protected containers.',
+      },
+      action_authorized: false,
+      creation_accepted: false,
+    });
+    if (compression !== 'none' && !allowCompressedProtected) {
+      const authoredProtection = inspectAuthoredProtection(input);
+      if (authoredProtection.protected) {
+        await emitCreate(protectedCompressionRejection(authoredProtection.reasons, 'authored_input'));
+        return 1;
+      }
+    }
     const { admitNativeCreationRequest, createNativeCreationAuthority, createSectionAssetNode } = getCreationNode();
     const request = admitNativeCreationRequest({ request_id: 'cli:' + randomUUID(), tuple: binding.tuple, operation: 'create_public_asset', timeout_ms: 60000 });
     if (request.status !== 'admitted_request') { await emitCreate(request); return 1; }
@@ -1742,6 +1769,13 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       await emitCreate({ ...produced, ...(guidance ? { guidance } : {}), ...(inputDiagnostics ? { input_diagnostics: inputDiagnostics } : {}) });
       return 1;
     }
+    if (compression !== 'none' && !allowCompressedProtected) {
+      const containerProtection = inspectContainerProtection(produced.bytes);
+      if (containerProtection.protected) {
+        await emitCreate(protectedCompressionRejection(containerProtection.reasons, 'produced_container'));
+        return 1;
+      }
+    }
     if (compression !== 'none') {
       const verified = verifyRfc0024Container(produced.bytes, compression);
       if (!verified.ok) {
@@ -1751,7 +1785,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     }
     let checksumsInfo = null;
     if (options['--no-checksums'] !== true) {
-      const refreshed = await refreshContainerChecksums(produced.bytes, assertActive, { compression });
+      const refreshed = await refreshContainerChecksums(produced.bytes, assertActive, { compression, allowCompressedProtected });
       assertActive();
       if (refreshed.status !== 'produced') {
         await emitCreate({ status: 'rejected', code: 'KDNA_SOURCE_CHECKSUMS_REFRESH_FAILED', stage: refreshed.stage, core: refreshed.core ?? null, action_authorized: false, creation_accepted: false });

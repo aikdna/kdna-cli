@@ -1,6 +1,6 @@
-# KDNA CLI Operation Permissions & Offline Password Protection (`0.47.7`)
+# KDNA CLI Operation Permissions & Offline Password Protection (`0.47.8`)
 
-`@aikdna/kdna-cli@0.47.7` uses explicit per-invocation local operation flags and offline AEAD password protection (`scrypt-sha256` / `argon2id` + `AES-256-KW` + `AES-256-GCM`, container `0.6.0`). All operations run locally and permanently require no online account.
+`@aikdna/kdna-cli@0.47.8` uses explicit per-invocation local operation flags and offline AEAD password protection (`scrypt-sha256` / `argon2id` + `AES-256-KW` + `AES-256-GCM`, container `0.6.0`). All operations run locally and permanently require no online account.
 
 ## 1. Per-Invocation Operation Flags
 
@@ -48,5 +48,9 @@ kdna read my-work.protected.kdna --mode catalog --allow-read --password-env KDNA
 kdna unprotect my-work.protected.kdna --output my-work.restored.kdna --password-env KDNA_PASS
 unset KDNA_PASS
 ```
+
+## 4. Compression and Protected Containers
+
+`kdna create --compression` accepts `none` (default, `0.6.0` STORED), `rfc0024-tier0`, or `rfc0024-tier1` (`>= 0.47.8`). RFC-0024 compression is refused for password-protected containers (`payload.kdnab`, `manifest.protection`, `manifest.encryption`) and for `access: licensed` containers with `KDNA_COMPRESSION_PROTECTED_CONTAINER`. The shipped macOS Reader unlock parser and the iOS reader currently require every ZIP member to use method `0`, so compressing `kdna.json`, `checksums.json`, `signature.kdsig`, or `attachments/*` inside a protected container would make the asset unreadable on those clients. `--allow-compressed-protected` bypasses this guard only for consumers that explicitly support compressed protected containers; it does not change the asset's password, signature, or license terms.
 
 See [SECURITY.md](../SECURITY.md), [public-contract-binding.json](../public-contract-binding.json), and [docs/authoring-field-reference.md](./authoring-field-reference.md).

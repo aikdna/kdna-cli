@@ -165,11 +165,69 @@ function isTier0EligibleEntry(name) {
   return name !== 'mimetype' && name !== 'payload.kdnab' && !name.startsWith('sections/');
 }
 
+// Protected containers are read by consumers whose unlock path expects every
+// ZIP member to be STORED (method 0). The shipped macOS Reader
+// (`unlock-envelope-core.mjs`) and the iOS reader refuse any other method, so
+// RFC-0024 outer-entry DEFLATE must never be applied to these containers by
+// default. Detection is deliberately about declared protection, not whether the
+// bytes happen to look encrypted: a licensed container can legitimately carry a
+// plaintext manifest.
+const PROTECTED_PAYLOAD_ENTRY = 'payload.kdnab';
+function manifestProtectionReasons(manifest) {
+  const reasons = [];
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return reasons;
+  if (manifest.access === 'licensed') reasons.push('manifest_access_licensed');
+  if (manifest.protection && typeof manifest.protection === 'object') reasons.push('manifest_protection');
+  if (manifest.encryption && typeof manifest.encryption === 'object') reasons.push('manifest_encryption');
+  if (manifest.entitlement && typeof manifest.entitlement === 'object') reasons.push('manifest_entitlement');
+  if (manifest.payload && typeof manifest.payload === 'object' && manifest.payload.encrypted === true) {
+    reasons.push('payload_encrypted');
+  }
+  return reasons;
+}
+
+function inspectAuthoredProtection(input) {
+  const reasons = manifestProtectionReasons(input?.manifest);
+  return { protected: reasons.length > 0, reasons };
+}
+
+// Decodes only the outer manifest, never every entry, so detection does not
+// inflate attachment or section payloads just to answer this question.
+function containerProtectionReasons(container) {
+  const reasons = [];
+  if (container.entries.some(e => e.name === PROTECTED_PAYLOAD_ENTRY)) reasons.push('payload_kdnab_entry');
+  const manifestEntry = container.entries.find(e => e.name === 'kdna.json');
+  if (manifestEntry) {
+    const decoded = decodeEntryData(manifestEntry.method, manifestEntry.data, manifestEntry.usize);
+    if (decoded) {
+      try {
+        reasons.push(...manifestProtectionReasons(JSON.parse(decoded.toString('utf8'))));
+      } catch {
+        // Invalid manifest JSON is rejected by verifyRfc0024Container.
+      }
+    }
+  }
+  return reasons;
+}
+
+// Returns `readable: false` for a container this module cannot inspect; the
+// RFC-0024 verifier still fails closed on those bytes, so this helper never
+// turns an unreadable container into an accepted one.
+function inspectContainerProtection(bytes) {
+  const container = readRewritableContainer(bytes);
+  if (!container) return { protected: false, reasons: [], readable: false };
+  const reasons = containerProtectionReasons(container);
+  return { protected: reasons.length > 0, reasons, readable: true };
+}
+
 // Re-encodes eligible non-section STORED entries using RFC-0024 Tier-0 raw DEFLATE
 // when shrinkable under the decompression ratio bound, copying all other entries verbatim.
-function recompressTier0Entries(bytes) {
+// Protected containers are refused unless the caller explicitly opts in: their
+// consumers currently require method 0 for every member.
+function recompressTier0Entries(bytes, options = {}) {
   const container = readRewritableContainer(bytes);
   if (!container) return null;
+  if (options.allowProtected !== true && containerProtectionReasons(container).length > 0) return null;
   const locals = [];
   const centrals = [];
   let offset = 0;
@@ -333,6 +391,8 @@ module.exports = {
   readRewritableContainer,
   readZipEntryTable,
   recompressTier0Entries,
+  inspectAuthoredProtection,
+  inspectContainerProtection,
   withoutEntry,
   classifySourceContainer,
   containerHasEntry,

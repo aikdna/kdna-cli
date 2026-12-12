@@ -704,6 +704,12 @@ const ERROR_CODES = Object.freeze({
     summary: 'The installed `@aikdna/kdna-core` writer does not support the requested `--compression` profile.',
     next: 'Use `--compression none` (default `0.6.0` STORED) or upgrade `@aikdna/kdna-core` to a release supporting RFC-0024 compression.',
   },
+  KDNA_COMPRESSION_PROTECTED_CONTAINER: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'RFC-0024 compression was requested for a password-protected or `access: licensed` container, which the shipped Reader unlock paths cannot read when ZIP entries use method 8.',
+    next: 'Use `--compression none` (default) for protected containers, or pass `--allow-compressed-protected` only when every consumer supports compressed protected containers.',
+  },
   KDNA_CLI_UNAVAILABLE: {
     category: 'cli',
     exit_code: 1,
