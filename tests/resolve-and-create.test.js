@@ -14,8 +14,12 @@ const {
   containerHasEntry,
   recompressTier0Entries,
   readRewritableContainer,
+  readZipEntryTable,
+  inspectAuthoredProtection,
+  inspectContainerProtection,
   withoutEntry,
 } = require('../src/source-input.js');
+const { compileDraft } = require('../src/draft.js');
 const { resolveLayers, diffNormalizedJudgment } = require('../src/resolve.js');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -517,6 +521,161 @@ test('kdna create --compression: none default parity, invalid value rejection, a
     const explainComp = await invoke(['explain', 'KDNA_COMPRESSION_UNSUPPORTED']);
     assert.equal(explainComp.code, 0);
     assert.equal(explainComp.json.exit_code, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('kdna create --compression refuses protected containers by default (KDNA_COMPRESSION_PROTECTED_CONTAINER)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-create-protected-'));
+  try {
+    const baseDraft = makeLayerDraft({
+      id: 'protected-compression',
+      title: 'Protected Compression Test',
+      judgments: Array.from({ length: 3 }, (_, i) => ({
+        id: `j:prot-${i}`,
+        focus: `Protected compression judgment ${i}`,
+        statement: `Protected compression judgment ${i} checks that licensed containers stay STORED by default.`,
+        applies_when: `Protected container case ${i}.`,
+        boundaries: [`Stop when protected case ${i} fails admission.`],
+        method: { term: 'observation', summary: `Observed protected case ${i}.` },
+      })),
+    });
+    const licensed = compileDraft(baseDraft);
+    licensed.manifest.access = 'licensed';
+    assert.deepEqual(inspectAuthoredProtection(licensed), {
+      protected: true,
+      reasons: ['manifest_access_licensed'],
+    });
+    const licensedPath = path.join(dir, 'licensed.json');
+    fs.writeFileSync(licensedPath, JSON.stringify(licensed));
+
+    const outTier0 = path.join(dir, 'protected-tier0.kdna');
+    const refusedTier0 = await invoke([
+      'create', licensedPath, '--output', outTier0,
+      '--compression', 'rfc0024-tier0', '--allow-create',
+    ]);
+    assert.equal(refusedTier0.code, 1, refusedTier0.text);
+    assert.equal(refusedTier0.json.code, 'KDNA_COMPRESSION_PROTECTED_CONTAINER');
+    assert.equal(refusedTier0.json.compression, 'rfc0024-tier0');
+    assert.equal(refusedTier0.json.protected_stage, 'authored_input');
+    assert.deepEqual(refusedTier0.json.protected_reasons, ['manifest_access_licensed']);
+    assert.equal(fs.existsSync(outTier0), false, 'protected Tier-0 rejection must not write any file');
+
+    const outTier1 = path.join(dir, 'protected-tier1.kdna');
+    const refusedTier1 = await invoke([
+      'create', licensedPath, '--output', outTier1,
+      '--compression', 'rfc0024-tier1', '--allow-create',
+    ]);
+    assert.equal(refusedTier1.code, 1, refusedTier1.text);
+    assert.equal(refusedTier1.json.code, 'KDNA_COMPRESSION_PROTECTED_CONTAINER');
+    assert.equal(fs.existsSync(outTier1), false);
+
+    // The explicit opt-in bypasses only the protected-container guard. The
+    // bundled Core still refuses to create a licensed public container, so the
+    // failure moves to the compression capability gate rather than staying
+    // KDNA_COMPRESSION_PROTECTED_CONTAINER.
+    const allowedOut = path.join(dir, 'protected-allowed.kdna');
+    const allowed = await invoke([
+      'create', licensedPath, '--output', allowedOut,
+      '--compression', 'rfc0024-tier0', '--allow-create', '--allow-compressed-protected',
+    ]);
+    assert.notEqual(allowed.json?.code, 'KDNA_COMPRESSION_PROTECTED_CONTAINER', allowed.text);
+    assert.equal(fs.existsSync(allowedOut), false);
+    const coreVersion = require('@aikdna/kdna-core/package.json').version;
+    if (coreVersion === '0.37.16') {
+      assert.equal(allowed.code, 1, allowed.text);
+      assert.equal(allowed.json.code, 'KDNA_COMPRESSION_UNSUPPORTED');
+    }
+
+    // Unprotected containers keep their previous behavior: no protected rejection.
+    const publicDraft = makeLayerDraft({
+      id: 'public-compression',
+      title: 'Public Compression Test',
+      judgments: [{
+        id: 'j:public-1',
+        focus: 'Public compression judgment',
+        statement: 'Public compression judgment checks the unprotected behavior stays unchanged.',
+        applies_when: 'Public container case.',
+        boundaries: ['Stop when public admission fails.'],
+        method: { term: 'observation', summary: 'Observed public case.' },
+      }],
+    });
+    assert.deepEqual(inspectAuthoredProtection(compileDraft(publicDraft)), { protected: false, reasons: [] });
+    const publicDraftPath = path.join(dir, 'public.draft.json');
+    fs.writeFileSync(publicDraftPath, JSON.stringify(publicDraft));
+    const publicOut = path.join(dir, 'public-tier0.kdna');
+    const publicTier0 = await invoke([
+      'create', '--draft', publicDraftPath, '--output', publicOut,
+      '--compression', 'rfc0024-tier0', '--allow-create',
+    ]);
+    assert.notEqual(publicTier0.json?.code, 'KDNA_COMPRESSION_PROTECTED_CONTAINER', publicTier0.text);
+    if (coreVersion === '0.37.16') {
+      assert.equal(publicTier0.code, 1, publicTier0.text);
+      assert.equal(publicTier0.json.code, 'KDNA_COMPRESSION_UNSUPPORTED');
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('inspectContainerProtection detects a real protected container and Tier-0 recompression refuses it by default', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-protected-detect-'));
+  try {
+    const draft = makeLayerDraft({
+      id: 'protected-detect',
+      title: 'Protected Detection Test',
+      judgments: [{
+        id: 'j:detect-1',
+        focus: 'Protected container detection',
+        statement: 'Protected container detection verifies Tier-0 recompression refuses method 8 by default.',
+        applies_when: 'Detection case.',
+        boundaries: ['Stop when detection fails.'],
+        method: { term: 'observation', summary: 'Observed detection case.' },
+      }],
+    });
+    const draftPath = path.join(dir, 'detect.draft.json');
+    const publicPath = path.join(dir, 'public.kdna');
+    fs.writeFileSync(draftPath, JSON.stringify(draft));
+    const created = await invoke(['create', '--draft', draftPath, '--output', publicPath, '--allow-create', '--no-checksums']);
+    assert.equal(created.code, 0, created.text);
+    const publicBytes = fs.readFileSync(publicPath);
+    const publicDetection = inspectContainerProtection(publicBytes);
+    assert.equal(publicDetection.protected, false);
+    assert.equal(publicDetection.readable, true);
+    assert.deepEqual(publicDetection.reasons, []);
+
+    process.env.KDNA_PROTECTED_DETECT_PW = 'protected-detect-passphrase';
+    let protectedRes;
+    try {
+      protectedRes = await invoke([
+        'protect', publicPath, '--output', path.join(dir, 'protected.kdna'),
+        '--password-env', 'KDNA_PROTECTED_DETECT_PW',
+      ]);
+    } finally {
+      delete process.env.KDNA_PROTECTED_DETECT_PW;
+    }
+    assert.equal(protectedRes.code, 0, protectedRes.text);
+    const protectedBytes = fs.readFileSync(path.join(dir, 'protected.kdna'));
+    const detection = inspectContainerProtection(protectedBytes);
+    assert.equal(detection.protected, true);
+    assert.equal(detection.readable, true);
+    assert.ok(detection.reasons.includes('payload_kdnab_entry'), detection.reasons.join(','));
+    assert.ok(detection.reasons.includes('manifest_access_licensed'), detection.reasons.join(','));
+
+    // Default: the Tier-0 recompressor refuses protected bytes outright.
+    assert.equal(recompressTier0Entries(protectedBytes), null);
+    // Explicit opt-in: eligible outer entries are compressed, protected ones are not.
+    const forced = recompressTier0Entries(protectedBytes, { allowProtected: true });
+    assert.ok(forced);
+    const table = readZipEntryTable(forced);
+    assert.equal(table.get('kdna.json').method, 8);
+    assert.equal(table.get('payload.kdnab').method, 0);
+    for (const name of table.keys()) {
+      if (name.startsWith('sections/')) assert.equal(table.get(name).method, 0, `${name} must stay STORED`);
+    }
+    // Public containers keep compressing without the opt-in.
+    assert.ok(recompressTier0Entries(publicBytes));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
