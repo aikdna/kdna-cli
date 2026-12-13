@@ -140,8 +140,16 @@ function checkBlockedIpv6(rawHost) {
   return null;
 }
 
+function trimTrailingDots(value) {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 46 /* '.' */) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
 function stripHostnameBrackets(rawHostname) {
-  const stripped = String(rawHostname || '').trim().toLowerCase().replace(/\.+$/, '');
+  const stripped = trimTrailingDots(String(rawHostname || '').trim().toLowerCase());
   return stripped.startsWith('[') && stripped.endsWith(']') ? stripped.slice(1, -1) : stripped;
 }
 
@@ -149,7 +157,7 @@ function classifyRemoteHost(rawHostname) {
   if (typeof rawHostname !== 'string' || rawHostname.length === 0) {
     return { blocked: true, reason: 'invalid_hostname' };
   }
-  const stripped = rawHostname.trim().toLowerCase().replace(/\.+$/, '');
+  const stripped = trimTrailingDots(rawHostname.trim().toLowerCase());
   const unbracketed = stripHostnameBrackets(rawHostname);
   if (!unbracketed || /[\s%\u0000-\u001f\u007f]/.test(unbracketed)) {
     return { blocked: true, reason: 'invalid_hostname' };
