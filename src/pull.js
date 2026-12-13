@@ -1,5 +1,7 @@
 'use strict';
+const dns = require('node:dns');
 const fs = require('node:fs');
+const https = require('node:https');
 const net = require('node:net');
 const path = require('node:path');
 const { URL, fileURLToPath } = require('node:url');
@@ -138,12 +140,17 @@ function checkBlockedIpv6(rawHost) {
   return null;
 }
 
+function stripHostnameBrackets(rawHostname) {
+  const stripped = String(rawHostname || '').trim().toLowerCase().replace(/\.+$/, '');
+  return stripped.startsWith('[') && stripped.endsWith(']') ? stripped.slice(1, -1) : stripped;
+}
+
 function classifyRemoteHost(rawHostname) {
   if (typeof rawHostname !== 'string' || rawHostname.length === 0) {
     return { blocked: true, reason: 'invalid_hostname' };
   }
   const stripped = rawHostname.trim().toLowerCase().replace(/\.+$/, '');
-  const unbracketed = stripped.startsWith('[') && stripped.endsWith(']') ? stripped.slice(1, -1) : stripped;
+  const unbracketed = stripHostnameBrackets(rawHostname);
   if (!unbracketed || /[\s%\u0000-\u001f\u007f]/.test(unbracketed)) {
     return { blocked: true, reason: 'invalid_hostname' };
   }
@@ -168,6 +175,207 @@ function classifyRemoteHost(rawHostname) {
     return { blocked: true, reason: 'blocked_obfuscated_ip' };
   }
   return { blocked: false, host: unbracketed };
+}
+
+function classifyResolvedIpAddress(rawAddress) {
+  if (typeof rawAddress !== 'string' || rawAddress.trim() === '') {
+    return { blocked: true, reason: 'invalid_resolved_ip' };
+  }
+  const cleaned = stripHostnameBrackets(rawAddress);
+  if (!cleaned || cleaned.includes('%')) {
+    return { blocked: true, reason: 'blocked_link_local_zone_ip' };
+  }
+  const family = net.isIP(cleaned);
+  if (family === 4) {
+    const octets = cleaned.split('.').map(n => Number.parseInt(n, 10));
+    const reason = checkBlockedIpv4Octets(octets);
+    return reason
+      ? { blocked: true, reason, family: 4, address: cleaned }
+      : { blocked: false, family: 4, address: cleaned };
+  }
+  if (family === 6) {
+    const reason = checkBlockedIpv6(cleaned);
+    return reason
+      ? { blocked: true, reason, family: 6, address: cleaned }
+      : { blocked: false, family: 6, address: cleaned };
+  }
+  return { blocked: true, reason: 'invalid_resolved_ip' };
+}
+
+function isLoopbackResolvedIp(addrCheck) {
+  return Boolean(
+    addrCheck &&
+    addrCheck.blocked &&
+    (addrCheck.reason === 'blocked_loopback_ip' || addrCheck.reason === 'blocked_loopback_ipv6'),
+  );
+}
+
+const defaultDnsLookup = (hostname, opts) => dns.promises.lookup(hostname, opts);
+
+async function resolveAndValidateRemoteAddresses(urlString, dnsLookupImpl) {
+  const parsed = new URL(urlString);
+  const unbracketed = stripHostnameBrackets(parsed.hostname);
+  const literalFamily = net.isIP(unbracketed);
+  if (literalFamily !== 0) {
+    const ipCheck = classifyResolvedIpAddress(unbracketed);
+    if (parsed.protocol === 'http:') {
+      if (!isLoopbackResolvedIp(ipCheck)) {
+        throw Object.assign(new Error(`Refused non-loopback HTTP address "${unbracketed}" (${ipCheck.reason}).`), {
+          pullCode: 'KDNA_PULL_INSECURE_TRANSPORT',
+          url: urlString,
+          detail: { reason: ipCheck.reason, address: unbracketed },
+        });
+      }
+      return [{ address: ipCheck.address, family: ipCheck.family }];
+    }
+    if (ipCheck.blocked) {
+      throw Object.assign(new Error(`Refused HTTPS address "${unbracketed}" (${ipCheck.reason}).`), {
+        pullCode: 'KDNA_PULL_INSECURE_TRANSPORT',
+        url: urlString,
+        detail: { reason: ipCheck.reason, address: unbracketed },
+      });
+    }
+    return [{ address: ipCheck.address, family: ipCheck.family }];
+  }
+
+  if (typeof dnsLookupImpl !== 'function') {
+    return null;
+  }
+
+  let rawRecords;
+  try {
+    rawRecords = await dnsLookupImpl(unbracketed, { all: true, verbatim: true });
+  } catch (err) {
+    throw Object.assign(new Error(`DNS lookup failed for "${unbracketed}": ${err?.message || 'lookup_error'}`), {
+      pullCode: 'KDNA_PULL_FETCH_FAILED',
+      url: urlString,
+      detail: { reason: 'dns_lookup_failed' },
+    });
+  }
+
+  const records = Array.isArray(rawRecords)
+    ? rawRecords
+    : (rawRecords && typeof rawRecords === 'object' ? [rawRecords] : []);
+  if (records.length === 0) {
+    throw Object.assign(new Error(`DNS lookup returned no addresses for "${unbracketed}".`), {
+      pullCode: 'KDNA_PULL_FETCH_FAILED',
+      url: urlString,
+      detail: { reason: 'dns_lookup_empty' },
+    });
+  }
+
+  const validated = [];
+  for (const record of records) {
+    const rawAddr = record && typeof record === 'object' ? record.address : record;
+    const addrCheck = classifyResolvedIpAddress(rawAddr);
+    if (parsed.protocol === 'http:') {
+      if (!isLoopbackResolvedIp(addrCheck)) {
+        throw Object.assign(
+          new Error(`Refused HTTP loopback host "${unbracketed}" resolving to non-loopback address "${String(rawAddr ?? '')}" (${addrCheck.reason}).`),
+          {
+            pullCode: 'KDNA_PULL_INSECURE_TRANSPORT',
+            url: urlString,
+            detail: { reason: 'blocked_dns_resolved_ip', blocked_reason: addrCheck.reason, address: addrCheck.address ?? null },
+          },
+        );
+      }
+      validated.push({ address: addrCheck.address, family: addrCheck.family });
+      continue;
+    }
+    if (addrCheck.blocked) {
+      throw Object.assign(
+        new Error(`Refused HTTPS host "${unbracketed}": DNS resolved to blocked address "${String(rawAddr ?? '')}" (${addrCheck.reason}).`),
+        {
+          pullCode: 'KDNA_PULL_INSECURE_TRANSPORT',
+          url: urlString,
+          detail: { reason: 'blocked_dns_resolved_ip', blocked_reason: addrCheck.reason, address: addrCheck.address ?? null },
+        },
+      );
+    }
+    validated.push({ address: addrCheck.address, family: addrCheck.family });
+  }
+
+  return validated;
+}
+
+function createPinnedLookup(validatedAddresses) {
+  return (hostname, options, callback) => {
+    let opts = options;
+    let cb = callback;
+    if (typeof opts === 'function') {
+      cb = opts;
+      opts = {};
+    }
+    const requestedFamily = opts && (opts.family === 4 || opts.family === 6) ? opts.family : 0;
+    const candidates = requestedFamily
+      ? validatedAddresses.filter(entry => entry.family === requestedFamily)
+      : validatedAddresses;
+    if (candidates.length === 0) {
+      const err = new Error(`No pre-validated IPv${requestedFamily} address available for ${hostname}`);
+      err.code = 'ENOTFOUND';
+      cb(err);
+      return;
+    }
+    if (opts && opts.all) {
+      cb(null, candidates.map(entry => ({ address: entry.address, family: entry.family })));
+      return;
+    }
+    cb(null, candidates[0].address, candidates[0].family);
+  };
+}
+
+function fetchHttpsWithPinnedAddresses(urlString, validatedAddresses, { signal, headers, requestImpl = https.request }) {
+  const parsed = new URL(urlString);
+  const unbracketed = stripHostnameBrackets(parsed.hostname);
+  const pinnedLookup = createPinnedLookup(validatedAddresses);
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const reqOpts = {
+      method: 'GET',
+      lookup: pinnedLookup,
+      signal,
+      headers,
+    };
+    if (net.isIP(unbracketed) === 0) {
+      reqOpts.servername = unbracketed;
+    }
+    const req = requestImpl(parsed, reqOpts, (res) => {
+      if (settled) return;
+      settled = true;
+      const status = res.statusCode || 0;
+      resolve({
+        status,
+        ok: status >= 200 && status < 300,
+        headers: {
+          get(name) {
+            const val = res.headers?.[String(name).toLowerCase()];
+            if (Array.isArray(val)) return val.join(', ');
+            return val === undefined || val === null ? null : String(val);
+          },
+        },
+        body: Object.assign(res, {
+          cancel: async () => {
+            try { res.destroy(); } catch { /* ignore */ }
+          },
+        }),
+        async arrayBuffer() {
+          const chunks = [];
+          for await (const chunk of res) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          }
+          const buf = Buffer.concat(chunks);
+          return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+        },
+      });
+    });
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+    req.end();
+  });
 }
 
 function rejectPull(code, detail = {}) {
@@ -329,7 +537,16 @@ function validatePullTransportUrl(rawLocation, {
   };
 }
 
-async function fetchUrlResponseWithRedirects(startUrl, transportOpts, fetchImpl, assertActive) {
+async function fetchUrlResponseWithRedirects(
+  startUrl,
+  transportOpts,
+  fetchImpl,
+  assertActive,
+  { dnsLookupImpl = null, httpsRequestImpl = https.request } = {},
+) {
+  const effectiveDnsLookup = typeof dnsLookupImpl === 'function'
+    ? dnsLookupImpl
+    : (fetchImpl === globalThis.fetch ? defaultDnsLookup : null);
   let currentUrl = startUrl;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     assertActive();
@@ -340,20 +557,35 @@ async function fetchUrlResponseWithRedirects(startUrl, transportOpts, fetchImpl,
         detail: check,
       });
     }
+    const resolvedAddresses = await resolveAndValidateRemoteAddresses(check.url, effectiveDnsLookup);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const requestHeaders = {
+      accept: 'application/json, application/octet-stream;q=0.9, */*;q=0.8',
+      'user-agent': 'kdna-cli',
+    };
     let response;
     try {
-      response = await fetchImpl(check.url, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers: {
-          accept: 'application/json, application/octet-stream;q=0.9, */*;q=0.8',
-          'user-agent': 'kdna-cli',
-        },
-      });
+      const usePinnedHttps = check.url.startsWith('https://')
+        && Array.isArray(resolvedAddresses)
+        && resolvedAddresses.length > 0
+        && (fetchImpl === globalThis.fetch || typeof httpsRequestImpl === 'function' && httpsRequestImpl !== https.request);
+      if (usePinnedHttps) {
+        response = await fetchHttpsWithPinnedAddresses(check.url, resolvedAddresses, {
+          signal: controller.signal,
+          headers: requestHeaders,
+          requestImpl: httpsRequestImpl,
+        });
+      } else {
+        response = await fetchImpl(check.url, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: requestHeaders,
+        });
+      }
     } catch (err) {
+      if (err?.pullCode) throw err;
       throw Object.assign(new Error(err?.message || 'network_error'), {
         pullCode: 'KDNA_PULL_FETCH_FAILED',
         url: check.url,
@@ -854,6 +1086,8 @@ async function pullAsset({
   dirOption = undefined,
   force = false,
   fetchImpl = globalThis.fetch,
+  dnsLookupImpl = null,
+  httpsRequestImpl = https.request,
   assertActive = () => {},
 } = {}) {
   const target = parsePullTarget(targetSpec);
@@ -913,12 +1147,14 @@ async function pullAsset({
         { allowLocalTestSources: allowLocalTestSources && !isRemoteHttpsIndex, enforceDefaultHostAllowlist },
         fetchImpl,
         assertActive,
+        { dnsLookupImpl, httpsRequestImpl },
       );
       indexBytes = await readBoundedResponseBuffer(response, INDEX_LIMIT, assertActive);
     } catch (err) {
       assertActive();
       return rejectPull(err?.pullCode || 'KDNA_PULL_INDEX_FAILED', {
         index_url: effectiveIndexUrl,
+        ...(err?.detail?.reason ? { reason: err.detail.reason } : {}),
         ...(err?.httpStatus ? { http_status: err.httpStatus } : {}),
         message: `Failed to fetch hub index from "${effectiveIndexUrl}": ${err?.message || 'error'}.`,
       });
@@ -1007,7 +1243,13 @@ async function pullAsset({
           continue;
         }
         try {
-          const { response, finalUrl } = await fetchUrlResponseWithRedirects(candidateCheck.url, artifactTransportOpts, fetchImpl, assertActive);
+          const { response, finalUrl } = await fetchUrlResponseWithRedirects(
+            candidateCheck.url,
+            artifactTransportOpts,
+            fetchImpl,
+            assertActive,
+            { dnsLookupImpl, httpsRequestImpl },
+          );
           downloadResult = await streamResponseToTempFile(response, tmpPath, ASSET_LIMIT, assertActive);
           usedUrl = finalUrl;
           lastFetchError = null;
@@ -1018,6 +1260,7 @@ async function pullAsset({
           if (err?.pullCode === 'KDNA_PULL_INSECURE_TRANSPORT') {
             return rejectPull('KDNA_PULL_INSECURE_TRANSPORT', {
               url: candidateUrls[i],
+              ...(err?.detail?.reason ? { reason: err.detail.reason } : {}),
               message: err.message,
             });
           }
@@ -1185,6 +1428,9 @@ module.exports = {
   DEFAULT_HUB_ALLOWED_HOSTS,
   parsePullTarget,
   validatePullTransportUrl,
+  classifyResolvedIpAddress,
+  resolveAndValidateRemoteAddresses,
+  createPinnedLookup,
   resolveHubAsset,
   pullAsset,
 };
