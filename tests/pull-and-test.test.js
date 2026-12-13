@@ -10,7 +10,14 @@ const { createHash } = require('node:crypto');
 const { Readable, Writable } = require('node:stream');
 
 const { run } = require('../src/public-cli.js');
-const { parsePullTarget, validatePullTransportUrl, pullAsset } = require('../src/pull.js');
+const {
+  parsePullTarget,
+  validatePullTransportUrl,
+  classifyResolvedIpAddress,
+  resolveAndValidateRemoteAddresses,
+  createPinnedLookup,
+  pullAsset,
+} = require('../src/pull.js');
 const { buildJudgmentCorpusMap } = require('../src/test-suite.js');
 
 async function invoke(argv, { input = '' } = {}) {
@@ -999,6 +1006,227 @@ test('kdna pull: SSRF host/IP/redirect blocking, default non-overwrite vs --forc
     assert.deepEqual(fetchedUrls, ['https://custom-hub.example/index.json'], 'must never fetch http://127.0.0.1 after HTTPS index 302');
   } finally {
     if (srv) await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('kdna pull: DNS resolution blocks private/loopback/metadata/rebind IPs before fetch and pins validated IP at connect time', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-pull-dns-'));
+  try {
+    // 1. Direct resolved-IP classifier checks
+    for (const blockedIp of [
+      '127.0.0.1',
+      '10.0.0.1',
+      '172.16.0.5',
+      '192.168.1.10',
+      '169.254.169.254',
+      '100.64.0.1',
+      '0.0.0.0',
+      '224.0.0.1',
+      '::1',
+      '::',
+      'fc00::1',
+      'fe80::1',
+      'fe80::1%lo0',
+      'ff02::1',
+      '::ffff:127.0.0.1',
+      '::ffff:169.254.169.254',
+      '::ffff:0:10.0.0.1',
+      '2002:7f00:0001::1',
+      '64:ff9b::169.254.169.254',
+    ]) {
+      assert.equal(classifyResolvedIpAddress(blockedIp).blocked, true, `must block resolved IP ${blockedIp}`);
+    }
+    assert.equal(classifyResolvedIpAddress('93.184.216.34').blocked, false);
+    assert.equal(classifyResolvedIpAddress('2606:4700:4700::1111').blocked, false);
+
+    // 2. resolveAndValidateRemoteAddresses blocks multi-record partial private DNS and poisoned http://localhost
+    await assert.rejects(
+      () => resolveAndValidateRemoteAddresses('https://rebind.example/a.kdna', async () => [
+        { address: '93.184.216.34', family: 4 },
+        { address: '10.0.0.5', family: 4 },
+      ]),
+      (err) => err?.pullCode === 'KDNA_PULL_INSECURE_TRANSPORT' && err?.detail?.reason === 'blocked_dns_resolved_ip',
+    );
+    await assert.rejects(
+      () => resolveAndValidateRemoteAddresses('http://localhost:8080/index.json', async () => [
+        { address: '169.254.169.254', family: 4 },
+      ]),
+      (err) => err?.pullCode === 'KDNA_PULL_INSECURE_TRANSPORT' && err?.detail?.reason === 'blocked_dns_resolved_ip',
+    );
+    const okLocal = await resolveAndValidateRemoteAddresses('http://localhost:8080/index.json', async () => [
+      { address: '127.0.0.1', family: 4 },
+      { address: '::1', family: 6 },
+    ]);
+    assert.equal(okLocal.length, 2);
+
+    // 3. Pinned lookup supports both Node autoSelectFamily {all:true} and single-family callbacks
+    const pinnedLookup = createPinnedLookup([{ address: '93.184.216.34', family: 4 }]);
+    await new Promise((resolve, reject) => {
+      pinnedLookup('cdn.example', { all: true }, (err, list) => {
+        if (err) return reject(err);
+        assert.deepEqual(list, [{ address: '93.184.216.34', family: 4 }]);
+        resolve();
+      });
+    });
+    await new Promise((resolve) => {
+      pinnedLookup('cdn.example', { family: 6 }, (err) => {
+        assert.equal(err?.code, 'ENOTFOUND');
+        resolve();
+      });
+    });
+
+    // 4. End-to-end pullAsset: index DNS rebind rejected before fetch
+    let indexFetchCalled = false;
+    const indexRebind = await pullAsset({
+      targetSpec: 'aikdna/demo',
+      indexUrl: 'https://evil-index.example/index.json',
+      dirOption: dir,
+      dnsLookupImpl: async () => [{ address: '169.254.169.254', family: 4 }],
+      fetchImpl: async () => {
+        indexFetchCalled = true;
+        throw new Error('must not be called');
+      },
+    });
+    assert.equal(indexRebind.status, 'rejected');
+    assert.equal(indexRebind.code, 'KDNA_PULL_INSECURE_TRANSPORT');
+    assert.equal(indexRebind.reason, 'blocked_dns_resolved_ip');
+    assert.equal(indexFetchCalled, false);
+
+    // Build a valid container fixture for artifact/redirect/pinning checks
+    const draftPath = path.join(dir, 'dns-work.draft.json');
+    const sourceKdna = path.join(dir, 'dns-work.kdna');
+    fs.writeFileSync(draftPath, JSON.stringify(makeRichDraft({ slug: 'dns-work', version: '1.0.2' }), null, 2));
+    assert.equal((await invoke(['create', '--draft', draftPath, '--output', sourceKdna, '--allow-create'])).code, 0);
+    const validBytes = fs.readFileSync(sourceKdna);
+    const validSha = sha256Hex(validBytes);
+
+    const makeDnsIndex = (artifactUrl, fallbackUrl = undefined) => JSON.stringify({
+      schema: 'kdna.hub.index/1',
+      assets: [{
+        owner: 'aikdna',
+        slug: 'dns-work',
+        asset_id: 'asset:dns-work',
+        version: '1.0.2',
+        editions: [{
+          lang: 'en',
+          filename: 'dns-work-1.0.2.kdna',
+          url: artifactUrl,
+          ...(fallbackUrl ? { github_fallback_url: fallbackUrl } : {}),
+          sha256: validSha,
+          size_bytes: validBytes.length,
+        }],
+      }],
+    });
+
+    // 5. Artifact hostname resolving to RFC-1918 IP is blocked before fetch
+    const requestedUrls = [];
+    const artifactRebind = await pullAsset({
+      targetSpec: 'aikdna/dns-work',
+      indexUrl: 'https://good-hub.example/index.json',
+      dirOption: dir,
+      dnsLookupImpl: async (host) => {
+        if (host === 'good-hub.example') return [{ address: '93.184.216.34', family: 4 }];
+        if (host === 'rebind-artifact.example') return [{ address: '10.0.0.1', family: 4 }];
+        throw new Error(`unexpected host ${host}`);
+      },
+      fetchImpl: async (url) => {
+        requestedUrls.push(url);
+        return {
+          status: 200,
+          ok: true,
+          headers: { get: () => null },
+          body: Readable.from([Buffer.from(makeDnsIndex('https://rebind-artifact.example/dns-work.kdna'))]),
+        };
+      },
+    });
+    assert.equal(artifactRebind.status, 'rejected');
+    assert.equal(artifactRebind.code, 'KDNA_PULL_INSECURE_TRANSPORT');
+    assert.equal(artifactRebind.reason, 'blocked_dns_resolved_ip');
+    assert.deepEqual(requestedUrls, ['https://good-hub.example/index.json']);
+
+    // 6. Redirect hop to hostname resolving to loopback ::1 is blocked before hop fetch
+    const hopUrls = [];
+    const redirectRebind = await pullAsset({
+      targetSpec: 'aikdna/dns-work',
+      indexUrl: 'https://good-hub.example/index.json',
+      dirOption: dir,
+      dnsLookupImpl: async (host) => {
+        if (host === 'good-hub.example' || host === 'cdn-hop1.example') return [{ address: '93.184.216.34', family: 4 }];
+        if (host === 'rebind-hop2.example') return [{ address: '::1', family: 6 }];
+        throw new Error(`unexpected host ${host}`);
+      },
+      fetchImpl: async (url) => {
+        hopUrls.push(url);
+        if (url === 'https://good-hub.example/index.json') {
+          return {
+            status: 200,
+            ok: true,
+            headers: { get: () => null },
+            body: Readable.from([Buffer.from(makeDnsIndex('https://cdn-hop1.example/a.kdna'))]),
+          };
+        }
+        return {
+          status: 302,
+          ok: false,
+          headers: { get: (k) => (k.toLowerCase() === 'location' ? 'https://rebind-hop2.example/evil.kdna' : null) },
+          body: { cancel: async () => {} },
+        };
+      },
+    });
+    assert.equal(redirectRebind.status, 'rejected');
+    assert.equal(redirectRebind.code, 'KDNA_PULL_INSECURE_TRANSPORT');
+    assert.equal(redirectRebind.reason, 'blocked_dns_resolved_ip');
+    assert.deepEqual(hopUrls, ['https://good-hub.example/index.json', 'https://cdn-hop1.example/a.kdna']);
+
+    // 7. Zero-TOCTOU HTTPS connect pinning: DNS is queried ONCE per host and httpsRequestImpl receives pinned IP
+    const dnsCounts = new Map();
+    const observedReqCalls = [];
+    const outPinned = path.join(dir, 'pinned-out');
+    fs.mkdirSync(outPinned);
+    const pinnedPull = await pullAsset({
+      targetSpec: 'aikdna/dns-work',
+      indexUrl: 'https://good-hub.example/index.json',
+      dirOption: outPinned,
+      dnsLookupImpl: async (host) => {
+        const next = (dnsCounts.get(host) || 0) + 1;
+        dnsCounts.set(host, next);
+        // Simulate attacker DNS server flipping to 127.0.0.1 if queried a second time
+        if (next > 1) return [{ address: '127.0.0.1', family: 4 }];
+        return [{ address: '93.184.216.34', family: 4 }];
+      },
+      httpsRequestImpl: (parsedUrl, reqOpts, onRes) => {
+        const { EventEmitter } = require('node:events');
+        const req = new EventEmitter();
+        req.end = () => {
+          reqOpts.lookup(parsedUrl.hostname, { all: true }, (lookupErr, addrs) => {
+            if (lookupErr) return req.emit('error', lookupErr);
+            observedReqCalls.push({
+              host: parsedUrl.hostname,
+              servername: reqOpts.servername,
+              addrs,
+            });
+            const bodyPayload = parsedUrl.hostname === 'good-hub.example'
+              ? Buffer.from(makeDnsIndex('https://good-cdn.example/dns-work.kdna'))
+              : validBytes;
+            const res = Readable.from([bodyPayload]);
+            res.statusCode = 200;
+            res.headers = { 'content-length': String(bodyPayload.length) };
+            onRes(res);
+          });
+        };
+        return req;
+      },
+    });
+    assert.equal(pinnedPull.status, 'pulled', JSON.stringify(pinnedPull));
+    assert.equal(dnsCounts.get('good-hub.example'), 1);
+    assert.equal(dnsCounts.get('good-cdn.example'), 1);
+    assert.deepEqual(observedReqCalls, [
+      { host: 'good-hub.example', servername: 'good-hub.example', addrs: [{ address: '93.184.216.34', family: 4 }] },
+      { host: 'good-cdn.example', servername: 'good-cdn.example', addrs: [{ address: '93.184.216.34', family: 4 }] },
+    ]);
+    assert.equal(sha256Hex(path.join(outPinned, 'dns-work-1.0.2.kdna')), validSha);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
