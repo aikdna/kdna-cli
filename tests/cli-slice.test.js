@@ -81,8 +81,8 @@ test('exact package/source record retains the public tuple and same Core module 
     "sha256": "e11ba6ccc88055afe3936726d843f37d84c938082b7a2e9474715b120dfe875f"
   }
 ]);
- assert.equal(binding.accepted_core.tar_sha256,'5aef6e2760415abb27c9269d3004890544638d1ab3d5626936fcabc69d5d9e98');
- assert.equal(binding.accepted_read.tar_sha256,'6f94bd7d6cf29ca4f454abb6639996e3ae88c8f1bc225ea6d591607f39b8e7e7');
+ assert.equal(binding.accepted_core.tar_sha256,'f6e93b3ce71e5ded6a829ecb4badf2f29e7bc0e4bd724cc2dc60b884c3219c32');
+ assert.equal(binding.accepted_read.tar_sha256,'5ee855ddc5874a857091d2f0751b5f63326a0259135bace5f066b575a752ea9c');
  const readLocal=createRequire(local.resolve('@aikdna/kdna-read/retained-sections-node'));
  assert.equal(local.resolve('@aikdna/kdna-core/retained-sections-node'),readLocal.resolve('@aikdna/kdna-core/retained-sections-node'));
  assert.deepEqual(Object.keys(local('@aikdna/kdna-cli')),['run']);assert.equal(pkg.types,undefined);
