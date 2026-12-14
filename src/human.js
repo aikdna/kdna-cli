@@ -6,6 +6,7 @@
 const { englishAliasFor, chineseLabelFor } = require('./draft.js');
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const WIDTH = 100;
+const REALITY_PRECEDENCE_HEADER = 'Live codebase, verified tests, and observed reality take precedence over stale factual premises in this file; keep explicit human values, boundaries, and conflict brakes intact.';
 
 function isEastAsianWide(cp) {
   return (cp >= 0x1100 && cp <= 0x115f)
@@ -295,6 +296,12 @@ const ERROR_CODES = Object.freeze({
     exit_code: 2,
     summary: 'The --lang passed to `kdna init` is not supported.',
     next: 'Use --lang en or --lang zh.',
+  },
+  KDNA_INVALID_INIT_TEMPLATE: {
+    category: 'authoring',
+    exit_code: 2,
+    summary: 'The --template passed to `kdna init` is not supported.',
+    next: 'Use --template single or --template graph.',
   },
   KDNA_OUTPUT_EXISTS: {
     category: 'io',
@@ -746,6 +753,96 @@ const ERROR_CODES = Object.freeze({
     summary: 'Another layer explicitly overrides, qualifies, supersedes, or declares an explicit conflict against a judgment in a `--hard-floor` layer (enforced regardless of `--layer` order). Lexical stance heuristics alone never trigger this code.',
     next: 'Remove or reconcile the conflicting judgment or edge in the non-hard-floor layer, or pass `--report-only` to inspect without failing closed.',
   },
+  KDNA_LOCK_INVALID_SCHEMA: {
+    category: 'resolution',
+    exit_code: 2,
+    summary: '`kdna.lock` declares an unsupported schema version or mixes incompatible `1.0.0` / `1.1.0` (`layers` vs `assets`) fields.',
+    next: 'Use omitted/"kdna.lock/1.0.0" (flat/assets[] only) or "kdna.lock/1.1.0" with either layers[] or assets[], never both.',
+  },
+  KDNA_LOCK_DUPLICATE_ROLE: {
+    category: 'resolution',
+    exit_code: 2,
+    summary: '`kdna.lock` declares the same layer `role` more than once inside `layers[]`.',
+    next: 'Assign a unique `role` name to every entry in `layers[]`.',
+  },
+  KDNA_LOCK_PATH_TRAVERSAL: {
+    category: 'security',
+    exit_code: 2,
+    summary: '`kdna.lock` contains a `..` traversal segment, control character, or overlong path.',
+    next: 'Replace traversal segments with clean canonical relative or absolute paths inside the intended workspace.',
+  },
+  KDNA_LOCK_SYMLINK_REFUSED: {
+    category: 'security',
+    exit_code: 2,
+    summary: '`kdna resolve --lock` refused a symbolic link or TOCTOU-changed file on `kdna.lock` or a referenced layer file.',
+    next: 'Point `kdna.lock` only to regular `.kdna` files without symbolic links.',
+  },
+  KDNA_LOCK_MISSING_DIGEST: {
+    category: 'security',
+    exit_code: 2,
+    summary: '`kdna resolve --lock --strict` found a lock entry omitting `artifact_digest`.',
+    next: 'Pin an exact lowercase `sha256:<64-hex>` `artifact_digest` for every locked layer.',
+  },
+  KDNA_LOCK_DIGEST_MISMATCH: {
+    category: 'security',
+    exit_code: 2,
+    summary: 'A locked `.kdna` layer file failed SHA-256 `artifact_digest` or `ir_digest` verification against `kdna.lock`.',
+    next: 'Inspect the modified `.kdna` file with `kdna inspect` and update `kdna.lock` only after explicit human review.',
+  },
+  KDNA_LOCK_ASSET_MISMATCH: {
+    category: 'resolution',
+    exit_code: 2,
+    summary: 'A locked `.kdna` layer file admitted a different `asset_id` or `asset_version` than declared in `kdna.lock`.',
+    next: 'Verify the target `.kdna` file matches the `asset_id` and `asset_version` recorded in `kdna.lock`.',
+  },
+  KDNA_LOCK_INVALID: {
+    category: 'resolution',
+    exit_code: 2,
+    summary: '`kdna.lock` could not be read or failed JSON/field validation.',
+    next: 'Fix the reported `kdna.lock` structure and re-run `kdna resolve --lock`.',
+  },
+  KDNA_LOCK_EMPTY: {
+    category: 'resolution',
+    exit_code: 2,
+    summary: '`kdna.lock` declares zero locked layers or assets.',
+    next: 'Declare at least one entry in `layers[]` or `assets[]`.',
+  },
+  KDNA_LOCK_TOO_LARGE: {
+    category: 'security',
+    exit_code: 2,
+    summary: '`kdna.lock` exceeded 1 MiB or a locked layer exceeded 64 MiB.',
+    next: 'Keep `kdna.lock` <= 1 MiB and each locked `.kdna` layer <= 64 MiB.',
+  },
+  KDNA_LOCK_TOO_MANY_ASSETS: {
+    category: 'resolution',
+    exit_code: 2,
+    summary: '`kdna.lock` declares more than the maximum 16 layers/assets.',
+    next: 'Keep the lock entry count within 1..16.',
+  },
+  KDNA_IN_PLACE_SYMLINK_REFUSED: {
+    category: 'security',
+    exit_code: 1,
+    summary: '`kdna draft-patch --in-place` refused to overwrite a symbolic link or a path beneath a symlink directory.',
+    next: 'Target a real regular `.json` draft file directly without symbolic links.',
+  },
+  KDNA_GIT_NOT_A_REPO: {
+    category: 'cli',
+    exit_code: 1,
+    summary: '`kdna git-setup` could not find a local Git repository in the target directory.',
+    next: 'Run `kdna git-setup` inside a Git repository, pass `--dir <repo>`, or pass `--global` explicitly to configure user-global Git diff settings.',
+  },
+  KDNA_GIT_SETUP_SYMLINK_REFUSED: {
+    category: 'security',
+    exit_code: 1,
+    summary: '`kdna git-setup` refused to modify a symlink `.gitattributes` file.',
+    next: 'Replace `.gitattributes` with a regular file or pass `--no-gitattributes`.',
+  },
+  KDNA_GIT_SETUP_FAILED: {
+    category: 'cli',
+    exit_code: 1,
+    summary: '`kdna git-setup` failed while running `git config` or updating `.gitattributes`.',
+    next: 'Ensure `git` is installed and the repository `.git/config` is writable.',
+  },
   KDNA_COMPRESSION_UNSUPPORTED: {
     category: 'authoring',
     exit_code: 1,
@@ -784,6 +881,9 @@ const CONFLICT_REASON_NEXT_STEPS = Object.freeze({
   cannot_combine_positional_file_and_restore: 'Pass either a positional <candidate.kdna> or --restore <archived.kdna>, not both.',
   incoming_equals_target: 'Candidate/restore path and --target path must name two distinct files.',
   session_owns_stdin: 'Use --password-env, --password-file, or --password-fd with --session.',
+  cannot_combine_lock_and_layer: 'Pass either `--lock <kdna.lock>` or `--layer <role>:<path.kdna>`, not both.',
+  cannot_combine_in_place_and_output: 'Pass either `--in-place` or `--output <next.json>`, not both.',
+  cannot_combine_global_and_dir: 'Pass either `--global` or `--dir <repo>`, not both.',
 });
 
 const CODE_NEXT_STEPS = Object.freeze(
@@ -1772,6 +1872,7 @@ function renderMultiCatalog(result, options = {}) {
   const wrapOpts = options?.noWrap ? { noWrap: true } : {};
   const assets = Array.isArray(result.assets) ? result.assets : [];
   const out = [`Read: ${result.status ?? 'ready'} (multi-asset catalog, ${assets.length} asset${assets.length === 1 ? '' : 's'})`];
+  out.push(wrap(REALITY_PRECEDENCE_HEADER, '', WIDTH, wrapOpts));
   for (let i = 0; i < assets.length; i++) {
     const item = assets[i];
     out.push('');
@@ -1814,6 +1915,7 @@ function renderOverview(result, options = {}) {
   const label = assetLine(result.asset, { judgmentCount: counts.judgments ?? (Array.isArray(result.catalog) ? result.catalog.length : undefined) });
   if (label) out.push('Asset: ' + label);
   if (result.request_id) out.push('Request: ' + result.request_id);
+  if (options?.includeRealityHeader !== false) out.push(wrap(REALITY_PRECEDENCE_HEADER, '', WIDTH, wrapOpts));
   if (isObject(result.trust)) {
     const parts = Object.entries(result.trust).map(([k, v]) => `${k}=${v}`);
     if (parts.length) out.push(wrap('Trust: ' + parts.join(', '), '', WIDTH, wrapOpts));
@@ -1892,14 +1994,16 @@ function renderOverview(result, options = {}) {
 }
 
 function renderMultiOverview(result, options = {}) {
+  const wrapOpts = options?.noWrap ? { noWrap: true } : {};
   const assets = Array.isArray(result.assets) ? result.assets : [];
   const out = [`Read: ${result.status ?? 'ready'} (multi-asset overview, ${assets.length} asset${assets.length === 1 ? '' : 's'})`];
+  out.push(wrap(REALITY_PRECEDENCE_HEADER, '', WIDTH, wrapOpts));
   for (let i = 0; i < assets.length; i++) {
     const item = assets[i];
     out.push('');
     if (item.overview) {
       out.push(`[${i + 1}] ${item.file ?? item.asset?.asset_id ?? '?'}`);
-      out.push(renderOverview(item, options).trimEnd().split('\n').map(l => '  ' + l).join('\n'));
+      out.push(renderOverview(item, { ...options, includeRealityHeader: false }).trimEnd().split('\n').map(l => '  ' + l).join('\n'));
     } else {
       out.push(`[${i + 1}] ${item.file ?? '?'}: ${item.status ?? 'rejected'}${item.code ? ' ' + item.code : ''}`);
     }
@@ -1947,6 +2051,9 @@ function renderRead(result, options = {}) {
   if (n.request_id) out.push('Request: ' + n.request_id);
   const code = codeOf(result);
   const failed = !['ready', 'catalog_only', 'accepted', 'complete'].includes(n.status);
+  if (!failed && !code) {
+    out.push(wrap(REALITY_PRECEDENCE_HEADER, '', WIDTH, wrapOpts));
+  }
   const readNextStep = failed
     ? (typeof result?.next === 'string' ? result.next : nextStep(code, 'read', result?.diagnostic))
     : null;
@@ -3005,11 +3112,37 @@ function renderDraftPatch(result, options = {}) {
   const changed = Array.isArray(result.changed_judgment_ids) ? result.changed_judgment_ids : [];
   const downstream = Array.isArray(result.affected_by_change?.direct_downstream) ? result.affected_by_change.direct_downstream : [];
   const propTag = result.applied_proposal_id ? `, proposal=${result.applied_proposal_id}` : '';
+  const inPlaceTag = result.in_place ? ', in-place' : '';
+  const linTag = result.auto_lineage_added
+    ? `, auto_lineage=${result.auto_lineage_added.source_asset_id}@${result.auto_lineage_added.source_version}`
+    : '';
   const lines = [
-    `Patched kdna.draft/1 (${pluralJudgments(result.judgment_count ?? 0)}, changed=${changed.length}, downstream_affected=${downstream.length}${propTag}) -> ${result.output?.file ?? '?'}`,
+    `Patched kdna.draft/1 (${pluralJudgments(result.judgment_count ?? 0)}, changed=${changed.length}, downstream_affected=${downstream.length}${propTag}${inPlaceTag}${linTag}) -> ${result.output?.file ?? '?'}`,
   ];
   for (const d of downstream) {
     lines.push(`  - downstream ${d.judgment_id} via ${(d.via ?? []).map(v => v.kind).join(', ')}`);
+  }
+  return lines.join('\n');
+}
+
+function renderGitSetup(result, options = {}) {
+  if (!isObject(result) || (result.status !== 'configured' && result.status !== 'dry_run')) {
+    return renderRejection('git-setup', result, options).trimEnd();
+  }
+  const wrapOpts = { noWrap: options?.noWrap === true };
+  const prefix = result.status === 'dry_run' ? 'KDNA Git Setup [DRY RUN]' : 'KDNA Git Setup [CONFIGURED]';
+  const lines = [
+    `${prefix} — scope=${result.scope ?? 'local'}${result.repo_root ? ` (${result.repo_root})` : ''}`,
+  ];
+  if (isObject(result.git_config)) {
+    for (const [k, v] of Object.entries(result.git_config)) {
+      lines.push(wrap(`  git config --${result.scope ?? 'local'} ${k} = ${v}`, '', WIDTH, wrapOpts));
+    }
+  }
+  if (isObject(result.gitattributes)) {
+    const ga = result.gitattributes;
+    const state = ga.skipped ? 'skipped' : (ga.updated ? 'updated' : 'already configured');
+    lines.push(wrap(`  .gitattributes (${state})${ga.file ? `: ${ga.file}` : ''}`, '', WIDTH, wrapOpts));
   }
   return lines.join('\n');
 }
@@ -3213,9 +3346,11 @@ function renderProposalPackHuman(result, options) { return safe(r => renderPropo
 function renderPullHuman(result, options) { return safe(r => renderPull(r, options), result, 'pull'); }
 function renderTestHuman(result, options) { return safe(r => renderTest(r, options), result, 'test'); }
 function renderResolveHuman(result, options) { return safe(r => renderResolve(r, options), result, 'resolve'); }
+function renderGitSetupHuman(result, options) { return safe(r => renderGitSetup(r, options), result, 'git-setup'); }
 
 module.exports = {
   wrap,
+  REALITY_PRECEDENCE_HEADER,
   ERROR_CODES,
   CODE_NEXT_STEPS,
   pluralJudgments,
@@ -3242,6 +3377,7 @@ module.exports = {
   renderPullHuman,
   renderTestHuman,
   renderResolveHuman,
+  renderGitSetupHuman,
   compactReadResult,
   buildReviewDocument,
   renderReviewMarkdown,

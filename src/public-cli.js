@@ -1,10 +1,11 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const { randomUUID, createHash } = require('node:crypto');
-const { parseJsonBytes, readAuthoredInput, readAssetBytes, readBoundedFile, saveNewAsset, isValidPathString } = require('./authored-input.js');
+const { parseJsonBytes, readAuthoredInput, readAssetBytes, readBoundedFile, saveNewAsset, saveInPlaceAtomic, checkDirectoryChainNoSymlinks, isValidPathString } = require('./authored-input.js');
 const {
-  FORMAT: DRAFT_FORMAT, INIT_MODES, INIT_LANGS, DUPLICATE_ROLE_FIX_HINT,
+  FORMAT: DRAFT_FORMAT, INIT_MODES, INIT_TEMPLATES, INIT_LANGS, DUPLICATE_ROLE_FIX_HINT,
   inspectMethodComponents, checkVersionPairAlignment, scaffoldDraft, compileDraft,
   computeAdvisories, validateInput, validateWithCore, exportDraftFromSource, applyDraftPatch,
 } = require('./draft.js');
@@ -22,7 +23,7 @@ const {
   renderCompileHuman, renderDoctorHuman, renderExplainHuman, renderLintHuman,
   renderExportDraftHuman, renderDraftPatchHuman, renderActivateHuman,
   renderAttributionCheckHuman, renderProposalCheckHuman, renderProposalPackHuman,
-  renderPullHuman, renderTestHuman, renderResolveHuman,
+  renderPullHuman, renderTestHuman, renderResolveHuman, renderGitSetupHuman,
   compactReadResult, buildReviewDocument,
   renderReviewHuman, ERROR_CODES, pluralJudgments, extractReadingSections, summarizeDeferredFromIndex,
 } = require('./human.js');
@@ -130,7 +131,7 @@ function authoringGuidance(input,rejected){
 const commands = new Set([
   'init', 'compile', 'validate-input', 'lint', 'create', 'export-draft', 'draft-patch',
   'activate', 'attribution-check', 'proposal-check', 'proposal-pack',
-  'pull', 'test', 'resolve',
+  'pull', 'test', 'resolve', 'git-setup',
   'protect', 'unprotect', 'diff', 'review', 'source-open', 'source-pack', 'convert',
   'inspect', 'validate', 'read', 'doctor', 'explain', 'plan', 'load',
 ]);
@@ -138,9 +139,11 @@ const RAW_PROJECTED_CEILING = 32_000_000;
 const independentStates = () => ({ writer: 'not_evaluated', confirmation: 'not_evaluated', read_permission: 'not_evaluated', action_authorization: 'not_evaluated' });
 const COMMAND_HELP = {
   init: [
-    'kdna init [--mode minimal|interview|works|research] [--lang en|zh] [--example] [--output <draft.json>]',
+    'kdna init [--mode minimal|interview|works|research] [--template single|graph] [--lang en|zh] [--example] [--output <draft.json>]',
     '  Scaffolds a 0.6.0 draft (kdna.draft/1) with canonical ASCII role keys (--lang en default; --lang zh',
-    '  emits Chinese prompt text); --example emits a filled, ready-to-compile starter draft.',
+    '  emits Chinese prompt text); --template graph emits a multi-judgment conflict-braked starter graph',
+    '  with boundaries, conditional exceptions, sections[], worldview/value_order, and elimination roles;',
+    '  --example emits a filled, ready-to-compile starter draft.',
   ],
   compile: [
     'kdna compile <draft.json> [--output <authored.json>] [--format json|human] [--no-wrap]',
@@ -180,9 +183,12 @@ const COMMAND_HELP = {
     '  (KDNA_EXPORT_DRAFT_LOSSY) if unrepresentable 0.6.0 full-IR features exist unless --allow-lossy is set.',
   ],
   'draft-patch': [
-    'kdna draft-patch <draft.json> --patch <patch-or-proposal.json> --output <next.draft.json> [--format json|human] [--no-wrap]',
+    'kdna draft-patch <draft.json> --patch <patch-or-proposal.json> (--output <next.draft.json> | --in-place)',
+    '  [--auto-lineage] [--format json|human] [--no-wrap]',
     '  Applies atomic judgment add/update/withdraw/remove operations (from kdna.draft-patch/1 or a validated',
     '  kdna.proposal/1.0.0 envelope) and revision history to a kdna.draft/1 file while preserving asset_uid/created_at.',
+    '  --auto-lineage appends {source_asset_id, source_version, relationship:"revised_from"} when version changes',
+    '  and patch.asset.lineage is omitted; --in-place atomically replaces <draft.json> (refusing symlinks).',
     '  Fails closed on active relationship, section, or value_order collisions unless explicit disposition is supplied.',
   ],
   activate: [
@@ -257,9 +263,11 @@ const COMMAND_HELP = {
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  [--left-password-env <var> | --left-password-prompt | --left-password-fd <fd> | --left-password-file <path>]',
     '  [--right-password-env <var> | --right-password-prompt | --right-password-fd <fd> | --right-password-file <path>]',
+    'kdna diff --git-external-diff <path> <old-file> <old-hex> <old-mode> <new-file> <new-hex> <new-mode>',
     '  Compares two assets: identity, digests, judgments added/removed/changed, conditions,',
     '  relations and downstream affected judgments. --format human suppresses internal IR edge',
     '  and ID wiring noise by default; pass --verbose (or --format json) for complete details.',
+    '  --git-external-diff adapts Git’s 7-argument diff.<driver>.command protocol directly.',
     '  Shared --password-* serves every protected side; use --left-password-* / --right-password-* for rotated passphrases.',
     '  Use --slot-index <0-15> with a shared password, or --left-slot-index and --right-slot-index with side-specific passwords.',
   ],
@@ -367,15 +375,23 @@ const COMMAND_HELP = {
     '  closure_assertions (must_include / must_not_include / relationship_types), and content_assertions.',
   ],
   resolve: [
-    'kdna resolve --layer <role>:<path.kdna> [--layer <role>:<path.kdna> ...] --allow-read',
+    'kdna resolve (--layer <role>:<path.kdna> [...] | --lock <kdna.lock> [--strict]) --allow-read',
     '  [--hard-floor <role> ...] [--judgment-id <id[,id...]>] [--report-only] [--format json|human] [--no-wrap] [--json]',
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
     '  Deterministic offline multi-asset layer resolution (layers ordered highest priority first; explicit file paths only).',
+    '  --lock <path> loads kdna.lock/1.0.0 or kdna.lock/1.1.0 (mutually exclusive with --layer; O_NOFOLLOW & traversal checked).',
+    '  CLI --hard-floor is strictly additive and never weakens hard_floor:true locked in kdna.lock.',
     '  Merges effective judgment catalog with overridden_by provenance, enforces order-independent --hard-floor protection',
     '  against explicit same-ID overrides, cross-layer conflict/qualify edges, and superseded_by edges',
     '  (exit 2 KDNA_HARD_FLOOR_CONFLICT unless --report-only), and emits effective judgments + mandatory brake closure.',
     '  Natural-language topic/stance tension checks are advisory lexical heuristics; when a hard floor is involved they',
     '  surface as non-blocking HARD_FLOOR_ADVISORY diagnostics and never fail closed on their own.',
+  ],
+  'git-setup': [
+    'kdna git-setup [--dir <repo>] [--global] [--no-gitattributes] [--dry-run] [--format json|human] [--no-wrap] [--json]',
+    '  Configures a local Git semantic diff driver for .kdna containers (diff.kdna.textconv, diff.kdna.cachetextconv,',
+    '  and diff.kdna.command) plus idempotent *.kdna binary diff=kdna in .gitattributes.',
+    '  Never mutates global ~/.gitconfig unless --global is passed explicitly.',
   ],
   plan: ['plan/load are unavailable until public Plan admission and execution exist.'],
   load: ['plan/load are unavailable until public Plan admission and execution exist.'],
@@ -395,6 +411,7 @@ const help = [
   ...COMMAND_HELP.pull,
   ...COMMAND_HELP.test,
   ...COMMAND_HELP.resolve,
+  ...COMMAND_HELP['git-setup'],
   ...COMMAND_HELP['source-open'],
   ...COMMAND_HELP['source-pack'],
   ...COMMAND_HELP.convert,
@@ -476,12 +493,12 @@ function parse(argv) {
   }
   const options = Object.create(null);
   const valued = new Set([
-    '--mode', '--lang', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--budget',
+    '--mode', '--template', '--lang', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--budget',
     '--budget-strategy', '--max-inline-brake-hops', '--expand-target', '--artifact-digest',
     '--output', '--expected-a', '--expect-a', '--target', '--archive-dir', '--restore',
     '--receipt', '--from-attribution',
     '--index-url', '--version', '--out', '--dir', '--suite',
-    '--layer', '--hard-floor', '--compression',
+    '--layer', '--lock', '--hard-floor', '--compression',
     '--edits', '--patch', '--view', '--view-accept', '--draft',
     '--as-of', '--stale-after-days', '--fail-on',
     '--password-fd', '--password-file', '--password-env',
@@ -493,7 +510,9 @@ function parse(argv) {
   const booleanFlags = new Set([
     '--allow-create', '--allow-read', '--allow-source', '--allow-lossy', '--allow-same-version',
     '--allow-compressed-protected',
-    '--report-only', '--force',
+    '--report-only', '--force', '--strict',
+    '--auto-lineage', '--in-place',
+    '--global', '--no-gitattributes', '--dry-run', '--git-external-diff',
     '--json', '--session',
     '--system', '--compact', '--example', '--verbose', '--metadata',
     '--closure', '--no-closure', '--staleness', '--trace-check',
@@ -501,6 +520,8 @@ function parse(argv) {
     '--password-prompt', '--left-password-prompt', '--right-password-prompt',
   ]);
   const arrayValued = new Set(['--layer', '--hard-floor']);
+  const gitExtDiffRequested = command === 'diff' && rest.includes('--git-external-diff');
+  const gitExtPositionals = [];
   let file, second;
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
@@ -528,6 +549,8 @@ function parse(argv) {
       const eqKey = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
       const typoHint = Object.hasOwn(UNKNOWN_FLAG_HINTS, eqKey) ? UNKNOWN_FLAG_HINTS[eqKey] : null;
       return badArg(arg, undefined, 'unknown_flag', typoHint ? `${typoHint} Run \`kdna ${command} --help\`.` : `Flag "${arg}" is not recognized. Run \`kdna ${command} --help\`.`);
+    } else if (gitExtDiffRequested) {
+      gitExtPositionals.push(arg);
     } else if (file !== undefined && !(command === 'diff' && second === undefined)) {
       return badArg(null, arg, 'unexpected_positional_argument', `Command "${command}" does not accept extra positional argument "${arg}".`);
     } else if (file === undefined) {
@@ -536,16 +559,36 @@ function parse(argv) {
       second = arg;
     }
   }
+  if (gitExtDiffRequested) {
+    if (gitExtPositionals.length !== 7) {
+      return badArg('--git-external-diff', String(gitExtPositionals.length), 'invalid_git_external_diff_args', '`kdna diff --git-external-diff` expects Git’s 7 positional arguments: <path> <old-file> <old-hex> <old-mode> <new-file> <new-hex> <new-mode>.');
+    }
+    file = gitExtPositionals[1];
+    second = gitExtPositionals[4];
+  }
   const draftCreate = command === 'create' && options['--draft'] !== undefined;
   const multiAssetRead = command === 'read' && options['--assets'] !== undefined;
   const restoreActivate = command === 'activate' && options['--restore'] !== undefined;
   const fromAttrPack = command === 'proposal-pack' && options['--from-attribution'] !== undefined;
   if (command === 'doctor') {
     if (file !== undefined) return badArg(null, file, 'unexpected_positional_argument', '`kdna doctor` takes no positional arguments.');
+  } else if (command === 'git-setup') {
+    if (file !== undefined) return badArg(null, file, 'unexpected_positional_argument', '`kdna git-setup` takes no positional arguments; use --dir <repo> to target another directory.');
+    if (options['--global'] === true && options['--dir'] !== undefined) {
+      return conflict(['--global', '--dir'], 'cannot_combine_global_and_dir', 'Pass either `--global` or `--dir <repo>`, not both.');
+    }
   } else if (command === 'resolve') {
-    if (file !== undefined) return badArg(null, file, 'unexpected_positional_argument', '`kdna resolve` takes `--layer <role>:<path.kdna>` flags, not positional file arguments.');
-    if (!Array.isArray(options['--layer']) || options['--layer'].length === 0) {
-      return badArg('--layer', undefined, 'missing_required_flag', '`kdna resolve` requires at least one `--layer <role>:<path.kdna>`.');
+    if (file !== undefined) return badArg(null, file, 'unexpected_positional_argument', '`kdna resolve` takes `--layer <role>:<path.kdna>` or `--lock <kdna.lock>` flags, not positional file arguments.');
+    const hasLayerFlag = Array.isArray(options['--layer']) && options['--layer'].length > 0;
+    const hasLockFlag = options['--lock'] !== undefined;
+    if (hasLockFlag && hasLayerFlag) {
+      return conflict(['--lock', '--layer'], 'cannot_combine_lock_and_layer', 'Pass either `--lock <kdna.lock>` or `--layer <role>:<path.kdna>`, not both.');
+    }
+    if (!hasLockFlag && !hasLayerFlag) {
+      return badArg('--layer', undefined, 'missing_required_flag', '`kdna resolve` requires either `--lock <kdna.lock>` or at least one `--layer <role>:<path.kdna>`.');
+    }
+    if (options['--strict'] === true && !hasLockFlag) {
+      return badArg('--strict', undefined, 'strict_requires_lock', 'Pass `--strict` together with `--lock <kdna.lock>`.');
     }
   } else if (command === 'explain') {
     if (file !== undefined && options['--list'] === true) {
@@ -584,23 +627,24 @@ function parse(argv) {
   const sharedPw = ['--password-fd', '--password-file', '--password-env', '--password-prompt'];
   const leftPw = ['--left-password-fd', '--left-password-file', '--left-password-env', '--left-password-prompt'];
   const rightPw = ['--right-password-fd', '--right-password-file', '--right-password-env', '--right-password-prompt'];
-  const allowed = command === 'init' ? ['--output', '--mode', '--lang', '--example', '--json']
+  const allowed = command === 'init' ? ['--output', '--mode', '--template', '--lang', '--example', '--json']
     : command === 'compile' ? ['--output', '--format', '--no-wrap', '--json']
     : command === 'validate-input' ? ['--format', '--no-wrap', '--json']
     : command === 'lint' ? ['--closure', '--no-closure', '--trace-check', '--staleness', '--as-of', '--stale-after-days', '--fail-on', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'create' ? ['--output', '--allow-create', '--allow-compressed-protected', '--json', '--draft', '--compression', '--format', '--no-wrap', '--no-checksums']
     : command === 'export-draft' ? ['--output', '--allow-lossy', '--allow-source', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
-    : command === 'draft-patch' ? ['--patch', '--output', '--format', '--no-wrap', '--json']
+    : command === 'draft-patch' ? ['--patch', '--output', '--auto-lineage', '--in-place', '--format', '--no-wrap', '--json']
     : command === 'activate' ? ['--target', '--expect-a', '--archive-dir', '--restore', '--allow-same-version', '--format', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
     : command === 'attribution-check' ? ['--receipt', '--format', '--no-wrap', '--json']
     : command === 'proposal-check' ? ['--format', '--no-wrap', '--json']
     : command === 'proposal-pack' ? ['--from-attribution', '--receipt', '--output', '--format', '--no-wrap', '--json']
     : command === 'pull' ? ['--index-url', '--version', '--lang', '--out', '--dir', '--force', '--format', '--no-wrap', '--json']
     : command === 'test' ? ['--suite', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
-    : command === 'resolve' ? ['--layer', '--hard-floor', '--judgment-id', '--allow-read', '--report-only', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
+    : command === 'resolve' ? ['--layer', '--lock', '--strict', '--hard-floor', '--judgment-id', '--allow-read', '--report-only', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
+    : command === 'git-setup' ? ['--dir', '--global', '--no-gitattributes', '--dry-run', '--format', '--no-wrap', '--json']
     : command === 'protect' ? ['--output', '--format', '--no-wrap', '--json', ...sharedPw]
     : command === 'unprotect' ? ['--output', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
-    : command === 'diff' ? ['--format', '--verbose', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
+    : command === 'diff' ? ['--git-external-diff', '--format', '--verbose', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
     : command === 'review' ? ['--allow-read', '--format', '--output', '--json', '--slot-index', ...sharedPw]
     : command === 'source-open' ? ['--expected-a', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'source-pack' ? ['--expected-a', '--edits', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
@@ -617,9 +661,12 @@ function parse(argv) {
       : `Allowed flags for \`kdna ${command}\`: ${allowed.join(', ')}.`;
     return badArg(disallowedFlag, options[disallowedFlag] === true ? undefined : options[disallowedFlag], 'flag_not_allowed_for_command', tailoredHint);
   }
+  if (gitExtDiffRequested) {
+    options._gitExtDiffArgs = gitExtPositionals;
+  }
   const pathOptions = [
     '--output', '--target', '--restore', '--archive-dir', '--draft', '--patch', '--edits',
-    '--from-attribution', '--out', '--dir', '--suite',
+    '--from-attribution', '--out', '--dir', '--suite', '--lock',
     '--password-file', '--left-password-file', '--right-password-file',
   ];
   for (const pathFlag of pathOptions) {
@@ -769,13 +816,14 @@ function parse(argv) {
     options._parsedLayers = parsedLayers;
     const hardFloors = [];
     const seenFloors = new Set();
+    const usingLock = options['--lock'] !== undefined;
     for (const rawFloor of options['--hard-floor'] ?? []) {
       const roles = String(rawFloor).split(',').map(s => s.trim()).filter(Boolean);
       if (roles.length === 0) {
         return badArg('--hard-floor', rawFloor, 'empty_hard_floor_role', '--hard-floor requires a non-empty layer role name.');
       }
       for (const r of roles) {
-        if (!seenRoles.has(r)) {
+        if (!usingLock && !seenRoles.has(r)) {
           return badArg('--hard-floor', r, 'unknown_hard_floor_role', `--hard-floor role "${r}" does not match any declared --layer role (${[...seenRoles].join(', ')}).`);
         }
         if (!seenFloors.has(r)) {
@@ -806,11 +854,23 @@ function parse(argv) {
   if ((command === 'init' || command === 'compile' || command === 'source-open') && options['--output'] !== undefined && !options['--output'].endsWith('.json')) {
     return badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command} --output\` requires a path ending in ".json".`);
   }
-  if ((command === 'export-draft' || command === 'draft-patch') && (!options['--output'] || !options['--output'].endsWith('.json'))) {
-    return badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command}\` requires --output <path.json> ending in ".json".`);
+  if (command === 'export-draft' && (!options['--output'] || !options['--output'].endsWith('.json'))) {
+    return badArg('--output', options['--output'], 'invalid_output_extension', '`kdna export-draft` requires --output <path.json> ending in ".json".');
   }
-  if (command === 'draft-patch' && (!options['--patch'] || !options['--patch'].endsWith('.json'))) {
-    return badArg('--patch', options['--patch'], options['--patch'] ? 'invalid_patch_extension' : 'missing_required_flag', '`kdna draft-patch` requires `--patch <patch.json>` ending in ".json".');
+  if (command === 'draft-patch') {
+    if (options['--in-place'] === true && options['--output'] !== undefined) {
+      return conflict(['--in-place', '--output'], 'cannot_combine_in_place_and_output', 'Pass either `--in-place` or `--output <next.json>`, not both.');
+    }
+    if (options['--in-place'] !== true) {
+      if (!options['--output'] || !options['--output'].endsWith('.json')) {
+        return badArg('--output', options['--output'], 'invalid_output_extension', '`kdna draft-patch` requires either `--output <path.json>` (ending in ".json") or `--in-place`.');
+      }
+    } else if (!file || !file.endsWith('.json')) {
+      return badArg(null, file, 'invalid_output_extension', '`kdna draft-patch --in-place` requires a target draft path ending in ".json".');
+    }
+    if (!options['--patch'] || !options['--patch'].endsWith('.json')) {
+      return badArg('--patch', options['--patch'], options['--patch'] ? 'invalid_patch_extension' : 'missing_required_flag', '`kdna draft-patch` requires `--patch <patch.json>` ending in ".json".');
+    }
   }
   if (command === 'lint') {
     if (options['--closure'] && options['--no-closure']) {
@@ -1283,6 +1343,168 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     else await emit(pullRes);
     return pullRes.status === 'pulled' ? 0 : 1;
   }
+  if (command === 'git-setup') {
+    const gitHuman = options['--format'] === 'human';
+    const emitGitSetup = async obj => (
+      gitHuman ? write(renderGitSetupHuman(obj, { noWrap }) + '\n') : emit(obj)
+    );
+    const isGlobal = options['--global'] === true;
+    const dryRun = options['--dry-run'] === true;
+    const skipGitattributes = options['--no-gitattributes'] === true || isGlobal;
+    const targetDir = path.resolve(options['--dir'] ?? process.cwd());
+    const runGit = (args, cwd = targetDir) => execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+    }).trim();
+
+    let repoRoot = null;
+    if (!isGlobal) {
+      try {
+        repoRoot = runGit(['-C', targetDir, 'rev-parse', '--show-toplevel']);
+      } catch {
+        await emitGitSetup({
+          status: 'rejected',
+          code: 'KDNA_GIT_NOT_A_REPO',
+          dir: targetDir,
+          message: `Directory "${targetDir}" is not inside a Git repository.`,
+          action_authorized: false,
+        });
+        return 1;
+      }
+      if (!repoRoot) {
+        await emitGitSetup({
+          status: 'rejected',
+          code: 'KDNA_GIT_NOT_A_REPO',
+          dir: targetDir,
+          message: `Directory "${targetDir}" is not inside a Git repository.`,
+          action_authorized: false,
+        });
+        return 1;
+      }
+    }
+
+    const desiredConfig = {
+      'diff.kdna.textconv': 'kdna review --allow-read --format markdown',
+      'diff.kdna.cachetextconv': 'false',
+      'diff.kdna.command': 'kdna diff --git-external-diff',
+    };
+    const scopeFlag = isGlobal ? '--global' : '--local';
+    const gitBaseArgs = isGlobal ? ['config', scopeFlag] : ['-C', repoRoot, 'config', scopeFlag];
+    const verifiedConfig = {};
+
+    if (!dryRun) {
+      try {
+        for (const [key, val] of Object.entries(desiredConfig)) {
+          runGit([...gitBaseArgs, key, val], repoRoot ?? process.cwd());
+          verifiedConfig[key] = runGit([...gitBaseArgs, '--get', key], repoRoot ?? process.cwd());
+        }
+      } catch (err) {
+        await emitGitSetup({
+          status: 'rejected',
+          code: 'KDNA_GIT_SETUP_FAILED',
+          scope: isGlobal ? 'global' : 'local',
+          ...(repoRoot ? { repo_root: repoRoot } : {}),
+          message: `Failed to write Git config (${err?.message ?? 'git error'}).`,
+          action_authorized: false,
+        });
+        return 1;
+      }
+    } else {
+      Object.assign(verifiedConfig, desiredConfig);
+    }
+
+    const attrRule = '*.kdna binary diff=kdna';
+    const attrMatcher = /^\s*\*\.kdna\b[^\r\n]*\bdiff=kdna\b/m;
+    let gitattributesInfo = { skipped: true, file: null, updated: false, rule: attrRule };
+
+    if (!skipGitattributes && repoRoot) {
+      const gaPath = path.join(repoRoot, '.gitattributes');
+      const dirCheck = await checkDirectoryChainNoSymlinks(repoRoot);
+      if (!dirCheck.ok) {
+        await emitGitSetup({
+          status: 'rejected',
+          code: 'KDNA_GIT_SETUP_SYMLINK_REFUSED',
+          file: gaPath,
+          message: 'Refusing to update .gitattributes beneath a symbolic link directory.',
+          action_authorized: false,
+        });
+        return 1;
+      }
+      let existingText = null;
+      let exists = false;
+      try {
+        const st = fs.lstatSync(gaPath);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          await emitGitSetup({
+            status: 'rejected',
+            code: 'KDNA_GIT_SETUP_SYMLINK_REFUSED',
+            file: gaPath,
+            message: 'Refusing to modify symlink or non-regular .gitattributes file.',
+            action_authorized: false,
+          });
+          return 1;
+        }
+        exists = true;
+        existingText = (await readBoundedFile(gaPath, 2 * 1024 * 1024, 'KDNA_GIT_SETUP_FAILED', assertActive)).toString('utf8');
+      } catch (err) {
+        if (err?.code !== 'ENOENT') {
+          await emitGitSetup({
+            status: 'rejected',
+            code: 'KDNA_GIT_SETUP_FAILED',
+            file: gaPath,
+            message: `Cannot inspect .gitattributes: ${err?.message ?? 'error'}`,
+            action_authorized: false,
+          });
+          return 1;
+        }
+      }
+      const alreadyPresent = existingText !== null && attrMatcher.test(existingText);
+      if (!alreadyPresent && !dryRun) {
+        const nextText = existingText === null || existingText.length === 0
+          ? `${attrRule}\n`
+          : `${existingText.endsWith('\n') ? existingText : `${existingText}\n`}${attrRule}\n`;
+        const nextBytes = Buffer.from(nextText, 'utf8');
+        try {
+          if (exists) {
+            await saveInPlaceAtomic(gaPath, nextBytes, assertActive, { mode: 0o644 });
+          } else {
+            await saveNewAsset(gaPath, nextBytes, assertActive, { mode: 0o644 });
+          }
+        } catch (err) {
+          await emitGitSetup({
+            status: 'rejected',
+            code: err?.code === 'KDNA_IN_PLACE_SYMLINK_REFUSED' ? 'KDNA_GIT_SETUP_SYMLINK_REFUSED' : 'KDNA_GIT_SETUP_FAILED',
+            file: gaPath,
+            message: `Failed to update .gitattributes: ${err?.message ?? 'error'}`,
+            action_authorized: false,
+          });
+          return 1;
+        }
+      }
+      gitattributesInfo = {
+        skipped: false,
+        file: gaPath,
+        updated: !alreadyPresent && !dryRun,
+        already_configured: alreadyPresent,
+        rule: attrRule,
+      };
+    }
+
+    await emitGitSetup({
+      status: dryRun ? 'dry_run' : 'configured',
+      scope: isGlobal ? 'global' : 'local',
+      ...(repoRoot ? { repo_root: repoRoot } : {}),
+      git_config: verifiedConfig,
+      gitattributes: gitattributesInfo,
+      global_config_mutated: isGlobal && !dryRun,
+      idempotent: true,
+      action_authorized: false,
+    });
+    return 0;
+  }
   const {
     protectAsset, unprotectAsset, openProtectedSource, packProtectedSource,
     admitProtectedWithPassword, readProtected, isProtectedBytes, readUnencryptedManifestSummary,
@@ -1624,9 +1846,11 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   if (command === 'init') {
     const initMode = options['--mode'] ?? 'minimal';
     if (!INIT_MODES.has(initMode)) return unavailable('KDNA_INVALID_INIT_MODE');
+    const initTemplate = options['--template'] ?? 'single';
+    if (!INIT_TEMPLATES.has(initTemplate)) return unavailable('KDNA_INVALID_INIT_TEMPLATE');
     const initLang = options['--lang'] ?? 'en';
     if (!INIT_LANGS.has(initLang)) return unavailable('KDNA_INVALID_INIT_LANG');
-    const draft = scaffoldDraft(initMode, { lang: initLang, example: options['--example'] === true });
+    const draft = scaffoldDraft(initMode, { lang: initLang, example: options['--example'] === true, template: initTemplate });
     if (options['--output'] !== undefined) return saveJson(options['--output'], draft);
     await write(JSON.stringify(draft, null, 2) + '\n');
     return 0;
@@ -1831,11 +2055,29 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const emitPatch = async (obj, renderer = renderDraftPatchHuman) => (
       patchHuman ? write(renderer(obj, { noWrap }) + '\n') : emit(obj)
     );
+    const inPlace = options['--in-place'] === true;
+    const autoLineage = options['--auto-lineage'] === true;
+    const targetPath = inPlace ? file : options['--output'];
+    if (inPlace) {
+      const dirCheck = await checkDirectoryChainNoSymlinks(path.dirname(file));
+      if (!dirCheck.ok && dirCheck.reason === 'symlink_ancestor') {
+        const failObj = { status: 'save_failed', code: 'KDNA_IN_PLACE_SYMLINK_REFUSED', action_authorized: false, creation_accepted: false };
+        await emitPatch(failObj, r => renderRejectionHuman('draft-patch', r, { noWrap }).trimEnd());
+        return 1;
+      }
+      let preStat = null;
+      try { preStat = await fs.promises.lstat(file); } catch { /* handled by readJson below */ }
+      if (preStat && preStat.isSymbolicLink()) {
+        const failObj = { status: 'save_failed', code: 'KDNA_IN_PLACE_SYMLINK_REFUSED', action_authorized: false, creation_accepted: false };
+        await emitPatch(failObj, r => renderRejectionHuman('draft-patch', r, { noWrap }).trimEnd());
+        return 1;
+      }
+    }
     const loadedDraft = await readJson(file);
     if (loadedDraft.error) return loadedDraft.error;
     const loadedPatch = await readJson(options['--patch']);
     if (loadedPatch.error) return loadedPatch.error;
-    const patched = applyDraftPatch(loadedDraft.value, loadedPatch.value);
+    const patched = applyDraftPatch(loadedDraft.value, loadedPatch.value, { autoLineage });
     if (patched.status !== 'ready') {
       const rej = { ...patched, action_authorized: false, creation_accepted: false };
       await emitPatch(rej, r => renderRejectionHuman('draft-patch', r, { noWrap }).trimEnd());
@@ -1843,18 +2085,26 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     }
     const outBytes = Buffer.from(JSON.stringify(patched.draft, null, 2) + '\n');
     let saved;
-    try { saved = await saveNewAsset(options['--output'], outBytes, assertActive, { mode: 0o600 }); }
-    catch (error) {
+    try {
+      saved = inPlace
+        ? await saveInPlaceAtomic(targetPath, outBytes, assertActive, { mode: 0o600 })
+        : await saveNewAsset(targetPath, outBytes, assertActive, { mode: 0o600 });
+    } catch (error) {
       assertActive();
-      const failObj = { status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false };
+      const errCode = error?.code === 'KDNA_IN_PLACE_SYMLINK_REFUSED'
+        ? 'KDNA_IN_PLACE_SYMLINK_REFUSED'
+        : (error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED');
+      const failObj = { status: 'save_failed', code: errCode, action_authorized: false, creation_accepted: false };
       await emitPatch(failObj, r => renderRejectionHuman('draft-patch', r, { noWrap }).trimEnd());
       return 1;
     }
     const resultObj = {
       status: 'saved',
       format: DRAFT_FORMAT,
+      ...(inPlace ? { in_place: true } : {}),
       ...(patched.applied_proposal_id ? { applied_proposal_id: patched.applied_proposal_id } : {}),
-      output: { file: options['--output'], bytes: outBytes.length, sha256: createHash('sha256').update(outBytes).digest('hex'), cleanup: saved.cleanup },
+      ...(patched.auto_lineage_added ? { auto_lineage_added: patched.auto_lineage_added } : {}),
+      output: { file: targetPath, bytes: outBytes.length, sha256: createHash('sha256').update(outBytes).digest('hex'), cleanup: saved.cleanup },
       judgment_count: patched.draft.judgments.length,
       changed_judgment_ids: patched.changed_judgment_ids,
       affected_by_change: patched.affected_by_change,
@@ -2368,27 +2618,77 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       }
       selectedJudgmentIds = [...new Set(parts)];
     }
-    const { validateLayerPaths, resolveLayers } = getResolve();
-    const pathValidation = validateLayerPaths(options._parsedLayers ?? []);
-    if (!pathValidation.ok) {
-      await emitResult({
-        status: 'rejected',
-        code: 'KDNA_ASSET_INPUT_INVALID',
-        layer: pathValidation.failedLayer.role,
-        file: pathValidation.failedLayer.file,
-        reason: pathValidation.reason,
-        action_authorized: false,
-      }, r => renderRejectionHuman('resolve', r, { noWrap }));
-      return 1;
+    const { validateLayerPaths, loadResolveLockFile, resolveLayers } = getResolve();
+    const cliHardFloors = options._hardFloors ?? [];
+    let layersToAdmit = [];
+    let effectiveHardFloors = [...cliHardFloors];
+    let lockMeta = null;
+
+    if (options['--lock'] !== undefined) {
+      const lockRes = loadResolveLockFile(options['--lock'], {
+        cwd: process.cwd(),
+        strict: options['--strict'] === true,
+      });
+      if (!lockRes.ok) {
+        await emitResult({
+          status: 'rejected',
+          code: lockRes.code,
+          message: lockRes.message,
+          ...(lockRes.reason ? { reason: lockRes.reason } : {}),
+          ...(lockRes.role ? { layer: lockRes.role } : {}),
+          ...(lockRes.file ? { file: lockRes.file } : {}),
+          ...(lockRes.expected_digest ? { expected_digest: lockRes.expected_digest, observed_digest: lockRes.observed_digest } : {}),
+          lock_file: lockRes.lock_file,
+          action_authorized: false,
+        }, r => renderRejectionHuman('resolve', r, { noWrap }));
+        return 2;
+      }
+      const lockRoles = new Set(lockRes.layers.map(l => l.role));
+      for (const r of cliHardFloors) {
+        if (!lockRoles.has(r)) {
+          return unavailable('KDNA_ARGUMENT_INVALID', {
+            flag: '--hard-floor',
+            value: r,
+            reason: 'unknown_hard_floor_role',
+            hint: `--hard-floor role "${r}" does not match any role declared in "${options['--lock']}" (${[...lockRoles].join(', ')}).`,
+          }, { human: humanOutput, commandName: 'resolve', noWrap });
+        }
+      }
+      // CLI --hard-floor is strictly additive and can never weaken hard_floor:true locked in kdna.lock.
+      effectiveHardFloors = [...new Set([...lockRes.hard_floors, ...cliHardFloors])];
+      layersToAdmit = lockRes.layers;
+      lockMeta = {
+        file: lockRes.lock_file,
+        schema: lockRes.schema,
+        lock_digest: lockRes.lock_digest,
+        hard_floors_from_lock: lockRes.hard_floors,
+        hard_floors_from_cli: cliHardFloors,
+      };
+    } else {
+      const pathValidation = validateLayerPaths(options._parsedLayers ?? []);
+      if (!pathValidation.ok) {
+        await emitResult({
+          status: 'rejected',
+          code: 'KDNA_ASSET_INPUT_INVALID',
+          layer: pathValidation.failedLayer.role,
+          file: pathValidation.failedLayer.file,
+          reason: pathValidation.reason,
+          action_authorized: false,
+        }, r => renderRejectionHuman('resolve', r, { noWrap }));
+        return 1;
+      }
+      layersToAdmit = pathValidation.layers;
     }
+
     const admittedLayers = [];
-    for (const layer of pathValidation.layers) {
+    for (const layer of layersToAdmit) {
       const admission = await whole(layer.normalizedFile, 'whole_asset');
       if (admission.status !== 'accepted') {
         await emitResult({
           ...admission,
           layer: layer.role,
           file: layer.file,
+          action_authorized: false,
         }, r => renderRejectionHuman('resolve', r, { noWrap }));
         return 1;
       }
@@ -2403,18 +2703,66 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         }, r => renderRejectionHuman('resolve', r, { noWrap }));
         return 1;
       }
+      if (layer.declared_ir_digest) {
+        const observedIr = view?.verification?.ir_digest?.digest ?? view?.ir_digest ?? null;
+        if (observedIr !== layer.declared_ir_digest) {
+          await emitResult({
+            status: 'rejected',
+            code: 'KDNA_LOCK_DIGEST_MISMATCH',
+            reason: 'ir_digest_mismatch',
+            layer: layer.role,
+            file: layer.file,
+            expected_ir_digest: layer.declared_ir_digest,
+            observed_ir_digest: observedIr,
+            message: `Layer "${layer.role}" (${layer.file}) IR digest mismatch: expected ${layer.declared_ir_digest}, observed ${observedIr}.`,
+            action_authorized: false,
+          }, r => renderRejectionHuman('resolve', r, { noWrap }));
+          return 2;
+        }
+      }
+      if (layer.declared_asset_id && view?.asset?.asset_id !== layer.declared_asset_id) {
+        await emitResult({
+          status: 'rejected',
+          code: 'KDNA_LOCK_ASSET_MISMATCH',
+          reason: 'asset_id_mismatch',
+          layer: layer.role,
+          file: layer.file,
+          expected_asset_id: layer.declared_asset_id,
+          observed_asset_id: view?.asset?.asset_id ?? null,
+          message: `Layer "${layer.role}" (${layer.file}) asset_id mismatch: expected ${layer.declared_asset_id}, observed ${view?.asset?.asset_id ?? 'null'}.`,
+          action_authorized: false,
+        }, r => renderRejectionHuman('resolve', r, { noWrap }));
+        return 2;
+      }
+      if (layer.declared_asset_version && view?.asset?.asset_version !== layer.declared_asset_version) {
+        await emitResult({
+          status: 'rejected',
+          code: 'KDNA_LOCK_ASSET_MISMATCH',
+          reason: 'asset_version_mismatch',
+          layer: layer.role,
+          file: layer.file,
+          expected_asset_version: layer.declared_asset_version,
+          observed_asset_version: view?.asset?.asset_version ?? null,
+          message: `Layer "${layer.role}" (${layer.file}) asset_version mismatch: expected ${layer.declared_asset_version}, observed ${view?.asset?.asset_version ?? 'null'}.`,
+          action_authorized: false,
+        }, r => renderRejectionHuman('resolve', r, { noWrap }));
+        return 2;
+      }
       admittedLayers.push({ role: layer.role, file: layer.file, view });
     }
     const reportOnly = options['--report-only'] === true;
     const resolved = resolveLayers({
       layers: admittedLayers,
-      hardFloors: options._hardFloors ?? [],
+      hardFloors: effectiveHardFloors,
       selectedJudgmentIds,
       reportOnly,
     });
-    await emitResult(resolved, renderResolveHuman);
-    if (resolved.status === 'rejected' && resolved.code === 'KDNA_JUDGMENT_ID_UNKNOWN') return 1;
-    if ((resolved.hard_floor_conflicts?.length ?? 0) > 0 && !reportOnly) return 2;
+    const finalResult = lockMeta
+      ? { ...resolved, lock: lockMeta, action_authorized: false }
+      : resolved;
+    await emitResult(finalResult, renderResolveHuman);
+    if (finalResult.status === 'rejected' && finalResult.code === 'KDNA_JUDGMENT_ID_UNKNOWN') return 1;
+    if ((finalResult.hard_floor_conflicts?.length ?? 0) > 0 && !reportOnly) return 2;
     return 0;
   }
   if (command === 'protect') {
@@ -2488,6 +2836,43 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   }
   if (command === 'diff') {
     const { diffViews, renderDiffHuman } = getDiff();
+    if (Array.isArray(options._gitExtDiffArgs)) {
+      const [gitPath, oldFile, oldHex, _oldMode, newFile, newHex] = options._gitExtDiffArgs;
+      const isNullSide = (f, hex) => f === '/dev/null' || /^0+$/.test(String(hex || '')) || (f.toLowerCase() === 'nul');
+      const oldMissing = isNullSide(oldFile, oldHex);
+      const newMissing = isNullSide(newFile, newHex);
+      const renderSingleSideSummary = async (label, sideFile, sideTag) => {
+        const adm = await whole(sideFile, 'whole_asset', sideTag);
+        if (adm.status !== 'accepted') {
+          await write(`${label}: ${gitPath} (${adm.code ?? adm.status ?? 'unreadable'})\n`);
+          return 0;
+        }
+        const v = viewOf(adm);
+        const cat = Array.isArray(v?.ir?.catalog) ? v.ir.catalog : [];
+        const lines = [
+          `=== ${label} .kdna container: ${gitPath} ===`,
+          `Asset: ${v?.asset?.asset_id ?? '?'}@${v?.asset?.asset_version ?? '?'} (${pluralJudgments(cat.length)})`,
+        ];
+        for (const item of cat) {
+          lines.push(`  ${label === 'Added' ? '+' : '-'} ${item.judgment_id}${item.focus ? ` — ${item.focus}` : ''}`);
+        }
+        await write(lines.join('\n') + '\n');
+        return 0;
+      };
+      if (oldMissing && !newMissing) return renderSingleSideSummary('Added', newFile, 'right');
+      if (newMissing && !oldMissing) return renderSingleSideSummary('Deleted', oldFile, 'left');
+      if (oldMissing && newMissing) return 0;
+      const left = await whole(oldFile, 'whole_asset', 'left');
+      if (left.status !== 'accepted') { await write(renderRejectionHuman('diff', left, { noWrap }) + '\n'); return 1; }
+      const right = await whole(newFile, 'whole_asset', 'right');
+      if (right.status !== 'accepted') { await write(renderRejectionHuman('diff', right, { noWrap }) + '\n'); return 1; }
+      const leftView = viewOf(left), rightView = viewOf(right);
+      if (!leftView || !rightView) { await write(renderRejectionHuman('diff', { status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' }, { noWrap }) + '\n'); return 1; }
+      const result = diffViews(leftView, rightView);
+      const verbose = options['--verbose'] === true;
+      await write(`=== KDNA Semantic Diff: ${gitPath} ===\n` + renderDiffHuman(result, { verbose, noWrap }) + '\n');
+      return 0;
+    }
     const left = await whole(file, 'whole_asset', 'left');
     if (left.status !== 'accepted') { await emitResult(left, result => renderRejectionHuman('diff', result, { noWrap })); return 1; }
     const right = await whole(second, 'whole_asset', 'right');

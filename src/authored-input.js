@@ -424,12 +424,87 @@ async function checkDirectoryChainNoSymlinks(targetDir, { platform = process.pla
   return { ok: true };
 }
 
+async function saveInPlaceAtomic(file, bytes, assertActive = () => {}, options = {}) {
+  if (!isValidPathString(file)) throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED' });
+  assertActive();
+  const dirCheck = await checkDirectoryChainNoSymlinks(path.dirname(file));
+  if (!dirCheck.ok) {
+    throw Object.assign(new Error('KDNA_IN_PLACE_SYMLINK_REFUSED'), { code: 'KDNA_IN_PLACE_SYMLINK_REFUSED', detail: dirCheck });
+  }
+  let preStat;
+  try {
+    preStat = await fs.lstat(file);
+  } catch {
+    throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED', reason: 'target_missing_or_unreadable' });
+  }
+  if (preStat.isSymbolicLink()) {
+    throw Object.assign(new Error('KDNA_IN_PLACE_SYMLINK_REFUSED'), { code: 'KDNA_IN_PLACE_SYMLINK_REFUSED', reason: 'target_is_symlink' });
+  }
+  if (!preStat.isFile()) {
+    throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED', reason: 'target_not_regular_file' });
+  }
+  const mode = Number.isInteger(options?.mode) ? options.mode : 0o600;
+  const stageMode = process.platform === 'win32' ? (mode | 0o200) : mode;
+  const temporary = path.join(path.dirname(file), '.kdna-inplace-' + randomUUID());
+  let handle = null;
+  let owned = false;
+  let replaced = false;
+  try {
+    assertActive();
+    handle = await fs.open(temporary, 'wx', stageMode);
+    owned = true;
+    await handle.writeFile(bytes);
+    await handle.sync();
+    await handle.close();
+    handle = null;
+    assertActive();
+    const recheck = await fs.lstat(file);
+    if (recheck.isSymbolicLink() || !recheck.isFile()) {
+      throw Object.assign(new Error('KDNA_IN_PLACE_SYMLINK_REFUSED'), { code: 'KDNA_IN_PLACE_SYMLINK_REFUSED', reason: 'target_changed_to_symlink' });
+    }
+    try {
+      await fs.rename(temporary, file);
+      replaced = true;
+    } catch (renameErr) {
+      if (process.platform === 'win32' && ['EEXIST', 'EPERM', 'EBUSY', 'EACCES'].includes(renameErr?.code)) {
+        const backup = path.join(path.dirname(file), '.kdna-inplace-bak-' + randomUUID());
+        await fs.chmod(file, 0o600).catch(() => undefined);
+        await fs.rename(file, backup);
+        try {
+          await fs.rename(temporary, file);
+          replaced = true;
+          await fs.unlink(backup).catch(() => undefined);
+        } catch (swapErr) {
+          await fs.rename(backup, file).catch(() => undefined);
+          throw swapErr;
+        }
+      } else {
+        throw renameErr;
+      }
+    }
+    if (process.platform === 'win32' && stageMode !== mode) {
+      await fs.chmod(file, mode).catch(() => undefined);
+    }
+  } catch (error) {
+    if (error?.code === 'KDNA_IN_PLACE_SYMLINK_REFUSED') throw error;
+    throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED', cause: error });
+  } finally {
+    if (handle) await handle.close().catch(() => undefined);
+    if (owned && !replaced) {
+      if (process.platform === 'win32') await fs.chmod(temporary, 0o600).catch(() => undefined);
+      await fs.unlink(temporary).catch(() => undefined);
+    }
+  }
+  return { cleanup: 'complete', in_place: true };
+}
+
 module.exports = {
   parseJsonBytes,
   readAuthoredInput,
   readAssetBytes,
   readBoundedFile,
   saveNewAsset,
+  saveInPlaceAtomic,
   isValidPathString,
   normalizePathForPlatform,
   canonicalPathKey,
