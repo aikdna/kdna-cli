@@ -13,7 +13,10 @@
  *   - Mandatory brake closure (`support` / `qualify` / `conflict`) view for immediate Agent consumption.
  */
 
-const { isValidPathString, validateExplicitFilePath } = require('./authored-input.js');
+const fs = require('node:fs');
+const path = require('node:path');
+const { createHash } = require('node:crypto');
+const { isValidPathString, validateExplicitFilePath, parseJsonBytes } = require('./authored-input.js');
 const {
   canonicalJson,
   normalizedRelations,
@@ -26,6 +29,310 @@ const {
 
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const ROLE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const MAX_LOCK_BYTES = 1024 * 1024;
+const MAX_LOCK_LAYERS = 16;
+const MAX_ASSET_BYTES = 64 * 1024 * 1024;
+const LOCK_SCHEMA_1_0 = 'kdna.lock/1.0.0';
+const LOCK_SCHEMA_1_1 = 'kdna.lock/1.1.0';
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
+const LOCK_DIGEST_RE = /^sha256:[0-9a-f]{64}$/i;
+const LOCK_RAW_HEX_RE = /^[0-9a-f]{64}$/i;
+
+function hasTraversalSegment(rawPath) {
+  if (typeof rawPath !== 'string' || rawPath.length === 0 || rawPath.length > 4096 || CONTROL_CHAR_RE.test(rawPath)) {
+    return true;
+  }
+  return rawPath.split(/[\\/]/u).includes('..');
+}
+
+function normalizeLockDigest(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (LOCK_DIGEST_RE.test(trimmed)) return trimmed.toLowerCase();
+  if (LOCK_RAW_HEX_RE.test(trimmed)) return 'sha256:' + trimmed.toLowerCase();
+  return null;
+}
+
+function readRegularFileNoFollow(filePath, maxBytes) {
+  let stat;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch (err) {
+    return { ok: false, reason: err?.code === 'ENOENT' ? 'missing_file' : 'unreadable_path', errCode: err?.code ?? null };
+  }
+  if (stat.isSymbolicLink()) return { ok: false, reason: 'symlink_refused' };
+  if (stat.isDirectory()) return { ok: false, reason: 'directory_refused' };
+  if (!stat.isFile()) return { ok: false, reason: 'not_regular_file' };
+  if (stat.size > maxBytes) return { ok: false, reason: 'file_too_large' };
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  let fd;
+  try {
+    fd = fs.openSync(filePath, flags);
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size || opened.size > maxBytes) {
+      return { ok: false, reason: 'file_changed_during_read' };
+    }
+    const bytes = fs.readFileSync(fd);
+    if (bytes.length > maxBytes) return { ok: false, reason: 'file_too_large' };
+    return {
+      ok: true,
+      bytes,
+      digest: 'sha256:' + createHash('sha256').update(bytes).digest('hex'),
+    };
+  } catch (err) {
+    if (err?.code === 'ELOOP') return { ok: false, reason: 'symlink_refused' };
+    return { ok: false, reason: 'unreadable_path', errCode: err?.code ?? null };
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function deriveRoleForLock10(item, idx, usedRoles) {
+  const candidates = [];
+  if (typeof item.asset_id === 'string' && item.asset_id.trim()) {
+    const bare = item.asset_id.trim().replace(/^asset:/, '');
+    const cleaned = bare.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^[^a-zA-Z0-9]+/, '').slice(0, 60);
+    if (cleaned) candidates.push(cleaned);
+  }
+  const rawFile = item.file ?? item.path ?? item.asset;
+  if (typeof rawFile === 'string' && rawFile.trim()) {
+    const base = path.basename(rawFile.trim(), '.kdna').replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^[^a-zA-Z0-9]+/, '').slice(0, 60);
+    if (base) candidates.push(base);
+  }
+  candidates.push(`layer-${idx + 1}`);
+  for (const cand of candidates) {
+    if (ROLE_RE.test(cand) && !usedRoles.has(cand)) return cand;
+  }
+  let suffix = idx + 1;
+  while (usedRoles.has(`layer-${suffix}`)) suffix += 1;
+  return `layer-${suffix}`;
+}
+
+function loadResolveLockFile(lockPath, { cwd = process.cwd(), strict = false } = {}) {
+  const fail = (code, message, extra = {}) => ({
+    ok: false,
+    code,
+    message,
+    lock_file: lockPath,
+    ...extra,
+  });
+
+  if (!isValidPathString(lockPath) || CONTROL_CHAR_RE.test(lockPath) || lockPath.length > 4096) {
+    return fail('KDNA_LOCK_INVALID', 'Lock file path must be a valid non-empty path without control characters.');
+  }
+  const resolvedLockPath = path.resolve(cwd, lockPath);
+  const lockRead = readRegularFileNoFollow(resolvedLockPath, MAX_LOCK_BYTES);
+  if (!lockRead.ok) {
+    if (lockRead.reason === 'symlink_refused' || lockRead.reason === 'file_changed_during_read') {
+      return fail('KDNA_LOCK_SYMLINK_REFUSED', `Refusing symlink or changed lock file: ${lockPath}`, { reason: lockRead.reason });
+    }
+    if (lockRead.reason === 'file_too_large') {
+      return fail('KDNA_LOCK_TOO_LARGE', `Lock file exceeds ${MAX_LOCK_BYTES} bytes (1 MiB).`, { reason: lockRead.reason });
+    }
+    if (lockRead.reason === 'missing_file') {
+      return fail('KDNA_LOCK_INVALID', `Lock file not found: ${lockPath}`, { reason: 'missing_file' });
+    }
+    return fail('KDNA_LOCK_INVALID', `Cannot read lock file (${lockRead.reason}): ${lockPath}`, { reason: lockRead.reason });
+  }
+
+  let parsed;
+  try {
+    parsed = parseJsonBytes(lockRead.bytes);
+  } catch {
+    return fail('KDNA_LOCK_INVALID', 'Lock file must contain valid UTF-8 JSON without duplicate keys.', { reason: 'invalid_json' });
+  }
+  if (!isObj(parsed)) {
+    return fail('KDNA_LOCK_INVALID', 'Lock file root must be a JSON object.', { reason: 'not_an_object' });
+  }
+
+  const hasSchema = Object.hasOwn(parsed, 'schema');
+  const schema = hasSchema ? parsed.schema : LOCK_SCHEMA_1_0;
+  if (schema !== LOCK_SCHEMA_1_0 && schema !== LOCK_SCHEMA_1_1) {
+    return fail('KDNA_LOCK_INVALID_SCHEMA', `Unsupported kdna.lock schema: ${JSON.stringify(parsed.schema)} (expected "${LOCK_SCHEMA_1_0}" or "${LOCK_SCHEMA_1_1}").`, { reason: 'unsupported_schema' });
+  }
+
+  const hasLayers = Object.hasOwn(parsed, 'layers');
+  const hasAssets = Object.hasOwn(parsed, 'assets');
+  const hasFlatFile = Object.hasOwn(parsed, 'file') || Object.hasOwn(parsed, 'path') || Object.hasOwn(parsed, 'asset');
+  const hasEvidenceBinding = Object.hasOwn(parsed, 'evidence_binding');
+
+  if (schema === LOCK_SCHEMA_1_0) {
+    if (hasLayers || hasEvidenceBinding) {
+      return fail('KDNA_LOCK_INVALID_SCHEMA', `kdna.lock/1.0.0 does not allow "layers" or "evidence_binding"; declare "schema": "${LOCK_SCHEMA_1_1}" to enable layered resolution or evidence binding.`, { reason: 'lock_1_0_forbids_1_1_fields' });
+    }
+    if (hasAssets && hasFlatFile) {
+      return fail('KDNA_LOCK_INVALID_SCHEMA', 'kdna.lock cannot mix top-level file/path/asset with assets[].', { reason: 'mixed_flat_and_assets' });
+    }
+  } else {
+    // kdna.lock/1.1.0
+    if (hasLayers && hasAssets) {
+      return fail('KDNA_LOCK_INVALID_SCHEMA', 'kdna.lock/1.1.0 cannot declare both "layers" and "assets"; choose one single source of truth.', { reason: 'mixed_layers_and_assets' });
+    }
+    if (hasFlatFile) {
+      return fail('KDNA_LOCK_INVALID_SCHEMA', 'kdna.lock/1.1.0 requires either "layers[]" or "assets[]" instead of top-level flat file fields.', { reason: 'flat_file_not_allowed_in_1_1' });
+    }
+  }
+
+  if (Object.hasOwn(parsed, 'proposal_dir') && parsed.proposal_dir !== null) {
+    if (typeof parsed.proposal_dir !== 'string' || parsed.proposal_dir.trim() === '') {
+      return fail('KDNA_LOCK_INVALID', 'kdna.lock proposal_dir must be a non-empty string when provided.', { reason: 'invalid_proposal_dir' });
+    }
+    if (hasTraversalSegment(parsed.proposal_dir)) {
+      return fail('KDNA_LOCK_PATH_TRAVERSAL', 'kdna.lock proposal_dir contains an invalid path or ".." traversal segment.', { reason: 'path_traversal' });
+    }
+  }
+
+  if (hasEvidenceBinding && parsed.evidence_binding !== null) {
+    const eb = parsed.evidence_binding;
+    if (!isObj(eb)) {
+      return fail('KDNA_LOCK_INVALID', 'kdna.lock evidence_binding must be an object.', { reason: 'invalid_evidence_binding' });
+    }
+    const allowedEb = new Set(['require_git_head_sha', 'receipt_dir', 'max_receipt_age_sec']);
+    for (const k of Object.keys(eb)) {
+      if (!allowedEb.has(k)) {
+        return fail('KDNA_LOCK_INVALID', `Unknown evidence_binding field "${k}".`, { reason: 'unknown_evidence_binding_field' });
+      }
+    }
+    if (eb.require_git_head_sha !== undefined && typeof eb.require_git_head_sha !== 'boolean') {
+      return fail('KDNA_LOCK_INVALID', 'evidence_binding.require_git_head_sha must be a boolean.', { reason: 'invalid_evidence_binding' });
+    }
+    if (eb.receipt_dir !== undefined) {
+      if (typeof eb.receipt_dir !== 'string' || eb.receipt_dir.trim() === '') {
+        return fail('KDNA_LOCK_INVALID', 'evidence_binding.receipt_dir must be a non-empty string.', { reason: 'invalid_evidence_binding' });
+      }
+      if (hasTraversalSegment(eb.receipt_dir)) {
+        return fail('KDNA_LOCK_PATH_TRAVERSAL', 'evidence_binding.receipt_dir contains a ".." traversal segment or control character.', { reason: 'path_traversal' });
+      }
+    }
+    if (eb.max_receipt_age_sec !== undefined && (!Number.isInteger(eb.max_receipt_age_sec) || eb.max_receipt_age_sec <= 0)) {
+      return fail('KDNA_LOCK_INVALID', 'evidence_binding.max_receipt_age_sec must be a positive integer.', { reason: 'invalid_evidence_binding' });
+    }
+  }
+
+  const lockDir = path.dirname(resolvedLockPath);
+  const usingLayers = hasLayers;
+  const rawList = usingLayers
+    ? parsed.layers
+    : (hasAssets ? parsed.assets : (hasFlatFile ? [parsed] : []));
+
+  if (!Array.isArray(rawList)) {
+    return fail('KDNA_LOCK_INVALID', `kdna.lock "${usingLayers ? 'layers' : 'assets'}" must be an array.`, { reason: 'entries_not_array' });
+  }
+  if (rawList.length === 0) {
+    return fail('KDNA_LOCK_EMPTY', 'kdna.lock declares no locked layers or assets.', { reason: 'empty_lock' });
+  }
+  if (rawList.length > MAX_LOCK_LAYERS) {
+    return fail('KDNA_LOCK_TOO_MANY_ASSETS', `kdna.lock declares ${rawList.length} entries (maximum ${MAX_LOCK_LAYERS}).`, { reason: 'too_many_entries' });
+  }
+
+  const seenRoles = new Set();
+  const layers = [];
+  const lockHardFloors = [];
+
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i];
+    if (!isObj(item)) {
+      return fail('KDNA_LOCK_INVALID', `kdna.lock entry [${i}] must be an object.`, { reason: 'entry_not_object', index: i });
+    }
+    let role;
+    let hardFloor = false;
+    if (usingLayers) {
+      if (typeof item.role !== 'string' || !ROLE_RE.test(item.role.trim())) {
+        return fail('KDNA_LOCK_INVALID', `kdna.lock layers[${i}].role must match ${ROLE_RE} (1..64 chars).`, { reason: 'invalid_layer_role', index: i });
+      }
+      role = item.role.trim();
+      if (seenRoles.has(role)) {
+        return fail('KDNA_LOCK_DUPLICATE_ROLE', `Duplicate layer role "${role}" in kdna.lock layers[].`, { reason: 'duplicate_role', role, index: i });
+      }
+      if (item.hard_floor !== undefined && typeof item.hard_floor !== 'boolean') {
+        return fail('KDNA_LOCK_INVALID', `kdna.lock layers[${i}].hard_floor must be a boolean when provided.`, { reason: 'invalid_hard_floor', role, index: i });
+      }
+      hardFloor = item.hard_floor === true;
+    } else {
+      role = deriveRoleForLock10(item, i, seenRoles);
+    }
+    seenRoles.add(role);
+    if (hardFloor) lockHardFloors.push(role);
+
+    const rawFile = usingLayers ? item.file : (item.file ?? item.path ?? item.asset);
+    if (typeof rawFile !== 'string' || rawFile.trim() === '') {
+      return fail('KDNA_LOCK_INVALID', `kdna.lock entry "${role}" is missing a non-empty file path.`, { reason: 'missing_file_path', role, index: i });
+    }
+    const trimmedFile = rawFile.trim();
+    if (hasTraversalSegment(trimmedFile)) {
+      return fail('KDNA_LOCK_PATH_TRAVERSAL', `kdna.lock entry "${role}" file "${trimmedFile}" contains a ".." traversal segment, control character, or exceeds 4096 chars.`, { reason: 'path_traversal', role, file: trimmedFile });
+    }
+
+    const declaredDigestRaw = item.artifact_digest ?? (!usingLayers ? item.sha256 : null) ?? null;
+    let declaredDigest = null;
+    if (declaredDigestRaw !== null) {
+      declaredDigest = normalizeLockDigest(declaredDigestRaw);
+      if (!declaredDigest) {
+        return fail('KDNA_LOCK_INVALID_DIGEST', `kdna.lock entry "${role}" declares an invalid SHA-256 artifact_digest.`, { reason: 'invalid_digest', role, file: trimmedFile });
+      }
+    } else if (strict) {
+      return fail('KDNA_LOCK_MISSING_DIGEST', `kdna.lock entry "${role}" (${trimmedFile}) omits artifact_digest, which is required under --strict.`, { reason: 'missing_digest', role, file: trimmedFile });
+    }
+
+    const declaredIrDigestRaw = item.ir_digest ?? null;
+    let declaredIrDigest = null;
+    if (declaredIrDigestRaw !== null) {
+      declaredIrDigest = normalizeLockDigest(declaredIrDigestRaw);
+      if (!declaredIrDigest) {
+        return fail('KDNA_LOCK_INVALID_DIGEST', `kdna.lock entry "${role}" declares an invalid SHA-256 ir_digest.`, { reason: 'invalid_ir_digest', role, file: trimmedFile });
+      }
+    }
+
+    const resolvedFile = path.isAbsolute(trimmedFile)
+      ? path.normalize(trimmedFile)
+      : path.resolve(lockDir, trimmedFile);
+
+    const fileRead = readRegularFileNoFollow(resolvedFile, MAX_ASSET_BYTES);
+    if (!fileRead.ok) {
+      if (fileRead.reason === 'symlink_refused' || fileRead.reason === 'file_changed_during_read') {
+        return fail('KDNA_LOCK_SYMLINK_REFUSED', `Refusing symlink or changed layer file for "${role}": ${trimmedFile}`, { reason: fileRead.reason, role, file: trimmedFile });
+      }
+      if (fileRead.reason === 'file_too_large') {
+        return fail('KDNA_LOCK_TOO_LARGE', `Layer file for "${role}" exceeds 64 MiB limit: ${trimmedFile}`, { reason: fileRead.reason, role, file: trimmedFile });
+      }
+      return fail('KDNA_LOCK_INVALID', `Layer file for "${role}" could not be read (${fileRead.reason}): ${trimmedFile}`, { reason: fileRead.reason, role, file: trimmedFile });
+    }
+
+    if (declaredDigest && fileRead.digest !== declaredDigest) {
+      return fail('KDNA_LOCK_DIGEST_MISMATCH', `Layer "${role}" (${trimmedFile}) SHA-256 mismatch: expected ${declaredDigest}, observed ${fileRead.digest}.`, {
+        reason: 'digest_mismatch',
+        role,
+        file: trimmedFile,
+        expected_digest: declaredDigest,
+        observed_digest: fileRead.digest,
+      });
+    }
+
+    layers.push({
+      role,
+      file: trimmedFile,
+      normalizedFile: resolvedFile,
+      hard_floor: hardFloor,
+      declared_asset_id: typeof item.asset_id === 'string' && item.asset_id.trim() ? item.asset_id.trim() : null,
+      declared_asset_version: typeof item.asset_version === 'string' && item.asset_version.trim() ? item.asset_version.trim() : null,
+      declared_digest: declaredDigest,
+      declared_ir_digest: declaredIrDigest,
+      observed_digest: fileRead.digest,
+    });
+  }
+
+  return {
+    ok: true,
+    lock_file: lockPath,
+    resolved_lock_path: resolvedLockPath,
+    lock_digest: lockRead.digest,
+    schema,
+    layers,
+    hard_floors: lockHardFloors,
+  };
+}
 
 function parseLayerSpec(rawSpec) {
   if (typeof rawSpec !== 'string') {
@@ -957,8 +1264,15 @@ function validateLayerPaths(layerSpecs, opts = {}) {
 }
 
 module.exports = {
+  MAX_LOCK_BYTES,
+  MAX_LOCK_LAYERS,
+  MAX_ASSET_BYTES,
+  LOCK_SCHEMA_1_0,
+  LOCK_SCHEMA_1_1,
+  hasTraversalSegment,
   parseLayerSpec,
   validateLayerPaths,
+  loadResolveLockFile,
   extractLayerData,
   diffNormalizedJudgment,
   detectTopicStanceTension,

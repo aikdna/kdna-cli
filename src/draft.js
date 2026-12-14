@@ -87,6 +87,7 @@ const SINGLE_ROLE_METHOD_DEFAULTS = Object.freeze({
 });
 const ND_LICENSE_RE = /(?:^|[-_\s])ND(?:$|[-_\s0-9.])|\bno[\s_-]*derivatives\b/iu;
 const INIT_MODES = new Set(['minimal', 'interview', 'works', 'research']);
+const INIT_TEMPLATES = new Set(['single', 'graph']);
 const INIT_LANGS = new Set(['en', 'zh']);
 const ASSET_TYPES = new Set(['domain', 'cluster', 'tool', 'sample', 'fixture', 'bundle']);
 const ACTOR_KINDS = new Set(['person', 'organization', 'collective', 'anonymous', 'asset_native', 'agent']);
@@ -637,13 +638,437 @@ function exampleDraft(mode, lang) {
   };
 }
 
+function graphTemplateDraft(lang, example) {
+  const zh = lang === 'zh';
+  if (example) {
+    return zh ? {
+      format: FORMAT,
+      asset: {
+        id: 'release-guardrail-graph',
+        type: 'domain',
+        title: '生产发布门禁与冲突刹车判断图谱',
+        summary: '演示多条判断、冲突刹车边、限定关系、条件例外、反误用、分节与 elimination 角色键的完整图谱样板。',
+        language: 'zh-CN',
+        version: '0.1.0',
+        license: { identifier: 'Apache-2.0' },
+      },
+      scope: '适用于自动化发布流程中对生产变更放行、回滚与证据核验的工程决策；沙箱实验环境不在此范围。',
+      actors: [{ id: 'author', name: '示例平台工程组', kind: 'organization' }],
+      highest_question: '当交付速度与生产安全底线冲突时，哪些条件可以放宽、哪些红线必须立即刹车？',
+      worldview: [
+        '发布速度只有在故障可观测且可分钟级回滚时才成立。',
+        '单条规则无法覆盖全部场景，必须通过关系边显式挂接冲突刹车与前置条件。',
+      ],
+      value_order: [
+        '保护用户数据完整与零未授权泄露',
+        '确保核心链路可回滚且指标可核验',
+        '在上述前提下保持常规发布低摩擦推进',
+      ],
+      boundaries: '不适用于已被事故总指挥接管并签署应急隔离令的 SEV-1 现场止血。',
+      misuse: ['不要在未核验真实监控与回滚路径前，仅凭单测全绿就自动放行生产流量。'],
+      sections: [
+        { id: 'sec:flow', number: '01', title: '常规放行与证据门槛', judgments: ['j:release-canary', 'j:evidence-gate'] },
+        { id: 'sec:brakes', number: '02', title: '冲突刹车与硬排除底线', judgments: ['j:incident-brake'] },
+      ],
+      judgments: [
+        {
+          id: 'j:release-canary',
+          focus: '常规生产变更是否必须完成金丝雀观察窗口后再全量放行',
+          statement: '常规生产变更须先在 5% 金丝雀流量观察至少 15 分钟且错误率不升反降，方可放量至 100%。',
+          applies_when: '非应急状态下向生产集群推送后端服务或配置变更。',
+          boundaries: '仅约束面向外部流量的在线服务，不阻塞离线只读报表脚本更新。',
+          exceptions: [{
+            when: '变更为纯文档或静态文案微调且未触及运行时代码路径与配置键',
+            statement: '低风险静态文案修正可缩短观察窗口，但不得跳过发布后抽检。',
+            then: 'replace_boundary',
+            replace_boundary: '允许缩短为 3 分钟抽样观察并核对页面可访问性，一旦出现 5xx 立即恢复完整 15 分钟金丝雀门槛。',
+          }],
+          misuse: ['不要把包含路由规则或鉴权逻辑的改动伪装成纯静态文案微调来跳过金丝雀观察。'],
+          reasons: ['金丝雀阶段可在影响面低于 5% 时截住配置漂移与内存泄漏。'],
+          method: {
+            term: 'tradeoff',
+            roles: {
+              options: '直接全量发布以节省 15 分钟，或先走 5% 金丝雀观察再全量切换。',
+              factors: '单次发布耗时与生产全量故障爆炸半径。',
+              priority_rule: '控制故障爆炸半径优先于节省十余分钟常规发布等待。',
+              accepted_cost: '接受每次常规发布增加 15 分钟等待与额外的灰度监控维护成本。',
+            },
+          },
+        },
+        {
+          id: 'j:evidence-gate',
+          focus: '变更放行前必须核验哪些客观证据而非口头自报',
+          statement: '放行决策必须对照同一提交 SHA 的自动化回归结果与可回滚版本摘要，拒绝使用过期构建或脏工作树回执。',
+          applies_when: '准备在评审或 CI 中签发生产发布放行信号时。',
+          boundaries: '不要求在草稿探索阶段反复生成完整发布包。',
+          method: {
+            term: 'criteria_comparison',
+            roles: {
+              criterion: '回归报告是否绑定当前干净工作树提交 SHA 且包含可回滚镜像摘要。',
+              comparison_method: '将待发布构建的提交 SHA 与最近一次完整测试回执逐字段比对。',
+              decision_rule: '提交 SHA 与摘要完全一致即满足证据门槛；任一失配立即阻断放行。',
+            },
+          },
+        },
+        {
+          id: 'j:incident-brake',
+          focus: '活跃高危事故期间为何直接淘汰一切非止血常规发布',
+          statement: '只要核心链路存在未闭环的 SEV-1 事故告警，一律立即冻结所有非止血常规发布，优先恢复服务与止损。',
+          applies_when: '监控看板存在活跃 SEV-1 事故或核心错误预算已耗尽时。',
+          boundaries: { statement: '经事故总指挥书面确认的定向止血回滚补丁除外，但不得夹带无关功能提交。', effect: 'limit' },
+          misuse: ['不要在事故窗口内顺手搭车合入积压已久的常规需求。'],
+          method: {
+            term: 'elimination',
+            roles: {
+              candidate_set: '待发布队列中的常规功能发布、性能优化变更与定向止血回滚补丁。',
+              elimination_criteria: '在活跃 SEV-1 窗口内，任何不能直接止血或会增加排障变量树的变更一律淘汰。',
+              retention_rule: '仅保留最小可逆的定向止血回滚补丁，其余全部排队等待事故闭环。',
+              special_cases: '仅当常规补丁本身即是解除事故根因的唯一路径且经总指挥签字时方可留用。',
+            },
+          },
+        },
+      ],
+      relationships: [
+        {
+          id: 'rel:evidence-qualifies-canary',
+          kind: 'qualify',
+          from: 'j:evidence-gate',
+          to: 'j:release-canary',
+          statement: '金丝雀观察放行以同一提交 SHA 的可核验回归与回滚摘要为前提。',
+        },
+        {
+          id: 'rel:incident-conflicts-canary',
+          kind: 'conflict',
+          from: 'j:incident-brake',
+          to: 'j:release-canary',
+          statement: '常规金丝雀推进追求低摩擦交付，但活跃 SEV-1 事故刹车必须立即冻结一切非止血发布。',
+        },
+      ],
+    } : {
+      format: FORMAT,
+      asset: {
+        id: 'release-guardrail-graph',
+        type: 'domain',
+        title: 'Production release guardrail and conflict-brake graph',
+        summary: 'Multi-judgment starter graph demonstrating conflict brakes, qualify edges, conditional exceptions, boundaries, sections, and elimination roles.',
+        language: 'en',
+        version: '0.1.0',
+        license: { identifier: 'Apache-2.0' },
+      },
+      scope: 'Production release promotion, rollback readiness, and evidence gates for automated delivery pipelines; ephemeral local sandboxes are excluded.',
+      actors: [{ id: 'author', name: 'Example platform engineering', kind: 'organization' }],
+      highest_question: 'When delivery speed collides with production safety floors, what can flex conditionally and what triggers an immediate brake?',
+      worldview: [
+        'Release speed only compounds when regressions stay observable and reversible within minutes.',
+        'Individual rules must be wired with explicit conflict and qualify edges so selective reads never miss mandatory brakes.',
+      ],
+      value_order: [
+        'Protect user data integrity and prevent unauthorized exposure',
+        'Keep production rollouts reversible with verified rollback digests',
+        'Maintain low-friction routine delivery once both floors hold',
+      ],
+      boundaries: 'Yields to an explicit incident-commander emergency directive during an active SEV-1 mitigation.',
+      misuse: ['Do not auto-promote production traffic solely because unit tests passed without verifying live rollback readiness.'],
+      sections: [
+        { id: 'sec:flow', number: '01', title: 'Routine promotion and evidence gates', judgments: ['j:release-canary', 'j:evidence-gate'] },
+        { id: 'sec:brakes', number: '02', title: 'Conflict brakes and hard eliminations', judgments: ['j:incident-brake'] },
+      ],
+      judgments: [
+        {
+          id: 'j:release-canary',
+          focus: 'Mandatory canary soak before full production promotion',
+          statement: 'Hold routine production promotions at a 5% canary slice for at least 15 minutes with flat or lower error rates before promoting to 100%.',
+          applies_when: 'Promoting routine backend or configuration changes to production clusters.',
+          boundaries: 'Applies to externally reachable production services; offline read-only reporting scripts are outside this gate.',
+          exceptions: [{
+            when: 'The change edits only static documentation copy without touching runtime code or configuration keys',
+            statement: 'Low-risk copy edits may shorten the soak window while retaining post-deploy verification.',
+            then: 'replace_boundary',
+            replace_boundary: 'Shorten canary observation to 3 minutes with live HTTP health verification, reverting to the 15-minute floor on any 5xx spike.',
+          }],
+          misuse: ['Do not label auth or routing config edits as static copy changes to bypass the canary soak.'],
+          reasons: ['A 5% canary catches config drift and memory regressions before full fleet blast radius.'],
+          method: {
+            term: 'tradeoff',
+            roles: {
+              options: 'Promote straight to 100% fleet to save 15 minutes versus soaking at 5% canary first.',
+              factors: 'Single-release latency versus production outage blast radius.',
+              priority_rule: 'Bounding blast radius beats saving fifteen minutes on routine deployments.',
+              accepted_cost: 'Accept 15 extra minutes per routine deploy plus canary telemetry upkeep.',
+            },
+          },
+        },
+        {
+          id: 'j:evidence-gate',
+          focus: 'Commit-bound evidence required before issuing a release sign-off',
+          statement: 'Require regression receipts bound to the exact clean-worktree commit SHA and rollback artifact digest before approving promotion.',
+          applies_when: 'Reviewing or automating a production release go/no-go decision.',
+          boundaries: 'Does not require full release artifacts during exploratory local prototyping.',
+          method: {
+            term: 'criteria_comparison',
+            roles: {
+              criterion: 'Exact match between target commit SHA, clean-worktree regression receipt, and verified rollback digest.',
+              comparison_method: 'Compare the candidate build SHA and digest fields directly against the latest complete CI receipt.',
+              decision_rule: 'Approve only on exact match; block immediately on any stale SHA or missing rollback digest.',
+            },
+          },
+        },
+        {
+          id: 'j:incident-brake',
+          focus: 'Eliminating non-mitigation releases during active SEV-1 incidents',
+          statement: 'Freeze all non-mitigation routine deployments immediately whenever an unresolved SEV-1 incident is active.',
+          applies_when: 'An active SEV-1 incident alert is open or core error budget is exhausted.',
+          boundaries: { statement: 'Targeted rollback or mitigation patches approved by the incident commander remain permitted without bundled feature work.', effect: 'limit' },
+          misuse: ['Do not piggyback unrelated backlog features onto an emergency mitigation patch.'],
+          method: {
+            term: 'elimination',
+            roles: {
+              candidate_set: 'Queued routine feature releases, performance refactors, and targeted incident rollback patches.',
+              elimination_criteria: 'Eliminate every candidate that does not directly arrest the active SEV-1 failure or widens the diagnostic surface.',
+              retention_rule: 'Retain only minimal reversible mitigation patches until the incident closes.',
+              special_cases: 'Retain a routine fix only when the incident commander confirms it is the sole root-cause mitigation.',
+            },
+          },
+        },
+      ],
+      relationships: [
+        {
+          id: 'rel:evidence-qualifies-canary',
+          kind: 'qualify',
+          from: 'j:evidence-gate',
+          to: 'j:release-canary',
+          statement: 'Canary promotion requires commit-bound evidence and verified rollback digests first.',
+        },
+        {
+          id: 'rel:incident-conflicts-canary',
+          kind: 'conflict',
+          from: 'j:incident-brake',
+          to: 'j:release-canary',
+          statement: 'Routine canary delivery optimizes steady flow, whereas active SEV-1 incident brakes halt all non-mitigation releases.',
+        },
+      ],
+    };
+  }
+
+  return zh ? {
+    format: FORMAT,
+    asset: {
+      id: 'my-judgment-graph',
+      type: 'domain',
+      title: 'TODO: 多判断关系图系统标题',
+      summary: 'TODO: 用一句话说明这套带冲突刹车、例外与分节的判断图谱解决什么问题',
+      language: 'zh-CN',
+      version: '0.1.0',
+    },
+    scope: 'TODO: 写清适用场景与明确排除在外的范围。',
+    actors: [{ id: 'author', name: 'TODO: 作者或团队名称', kind: 'person' }],
+    highest_question: 'TODO: 整份判断图谱在多重目标冲突时回答的最高问题',
+    worldview: [
+      'TODO: 支撑这套判断的底层前提一（字符串数组）',
+      'TODO: 支撑这套判断的底层前提二',
+    ],
+    value_order: [
+      'TODO: 第一优先级不可退让底线',
+      'TODO: 第二优先级权衡目标',
+    ],
+    boundaries: 'TODO: 整份资产层面的停止适用或交回人工边界',
+    misuse: ['TODO: 最常见的误读或机械套用警示'],
+    sections: [
+      { id: 'sec:core', number: '01', title: 'TODO: 核心决策与核验', judgments: ['j:primary-gate', 'j:evidence-check'] },
+      { id: 'sec:brakes', number: '02', title: 'TODO: 冲突刹车与硬排除', judgments: ['j:hard-brake'] },
+    ],
+    judgments: [
+      {
+        id: 'j:primary-gate',
+        focus: 'TODO: 主路径决策的具体取舍问题',
+        statement: 'TODO: 主路径的可执行结论',
+        applies_when: 'TODO: 触发主路径判断的具体情境',
+        boundaries: 'TODO: 主路径判断停止适用的边界条件',
+        exceptions: [{
+          when: 'TODO: 允许启用替代边界的具体可核查条件',
+          statement: 'TODO: 例外成立的简短说明',
+          then: 'replace_boundary',
+          replace_boundary: 'TODO: 替代后的明确新边界与恢复条件',
+        }],
+        misuse: ['TODO: 针对主路径判断的反误用警示'],
+        reasons: ['TODO: 支撑主路径结论的关键依据'],
+        method: {
+          term: 'tradeoff',
+          roles: {
+            options: 'TODO: 相互竞争的候选方案',
+            factors: 'TODO: 压力下权衡的核心维度',
+            priority_rule: 'TODO: 哪一方优先胜出及其理由',
+            accepted_cost: 'TODO: 明确愿意承担的代价',
+          },
+        },
+      },
+      {
+        id: 'j:evidence-check',
+        focus: 'TODO: 限定主路径放行所需的核验门槛',
+        statement: 'TODO: 放行前必须核查的客观标准',
+        applies_when: 'TODO: 执行核验的具体时机',
+        boundaries: 'TODO: 不必执行全量核验的边界情形',
+        method: {
+          term: 'criteria_comparison',
+          roles: {
+            criterion: 'TODO: 用来衡量的明确标准',
+            comparison_method: 'TODO: 如何逐项对照事实证据',
+            decision_rule: 'TODO: 达标与不达标时如何处置',
+          },
+        },
+      },
+      {
+        id: 'j:hard-brake',
+        focus: 'TODO: 触发硬刹车时为何直接排除高危选项',
+        statement: 'TODO: 遇到高危条件时立即阻断并排除的底线结论',
+        applies_when: 'TODO: 触发硬刹车的高危情境',
+        boundaries: { statement: 'TODO: 硬刹车的明确适用边界与唯一豁免程序', effect: 'limit' },
+        misuse: ['TODO: 禁止绕过或借应急名义夹带无关变更'],
+        method: {
+          term: 'elimination',
+          roles: {
+            candidate_set: 'TODO: 参与筛选的全部候选集合',
+            elimination_criteria: 'TODO: 直接淘汰不合格候选的硬标准',
+            retention_rule: 'TODO: 经淘汰后唯一允许保留的选项规则',
+            special_cases: 'TODO: 需要特别处理的边缘情形',
+          },
+        },
+      },
+    ],
+    relationships: [
+      {
+        id: 'rel:evidence-qualifies-primary',
+        kind: 'qualify',
+        from: 'j:evidence-check',
+        to: 'j:primary-gate',
+        statement: 'TODO: 说明核验判断如何前置限定主路径判断',
+      },
+      {
+        id: 'rel:brake-conflicts-primary',
+        kind: 'conflict',
+        from: 'j:hard-brake',
+        to: 'j:primary-gate',
+        statement: 'TODO: 说明硬刹车判断与主路径推进之间的张力及谁优先',
+      },
+    ],
+  } : {
+    format: FORMAT,
+    asset: {
+      id: 'my-judgment-graph',
+      type: 'domain',
+      title: 'TODO: title of your multi-judgment graph',
+      summary: 'TODO: one sentence describing what this conflict-braked judgment graph governs',
+      language: 'en',
+      version: '0.1.0',
+    },
+    scope: 'TODO: specific situations covered by this graph, and what stays outside scope.',
+    actors: [{ id: 'author', name: 'TODO: author or team name', kind: 'person' }],
+    highest_question: 'TODO: overarching question settled when competing goals collide',
+    worldview: [
+      'TODO: first shared premise underlying these judgments (string array)',
+      'TODO: second shared premise',
+    ],
+    value_order: [
+      'TODO: highest-priority non-negotiable floor',
+      'TODO: second-priority tradeoff goal',
+    ],
+    boundaries: 'TODO: asset-wide hard boundary where rules yield to human authority',
+    misuse: ['TODO: foreseeable misuse or mechanical misapplication warning'],
+    sections: [
+      { id: 'sec:core', number: '01', title: 'TODO: Core flow and verification', judgments: ['j:primary-gate', 'j:evidence-check'] },
+      { id: 'sec:brakes', number: '02', title: 'TODO: Conflict brakes and eliminations', judgments: ['j:hard-brake'] },
+    ],
+    judgments: [
+      {
+        id: 'j:primary-gate',
+        focus: 'TODO: primary operational tradeoff question',
+        statement: 'TODO: operational conclusion on the primary path',
+        applies_when: 'TODO: concrete trigger situation for this judgment',
+        boundaries: 'TODO: explicit limit where this judgment stops applying',
+        exceptions: [{
+          when: 'TODO: concrete verifiable condition that triggers an exception',
+          statement: 'TODO: short summary of why the exception holds',
+          then: 'replace_boundary',
+          replace_boundary: 'TODO: explicit replacement boundary and revert condition',
+        }],
+        misuse: ['TODO: misuse warning for this judgment'],
+        reasons: ['TODO: key rationale supporting this conclusion'],
+        method: {
+          term: 'tradeoff',
+          roles: {
+            options: 'TODO: competing options weighed against each other',
+            factors: 'TODO: core factors compared under pressure',
+            priority_rule: 'TODO: which factor wins first and why',
+            accepted_cost: 'TODO: cost explicitly accepted',
+          },
+        },
+      },
+      {
+        id: 'j:evidence-check',
+        focus: 'TODO: verification threshold qualifying the primary path',
+        statement: 'TODO: objective evidence required before approving action',
+        applies_when: 'TODO: when this verification check runs',
+        boundaries: 'TODO: contexts excluded from full verification',
+        method: {
+          term: 'criteria_comparison',
+          roles: {
+            criterion: 'TODO: explicit criterion checked against evidence',
+            comparison_method: 'TODO: how evidence is compared to the criterion',
+            decision_rule: 'TODO: how passing versus failing settles the gate',
+          },
+        },
+      },
+      {
+        id: 'j:hard-brake',
+        focus: 'TODO: hard conflict brake eliminating unsafe options',
+        statement: 'TODO: mandatory stop rule eliminating unsafe candidates under hazard conditions',
+        applies_when: 'TODO: hazard condition triggering this brake',
+        boundaries: { statement: 'TODO: explicit limit and sole authorized override path for this brake', effect: 'limit' },
+        misuse: ['TODO: warning against bundling unrelated changes under emergency overrides'],
+        method: {
+          term: 'elimination',
+          roles: {
+            candidate_set: 'TODO: full set of candidate actions considered',
+            elimination_criteria: 'TODO: hard criteria that eliminate unsafe candidates',
+            retention_rule: 'TODO: rule defining what narrow set may remain',
+            special_cases: 'TODO: edge cases handled explicitly',
+          },
+        },
+      },
+    ],
+    relationships: [
+      {
+        id: 'rel:evidence-qualifies-primary',
+        kind: 'qualify',
+        from: 'j:evidence-check',
+        to: 'j:primary-gate',
+        statement: 'TODO: explain how the verification check qualifies the primary judgment',
+      },
+      {
+        id: 'rel:brake-conflicts-primary',
+        kind: 'conflict',
+        from: 'j:hard-brake',
+        to: 'j:primary-gate',
+        statement: 'TODO: explain the tension between the hard brake and the primary path',
+      },
+    ],
+  };
+}
+
 function scaffoldDraft(mode = 'minimal', options = {}) {
   if (!INIT_MODES.has(mode)) {
     throw Object.assign(new Error('KDNA_INVALID_INIT_MODE'), { code: 'KDNA_INVALID_INIT_MODE' });
   }
+  const template = options?.template ?? 'single';
+  if (!INIT_TEMPLATES.has(template)) {
+    throw Object.assign(new Error('KDNA_INVALID_INIT_TEMPLATE'), { code: 'KDNA_INVALID_INIT_TEMPLATE' });
+  }
   const lang = options?.lang ?? 'en';
   if (!INIT_LANGS.has(lang)) {
     throw Object.assign(new Error('KDNA_INVALID_INIT_LANG'), { code: 'KDNA_INVALID_INIT_LANG' });
+  }
+  if (template === 'graph') {
+    return graphTemplateDraft(lang, options?.example === true);
   }
   if (options?.example === true) {
     return exampleDraft(mode, lang);
@@ -3848,7 +4273,7 @@ function computePayloadAffected(beforePayload, afterPayload) {
   };
 }
 
-function applyDraftPatch(baseDraft, rawPatch) {
+function applyDraftPatch(baseDraft, rawPatch, options = {}) {
   if (!isObj(baseDraft)) {
     return { status: 'rejected', code: 'KDNA_DRAFT_INVALID', diagnostics: [diag('', 'not_an_object', 'Draft must be a JSON object.', 'Provide a valid kdna.draft/1 JSON object.')] };
   }
@@ -3947,6 +4372,36 @@ function applyDraftPatch(baseDraft, rawPatch) {
   if (isText(patch.judgment_version)) next.asset.judgment_version = patch.judgment_version;
   if (patch.timestamp !== undefined) next.timestamp = patch.timestamp;
   else next.timestamp = nowZ();
+
+  let autoLineageAdded = null;
+  const explicitPatchLineage = isObj(patch.asset) && Object.hasOwn(patch.asset, 'lineage');
+  if (
+    options?.autoLineage === true
+    && !explicitPatchLineage
+    && isText(baseDraft.asset?.id)
+    && isText(baseDraft.asset?.version)
+    && isText(next.asset?.version)
+    && next.asset.version !== baseDraft.asset.version
+  ) {
+    const priorAssetId = baseDraft.asset.id.startsWith('asset:') ? baseDraft.asset.id : `asset:${baseDraft.asset.id}`;
+    const priorVersion = baseDraft.asset.version;
+    const existingLineage = Array.isArray(next.asset.lineage) ? next.asset.lineage : [];
+    const alreadyPresent = existingLineage.some(lin => (
+      isObj(lin)
+      && lin.source_asset_id === priorAssetId
+      && lin.source_version === priorVersion
+      && (typeof lin.relationship === 'string' ? lin.relationship : lin.relationship?.term) === 'revised_from'
+    ));
+    if (!alreadyPresent) {
+      const entry = {
+        source_asset_id: priorAssetId,
+        source_version: priorVersion,
+        relationship: 'revised_from',
+      };
+      next.asset.lineage = [...existingLineage, entry];
+      autoLineageAdded = entry;
+    }
+  }
 
   for (const topKey of ['scope', 'highest_question', 'boundaries', 'exceptions', 'misuse', 'worldview', 'value_order', 'sources', 'sections', 'relationships']) {
     if (patch[topKey] !== undefined) next[topKey] = JSON.parse(JSON.stringify(patch[topKey]));
@@ -4321,6 +4776,7 @@ function applyDraftPatch(baseDraft, rawPatch) {
     status: 'ready',
     draft: next,
     ...(appliedProposalId ? { applied_proposal_id: appliedProposalId } : {}),
+    ...(autoLineageAdded ? { auto_lineage_added: autoLineageAdded } : {}),
     changed_judgment_ids: affected.changed_judgment_ids,
     affected_by_change: affected,
     advisories: computeAdvisories(next, true),
@@ -4330,6 +4786,7 @@ function applyDraftPatch(baseDraft, rawPatch) {
 module.exports = {
   FORMAT,
   INIT_MODES,
+  INIT_TEMPLATES,
   INIT_LANGS,
   ROLE_ALIASES_EN,
   ROLE_ALIASES_ZH,
