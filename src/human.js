@@ -560,6 +560,54 @@ const ERROR_CODES = Object.freeze({
     summary: '`kdna lint` detected findings at or above the configured `--fail-on` severity threshold.',
     next: 'Inspect the reported errors, system_warnings, or craft_advisories and resolve them (or adjust --fail-on).',
   },
+  KDNA_LINT_EXT_DANGLING_JUDGMENT_REF: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'An experimental top-level extension item references a `judgment_id` that does not exist in `payload.judgments[]`.',
+    next: 'Update the extension item to reference an existing judgment id from `payload.judgments[]` or remove the dangling item.',
+  },
+  KDNA_LINT_EXT_DUPLICATE_ID: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'An experimental extension repeats an `item.id`, or an open-question `id` collides with a `payload.judgments[].id`.',
+    next: 'Assign unique item IDs within each extension carrier and keep open-question IDs disjoint from judgment IDs.',
+  },
+  KDNA_LINT_EXT_SCHEMA_INVALID: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'A top-level experimental extension violated closed schema rules (`critical: false`, `additionalProperties: false`, nesting depth <= 16, text <= 4096 chars, total <= 256 KiB, or passive hint/anchor bounds).',
+    next: 'Inspect the reported field path and fix the extension shape before compiling or packing.',
+  },
+  KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'An open-question ID appeared in `relationships[]`, violating mandatory closure isolation.',
+    next: 'Remove open-question IDs from `relationships[]`; use `related_judgment_ids` inside `ext:kdna-exp-open-questions` for non-graph reference only.',
+  },
+  KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: '`kdna lint --trace-check` detected an exemplar pair whose `accepted_after` contradicts its parent judgment statement, boundaries, or misuse warnings.',
+    next: 'Rewrite `accepted_after` (or update the parent judgment/boundaries) so the contrastive example aligns with the rule prose.',
+  },
+  KDNA_LINT_EXEMPLAR_DEGENERATE_PAIR: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: '`kdna lint --trace-check` detected an exemplar pair whose `rejected_before` and `accepted_after` are identical or placeholders after normalization.',
+    next: 'Supply a genuine contrastive before/after pair showing the concrete rejected failure and accepted revision.',
+  },
+  KDNA_LINT_EXEMPLAR_MISSING_CONTRAST: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: '`kdna lint --trace-check` detected an exemplar pair with an empty, placeholder, or too-short (< 12 meaningful chars) `contrast_note`.',
+    next: 'Write a concrete `contrast_note` (>= 12 meaningful characters) explaining why `accepted_after` beats `rejected_before`.',
+  },
+  KDNA_LINT_UNBRAKED_PLATITUDE: {
+    category: 'authoring',
+    exit_code: 0,
+    summary: '`kdna lint --trace-check` flagged positive guidance lacking judgment-level boundaries, conditional exceptions, misuse warnings, and exemplar pairs.',
+    next: 'Add an explicit boundary, conditional exception, misuse warning, or contrastive exemplar pair so the judgment carries an operational brake.',
+  },
   KDNA_ACTIVATE_EXPECT_MISMATCH: {
     category: 'source',
     exit_code: 1,
@@ -2918,6 +2966,13 @@ function renderLint(report, options = {}) {
     lines.push(`  Tier B · Mandatory Closure: max ${c.max_closure_judgment_count}/${c.total_judgments} judgments (${Math.round((c.max_catalog_ratio ?? 0) * 100)}%), max hops ${c.max_brake_hops}, max compact floor ~${c.max_estimated_floor_bytes} B (${c.status})`);
     for (const cw of c.cascade_warnings ?? []) {
       lines.push(wrap(`- [${cw.code}] ${cw.message}`, '    ', WIDTH, wrapOpts));
+    }
+  }
+  if (isObject(report.trace_check)) {
+    const tc = report.trace_check;
+    lines.push(`  Trace Check [${String(tc.status || 'clean').toUpperCase()}]: ${tc.error_count ?? 0} error(s), ${tc.warning_count ?? 0} warning(s) (exemplar_pairs=${tc.exemplar_pair_count ?? 0}, open_questions=${tc.open_question_count ?? 0}, premises=${tc.premise_count ?? 0})`);
+    for (const tw of tc.warnings ?? []) {
+      lines.push(wrap(`- [${tw.code}] ${tw.field ?? '/'}: ${tw.message ?? ''}`, '    ', WIDTH, wrapOpts));
     }
   }
   if (isObject(report.staleness)) {

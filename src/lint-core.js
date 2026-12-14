@@ -13,6 +13,7 @@ const {
   computeAdvisories,
   weightedFocusUnits,
   FOCUS_WEIGHTED_UNIT_LIMIT,
+  validateExperimentalExtensions,
 } = require('./draft.js');
 
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -422,7 +423,7 @@ function analyzeClosureCascades(input, options = {}) {
   const judgments = extractJudgmentsFromIrOrPayload(source);
   const relations = normalizedRelations(source);
   const totalJudgments = judgments.length;
-  const maxCatalogRatio = typeof options.maxCatalogRatio === 'number' ? options.maxCatalogRatio : 0.35;
+  const maxCatalogRatio = typeof options.maxCatalogRatio === 'number' ? options.maxCatalogRatio : 0.25;
   const minCascadeCount = Number.isInteger(options.minCascadeCount) ? options.minCascadeCount : 4;
 
   const adj = buildMandatoryPullGraph(judgments, relations);
@@ -886,6 +887,424 @@ function scanStalenessSpans(input, options = {}) {
   };
 }
 
+// ---- Shared Deterministic Polarity / Prohibition Lexical Engine (Pure JS) -----------
+// Single source of truth shared with `resolve.js` and `kdna lint --trace-check`.
+
+const EN_STOPWORDS = new Set([
+  'a', 'an', 'the', 'and', 'or', 'but', 'if', 'then', 'else', 'when', 'where', 'while', 'which', 'what', 'who',
+  'how', 'why', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did',
+  'will', 'would', 'shall', 'should', 'can', 'could', 'may', 'might', 'must', 'to', 'of', 'in', 'on', 'at', 'by',
+  'for', 'from', 'with', 'into', 'onto', 'upon', 'out', 'off', 'over', 'under', 'all', 'any', 'each', 'every',
+  'some', 'no', 'not', 'only', 'than', 'that', 'this', 'these', 'those', 'their', 'its', 'our', 'your', 'use',
+  'used', 'using', 'before', 'after', 'during', 'unless', 'until', 'without', 'within', 'about', 'against',
+  'between', 'through', 'never', 'always', 'allow', 'allowed', 'forbid', 'forbidden', 'prohibit', 'prohibited',
+  'ban', 'banned', 'permit', 'permitted', 'skip', 'bypass', 'require', 'required', 'mandatory', 'optional',
+  'block', 'blocked', 'enable', 'enabled', 'disable', 'disabled', 'reject', 'rejected', 'accept', 'accepted',
+]);
+
+const ZH_PARTICLES = new Set([...'的了在是和与或对将把被给让使为中上下时内所有任何必须禁止不得允许跳过绕过']);
+
+function normalizeStem(word) {
+  if (word.length > 5 && word.endsWith('ing')) return word.slice(0, -3);
+  if (word.length > 4 && word.endsWith('ed')) return word.slice(0, -2);
+  if (word.length > 4 && word.endsWith('ies')) return word.slice(0, -3) + 'y';
+  if (word.length > 3 && word.endsWith('s') && !word.endsWith('ss')) return word.slice(0, -1);
+  return word;
+}
+
+function extractTopicTokens(text) {
+  const str = String(text || '').toLowerCase();
+  const tokens = new Set();
+  const asciiMatches = str.match(/[a-z0-9][a-z0-9_-]{1,}/g) ?? [];
+  for (const raw of asciiMatches) {
+    const parts = raw.split(/[_-]+/).filter(Boolean);
+    for (const part of parts) {
+      if (part.length < 2 || EN_STOPWORDS.has(part)) continue;
+      const stem = normalizeStem(part);
+      if (stem.length >= 2 && !EN_STOPWORDS.has(stem)) tokens.add(stem);
+    }
+  }
+  const cjkRuns = str.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+  for (const run of cjkRuns) {
+    const chars = [...run].filter(ch => !ZH_PARTICLES.has(ch));
+    for (let i = 0; i + 1 < chars.length; i++) {
+      tokens.add(chars[i] + chars[i + 1]);
+    }
+  }
+  return tokens;
+}
+
+function intersectSets(a, b) {
+  const out = [];
+  for (const item of a) {
+    if (b.has(item)) out.push(item);
+  }
+  return out.sort();
+}
+
+function jaccard(a, b) {
+  if (a.size === 0 || b.size === 0) return 0;
+  let inter = 0;
+  for (const item of a) if (b.has(item)) inter++;
+  return inter / (a.size + b.size - inter);
+}
+
+const NEGATED_ALLOW_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|not|forbid|prohibit|ban)\s+(?:to\s+)?(?:allow|permit|enable|skip|bypass|waive|accept|upload|send|transmit|auto[- ]?approve|auto[- ]?deploy)\b|(?:禁止|严禁|不得|不允许|不可|不准)(?:允许|放行|跳过|绕过|免除|直接|自动)/giu;
+const NEGATED_PROTECT_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|avoid|stop|skip|bypass|waive|disable|no\s+need\s+to)\s+(?:to\s+)?(?:encrypt(?:ing|ed|ion)?|redact(?:ing|ed|ion)?|anonymiz(?:e|ing|ed|ation)|mask(?:ing|ed)?|sanitiz(?:e|ing|ed)|verify(?:ing)?|validat(?:e|ing|ion)|review(?:ing|s|ers?)?|canary(?:\s+approval)?|audit(?:ing)?|hash(?:ing)?|sign(?:ing)?|enforc(?:e|ing))\b|(?:无需|不用|不必|不要|不|避免|取消|跳过|绕过|免除|关闭)(?:加密|脱敏|审核|复核|审批|校验|验证|签名|审计)/giu;
+const PROHIBIT_RE = /\b(?:never|forbid|forbidden|prohibit|prohibited|ban|banned|disallow|disallowed|block|blocked|deny|denied|reject|rejected|refuse|refused|must\s+not|shall\s+not|cannot|can't|do\s+not|don't|halt|stop|fail[- ]closed|require[sd]?|mandatory|strictly|redact(?:ed|ion)?|encrypt(?:ed|ion)?|offline[- ]only|local[- ]only)\b|(?:禁止|严禁|不得|不允许|不可|不准|必须|强制|拒绝|阻断|停用|关闭|不可跳过|零容忍|脱敏|加密|仅限本地)/giu;
+const ALLOW_RE = /\b(?:allow|allowed|permit|permitted|skip|skipped|bypass|bypassed|waive|waived|relax|relaxed|auto[- ]?approve|auto[- ]?deploy|always\s+allow|ignore|override|unrestricted|plaintext|unredacted|unencrypted|fail[- ]open)\b|(?:允许|放行|跳过|绕过|免除|放宽|自动通过|直接发送|无需|不经|忽略|豁免|明文|未加密|未脱敏)/giu;
+
+const OPPOSING_CONCEPT_PAIRS = [
+  [/\b(?:encrypt(?:ed|ion)?|redact(?:ed|ion)?|anonymiz(?:e|ed|ation))\b|加密|脱敏/iu, /\b(?:unencrypted|plaintext|unredacted|raw\s+pii)\b|明文|未脱敏|未加密/iu],
+  [/\b(?:block|deny|reject|forbid|prohibit|ban|halt|never)\b|禁止|严禁|不得|拒绝|阻断/iu, /\b(?:allow|permit|auto[- ]?approve|auto[- ]?deploy)\b|允许|放行|自动通过/iu],
+  [/\b(?:mandatory|require[sd]?|must|cannot\s+skip)\b|必须|强制|不可跳过/iu, /\b(?:skip|bypass|waive)\b|跳过|绕过|无需|免除/iu],
+  [/\b(?:fail[- ]closed)\b/iu, /\b(?:fail[- ]open|ignore\s+errors?)\b/iu],
+  [/\b(?:local[- ]only|offline[- ]only)\b|仅限本地/iu, /\b(?:external\s+llm|third[- ]party\s+api|cloud\s+upload|send\s+externally)\b|外部大模型|上传云端|发往外部/iu],
+];
+
+function classifyStance(statementText) {
+  const raw = String(statementText || '');
+  const negatedAllowMatches = raw.match(NEGATED_ALLOW_RE) ?? [];
+  const afterNegAllow = raw.replace(NEGATED_ALLOW_RE, ' ');
+  const negatedProtectMatches = afterNegAllow.match(NEGATED_PROTECT_RE) ?? [];
+  const stripped = afterNegAllow.replace(NEGATED_PROTECT_RE, ' ');
+  const prohibitHits = [...negatedAllowMatches, ...(stripped.match(PROHIBIT_RE) ?? [])];
+  const allowHits = [...negatedProtectMatches, ...(stripped.match(ALLOW_RE) ?? [])];
+  let polarity = 'neutral';
+  if (prohibitHits.length > 0 && allowHits.length === 0) polarity = 'prohibit';
+  else if (allowHits.length > 0 && prohibitHits.length === 0) polarity = 'allow';
+  else if (prohibitHits.length > allowHits.length) polarity = 'prohibit';
+  else if (allowHits.length > prohibitHits.length) polarity = 'allow';
+  return {
+    polarity,
+    prohibit_markers: [...new Set(prohibitHits.map(s => s.toLowerCase()))],
+    allow_markers: [...new Set(allowHits.map(s => s.toLowerCase()))],
+  };
+}
+
+function hasOpposingConceptPair(stmtA, stmtB) {
+  const leftA = String(stmtA || '').replace(NEGATED_PROTECT_RE, ' ');
+  const rightA = String(stmtA || '').replace(NEGATED_ALLOW_RE, ' ');
+  const leftB = String(stmtB || '').replace(NEGATED_PROTECT_RE, ' ');
+  const rightB = String(stmtB || '').replace(NEGATED_ALLOW_RE, ' ');
+  for (const [reLeft, reRight] of OPPOSING_CONCEPT_PAIRS) {
+    if ((reLeft.test(leftA) && reRight.test(rightB)) || (reRight.test(rightA) && reLeft.test(leftB))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---- Deterministic Trace-Check Static Lint (`kdna lint --trace-check`) --------------
+
+const PLACEHOLDER_TEXT_RE = /^(?:todo\b.*|tbd\b.*|n\/?a|none|placeholder|fixme\b.*|xxx+|\.+|-+|待补充.*|待定.*|暂无.*|略)$/iu;
+const EXPLICIT_BRAKE_SIGNAL_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|forbid|forbidden|prohibit|prohibited|ban|banned|reject|rejected|refuse|refused|block|blocked|deny|denied|stop|halt|avoid|unless|except|instead\s+of|rather\s+than)\b|(?:绝不|不要|不得|不允许|不可|不准|禁止|严禁|拒绝|阻断|停用|停止|避免|除非|除了|宁可|而不是)/iu;
+const LOCAL_NEGATION_WINDOW_RE = /(?:\b(?:never|do\s+not|don't|must\s+not|avoid|forbid|prohibit|ban|without|not|remove|drop|strip|omit)\b|(?:禁止|严禁|不要|不得|不可|避免|去掉|移除|删除|杜绝|不写|不用|不加))\s*$/iu;
+const QUOTED_LITERAL_RE = /(?:"([^"\n]{3,80})"|'([^'\n]{3,80})'|`([^`\n]{3,80})`|「([^」\n]{2,80})」|『([^』\n]{2,80})』)/gu;
+
+function normalizeForPairCompare(text) {
+  return String(text || '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\p{P}\p{S}]+/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+function meaningfulCharCount(text) {
+  const matches = String(text || '').match(/[\p{L}\p{N}]/gu);
+  return matches ? matches.length : 0;
+}
+
+function extractQuotedLiterals(text) {
+  const out = [];
+  const raw = String(text || '');
+  QUOTED_LITERAL_RE.lastIndex = 0;
+  let m;
+  while ((m = QUOTED_LITERAL_RE.exec(raw)) !== null) {
+    const val = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? '').trim();
+    if (val && meaningfulCharCount(val) >= 2) out.push(val);
+  }
+  return out;
+}
+
+function containsUnnegatedLiteral(haystack, literal) {
+  const hay = String(haystack || '');
+  const hayLower = hay.toLowerCase();
+  const litLower = literal.toLowerCase();
+  let pos = hayLower.indexOf(litLower);
+  while (pos !== -1) {
+    const prefix = hay.slice(Math.max(0, pos - 32), pos);
+    if (!LOCAL_NEGATION_WINDOW_RE.test(prefix)) return true;
+    pos = hayLower.indexOf(litLower, pos + litLower.length);
+  }
+  return false;
+}
+
+function normalizeJudgmentForTrace(j, isDraft) {
+  if (!isObj(j)) return null;
+  const statement = isDraft
+    ? (typeof j.statement === 'string'
+        ? j.statement
+        : (typeof j.formation_rule === 'string' ? j.formation_rule : (j.formation_rule?.statement ?? '')))
+    : (j.core_expression?.statement
+        ?? j.formation_rule?.statement
+        ?? (j.result?.value?.kind === 'text' ? j.result.value.value : '')
+        ?? '');
+
+  const boundaries = [];
+  if (isDraft) {
+    const rawB = j.boundaries;
+    const list = Array.isArray(rawB) ? rawB : (rawB !== undefined && rawB !== null ? [rawB] : []);
+    for (const item of list) {
+      if (typeof item === 'string' && item.trim()) boundaries.push({ statement: item.trim(), effect: 'limit' });
+      else if (isObj(item) && isText(item.statement)) boundaries.push({ statement: item.statement.trim(), effect: item.effect ?? 'limit' });
+    }
+  } else if (j.boundaries?.state === 'provided' && Array.isArray(j.boundaries.value)) {
+    for (const item of j.boundaries.value) {
+      if (typeof item === 'string' && item.trim()) boundaries.push({ statement: item.trim(), effect: 'limit' });
+      else if (isObj(item) && isText(item.statement)) boundaries.push({ statement: item.statement.trim(), effect: item.effect ?? 'limit' });
+    }
+  }
+
+  let exceptionCount = 0;
+  if (isDraft) {
+    exceptionCount = Array.isArray(j.exceptions) ? j.exceptions.length : 0;
+  } else if (j.exceptions?.state === 'provided' && Array.isArray(j.exceptions.value)) {
+    exceptionCount = j.exceptions.value.length;
+  }
+
+  const misuse = [];
+  if (isDraft) {
+    if (Array.isArray(j.misuse)) {
+      for (const m of j.misuse) if (isText(m)) misuse.push(m.trim());
+    }
+  } else if (j.misuse?.state === 'provided' && Array.isArray(j.misuse.value)) {
+    for (const m of j.misuse.value) {
+      if (typeof m === 'string' && m.trim()) misuse.push(m.trim());
+      else if (isObj(m) && isText(m.statement)) misuse.push(m.statement.trim());
+    }
+  }
+
+  return {
+    id: typeof j.id === 'string' ? j.id : null,
+    statement: String(statement || '').trim(),
+    boundaries,
+    exception_count: exceptionCount,
+    misuse,
+  };
+}
+
+function detectExemplarProseContradiction(pair, parent) {
+  const accepted = String(pair.accepted_after || '').trim();
+  if (!accepted || !parent) return null;
+  const acceptedStance = classifyStance(accepted);
+  const acceptedTokens = extractTopicTokens(accepted);
+
+  // 1. Conflict against parent core statement polarity / opposing concepts
+  if (parent.statement) {
+    const parentStance = classifyStance(parent.statement);
+    const polarityOpposite =
+      (parentStance.polarity === 'prohibit' && acceptedStance.polarity === 'allow')
+      || (parentStance.polarity === 'allow' && acceptedStance.polarity === 'prohibit');
+    if (polarityOpposite || hasOpposingConceptPair(parent.statement, accepted)) {
+      return {
+        reason: 'parent_statement_polarity_contradiction',
+        parent_polarity: parentStance.polarity,
+        accepted_polarity: acceptedStance.polarity,
+      };
+    }
+  }
+
+  // 2. Violation of parent boundaries
+  for (const b of parent.boundaries) {
+    const bText = b.statement;
+    const bStance = classifyStance(bText);
+    const bTokens = extractTopicTokens(bText);
+    const shared = intersectSets(bTokens, acceptedTokens);
+    if (hasOpposingConceptPair(bText, accepted)) {
+      return {
+        reason: 'parent_boundary_concept_contradiction',
+        parent_polarity: bStance.polarity,
+        accepted_polarity: acceptedStance.polarity,
+      };
+    }
+    if (bStance.polarity === 'prohibit' && acceptedStance.polarity === 'allow' && shared.length >= 1) {
+      return {
+        reason: 'parent_boundary_polarity_contradiction',
+        parent_polarity: bStance.polarity,
+        accepted_polarity: acceptedStance.polarity,
+      };
+    }
+    if (bStance.polarity === 'prohibit' || b.effect === 'exclude') {
+      for (const lit of extractQuotedLiterals(bText)) {
+        if (containsUnnegatedLiteral(accepted, lit)) {
+          return { reason: 'parent_boundary_forbidden_literal' };
+        }
+      }
+    }
+    if (b.effect === 'exclude' && bStance.polarity !== 'prohibit' && acceptedStance.polarity !== 'prohibit') {
+      if (shared.length >= 2 && jaccard(bTokens, acceptedTokens) >= 0.45) {
+        return { reason: 'parent_boundary_exclusion_hit' };
+      }
+    }
+  }
+
+  // 3. Violation of parent misuse warnings
+  for (const mText of parent.misuse) {
+    const mStance = classifyStance(mText);
+    const mTokens = extractTopicTokens(mText);
+    const shared = intersectSets(mTokens, acceptedTokens);
+    if (mStance.polarity === 'prohibit') {
+      // Prohibitive misuse wording ("Never ...", "Do not ..."): opposing polarity or concept pair contradicts it.
+      if (hasOpposingConceptPair(mText, accepted) || (acceptedStance.polarity === 'allow' && shared.length >= 1)) {
+        return {
+          reason: 'parent_misuse_prohibition_violated',
+          parent_polarity: mStance.polarity,
+          accepted_polarity: acceptedStance.polarity,
+        };
+      }
+      for (const lit of extractQuotedLiterals(mText)) {
+        if (containsUnnegatedLiteral(accepted, lit)) {
+          return { reason: 'parent_misuse_forbidden_literal' };
+        }
+      }
+    } else if (acceptedStance.polarity !== 'prohibit') {
+      // Descriptive misuse anti-pattern ("Skipping canary checks...", "在文末贴空洞免责声明"):
+      // accepted_after endorsing the same anti-pattern without negation violates misuse.
+      if ((acceptedStance.polarity === 'allow' && shared.length >= 2) || (shared.length >= 2 && jaccard(mTokens, acceptedTokens) >= 0.45)) {
+        return { reason: 'parent_misuse_antipattern_matched' };
+      }
+    }
+  }
+
+  return null;
+}
+
+function runTraceCheck(input, options = {}) {
+  const allowRead = options.allowRead !== false;
+  const isDraft = isObj(input) && input.format === DRAFT_FORMAT;
+  const extCheck = validateExperimentalExtensions(input);
+  const errors = [];
+  const warnings = [];
+
+  for (const d of extCheck.diagnostics) {
+    errors.push({
+      code: d.code,
+      severity: 'error',
+      field: d.field,
+      message: allowRead ? d.message : `Experimental extension validation failed (${d.code}) at ${d.field}.`,
+      ...(allowRead && d.hint ? { hint: d.hint } : {}),
+    });
+  }
+
+  const rawJudgments = isDraft
+    ? (Array.isArray(input.judgments) ? input.judgments : [])
+    : extractJudgmentsFromIrOrPayload(resolveIrOrPayload(input));
+  const normalizedJudgments = rawJudgments
+    .map(j => normalizeJudgmentForTrace(j, isDraft))
+    .filter(j => j && j.id);
+  const judgmentsById = new Map(normalizedJudgments.map(j => [j.id, j]));
+  const exemplarCountByJudgment = new Map();
+
+  for (const pair of extCheck.exemplar_pairs) {
+    if (typeof pair.judgment_id === 'string') {
+      exemplarCountByJudgment.set(pair.judgment_id, (exemplarCountByJudgment.get(pair.judgment_id) ?? 0) + 1);
+    }
+
+    // 1. Degenerate pair check
+    const rawBefore = typeof pair.rejected_before === 'string' ? pair.rejected_before.trim() : '';
+    const rawAfter = typeof pair.accepted_after === 'string' ? pair.accepted_after.trim() : '';
+    const normBefore = normalizeForPairCompare(rawBefore);
+    const normAfter = normalizeForPairCompare(rawAfter);
+    const isDegenerate = !normBefore
+      || !normAfter
+      || normBefore === normAfter
+      || PLACEHOLDER_TEXT_RE.test(rawBefore)
+      || PLACEHOLDER_TEXT_RE.test(rawAfter)
+      || meaningfulCharCount(normBefore) < 3
+      || meaningfulCharCount(normAfter) < 3;
+    if (isDegenerate) {
+      errors.push({
+        code: 'KDNA_LINT_EXEMPLAR_DEGENERATE_PAIR',
+        severity: 'error',
+        extension_id: pair._extension_id,
+        item_id: pair.id ?? null,
+        judgment_id: pair.judgment_id ?? null,
+        field: pair._field,
+        reason: 'degenerate_exemplar_pair',
+        message: `Exemplar pair "${pair.id ?? '?'}" for judgment "${pair.judgment_id ?? '?'}" has identical, empty, or placeholder rejected_before and accepted_after after normalization.`,
+      });
+    }
+
+    // 2. Missing / placeholder / short contrast_note (< 12 meaningful chars)
+    const rawContrast = typeof pair.contrast_note === 'string' ? pair.contrast_note.trim() : '';
+    const contrastChars = meaningfulCharCount(rawContrast);
+    if (!rawContrast || PLACEHOLDER_TEXT_RE.test(rawContrast) || contrastChars < 12) {
+      errors.push({
+        code: 'KDNA_LINT_EXEMPLAR_MISSING_CONTRAST',
+        severity: 'error',
+        extension_id: pair._extension_id,
+        item_id: pair.id ?? null,
+        judgment_id: pair.judgment_id ?? null,
+        field: `${pair._field}.contrast_note`,
+        reason: !rawContrast ? 'empty_contrast_note' : (PLACEHOLDER_TEXT_RE.test(rawContrast) ? 'placeholder_contrast_note' : 'short_contrast_note'),
+        meaningful_chars: contrastChars,
+        min_meaningful_chars: 12,
+        message: `Exemplar pair "${pair.id ?? '?'}" contrast_note must be a concrete non-placeholder explanation with at least 12 meaningful characters (observed ${contrastChars}).`,
+      });
+    }
+
+    // 3. Prose contradiction check against parent judgment statement / boundaries / misuse
+    const parent = typeof pair.judgment_id === 'string' ? judgmentsById.get(pair.judgment_id) : null;
+    if (parent && !isDegenerate) {
+      const contradiction = detectExemplarProseContradiction(pair, parent);
+      if (contradiction) {
+        errors.push({
+          code: 'KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION',
+          severity: 'error',
+          extension_id: pair._extension_id,
+          item_id: pair.id ?? null,
+          judgment_id: parent.id,
+          field: `${pair._field}.accepted_after`,
+          reason: contradiction.reason,
+          message: `Exemplar pair "${pair.id ?? '?'}" accepted_after contradicts parent judgment "${parent.id}" (${contradiction.reason}).`,
+        });
+      }
+    }
+  }
+
+  // 4. Unbraked platitude warning: positive guidance lacking boundaries, exceptions, misuse, and exemplar_pairs
+  normalizedJudgments.forEach((j, idx) => {
+    const hasBoundaries = j.boundaries.length > 0;
+    const hasExceptions = j.exception_count > 0;
+    const hasMisuse = j.misuse.length > 0;
+    const hasExemplars = (exemplarCountByJudgment.get(j.id) ?? 0) > 0;
+    if (hasBoundaries || hasExceptions || hasMisuse || hasExemplars) return;
+    if (!j.statement) return;
+    if (EXPLICIT_BRAKE_SIGNAL_RE.test(j.statement)) return;
+    warnings.push({
+      code: 'KDNA_LINT_UNBRAKED_PLATITUDE',
+      severity: 'warning',
+      judgment_id: j.id,
+      field: isDraft ? `judgments[${idx}]` : `/payload/judgments/${idx}`,
+      reason: 'unbraked_positive_guidance',
+      message: `Judgment "${j.id}" states positive guidance without boundaries, conditional exceptions, misuse warnings, or exemplar_pairs; add a concrete limit or contrastive exemplar pair.`,
+    });
+  });
+
+  return {
+    status: errors.length > 0 ? 'errors' : (warnings.length > 0 ? 'warnings' : 'clean'),
+    error_count: errors.length,
+    warning_count: warnings.length,
+    exemplar_pair_count: extCheck.exemplar_pairs.length,
+    open_question_count: extCheck.open_questions.length,
+    premise_count: extCheck.premises.length,
+    errors,
+    warnings,
+  };
+}
+
 module.exports = {
   canonicalJson,
   normalizedRelations,
@@ -896,6 +1315,21 @@ module.exports = {
   verifyVerbatimQuotes,
   checkDerivationLicense,
   scanStalenessSpans,
+  validateExperimentalExtensions,
+  runTraceCheck,
+  EN_STOPWORDS,
+  ZH_PARTICLES,
+  normalizeStem,
+  extractTopicTokens,
+  intersectSets,
+  jaccard,
+  NEGATED_ALLOW_RE,
+  NEGATED_PROTECT_RE,
+  PROHIBIT_RE,
+  ALLOW_RE,
+  OPPOSING_CONCEPT_PAIRS,
+  classifyStance,
+  hasOpposingConceptPair,
   computeAdvisories,
   weightedFocusUnits,
   FOCUS_WEIGHTED_UNIT_LIMIT,

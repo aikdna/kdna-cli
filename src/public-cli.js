@@ -10,6 +10,7 @@ const {
 } = require('./draft.js');
 const {
   systemWarnings, affectedByChange, analyzeClosureCascades, scanStalenessSpans,
+  validateExperimentalExtensions, runTraceCheck,
 } = require('./lint-core.js');
 const {
   validateAttributionTrace, validateProposalEnvelope, compileProposalsFromAttribution,
@@ -152,13 +153,14 @@ const COMMAND_HELP = {
     '  field with a hint, and reports non-blocking structural craft advisories when valid.',
   ],
   lint: [
-    'kdna lint <file.kdna | draft.json | authored.json> [--closure|--no-closure]',
+    'kdna lint <file.kdna | draft.json | authored.json> [--closure|--no-closure] [--trace-check]',
     '  [--staleness [--as-of <YYYY-MM-DD>] [--stale-after-days <N>]]',
     '  [--fail-on error|system|advisory] [--allow-read] [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
     '  Unified read-only health check: Tier A structural errors (exit 1), Tier B 5-class system-integrity',
     '  graph warnings + weighted craft advisories + single-snapshot mandatory closure floor & BFS cascade',
-    '  bridge-edge attribution (default exit 0 unless --fail-on system|advisory), and opt-in Tier C',
+    '  bridge-edge attribution (default exit 0 unless --fail-on system|advisory), opt-in --trace-check',
+    '  static exemplar-pair/open-question/premise checks (zero LLM calls), and opt-in Tier C',
     '  --staleness span locators (exit 0, zero synthetic diffs). Never quotes .kdna prose without --allow-read.',
   ],
   create: [
@@ -494,7 +496,7 @@ function parse(argv) {
     '--report-only', '--force',
     '--json', '--session',
     '--system', '--compact', '--example', '--verbose', '--metadata',
-    '--closure', '--no-closure', '--staleness',
+    '--closure', '--no-closure', '--staleness', '--trace-check',
     '--no-wrap', '--no-checksums', '--list',
     '--password-prompt', '--left-password-prompt', '--right-password-prompt',
   ]);
@@ -585,7 +587,7 @@ function parse(argv) {
   const allowed = command === 'init' ? ['--output', '--mode', '--lang', '--example', '--json']
     : command === 'compile' ? ['--output', '--format', '--no-wrap', '--json']
     : command === 'validate-input' ? ['--format', '--no-wrap', '--json']
-    : command === 'lint' ? ['--closure', '--no-closure', '--staleness', '--as-of', '--stale-after-days', '--fail-on', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
+    : command === 'lint' ? ['--closure', '--no-closure', '--trace-check', '--staleness', '--as-of', '--stale-after-days', '--fail-on', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'create' ? ['--output', '--allow-create', '--allow-compressed-protected', '--json', '--draft', '--compression', '--format', '--no-wrap', '--no-checksums']
     : command === 'export-draft' ? ['--output', '--allow-lossy', '--allow-source', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'draft-patch' ? ['--patch', '--output', '--format', '--no-wrap', '--json']
@@ -2561,6 +2563,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   if (command === 'lint') {
     const runClosure = options['--no-closure'] !== true;
     const runStaleness = options['--staleness'] === true;
+    const runTrace = options['--trace-check'] === true;
     const failOn = options['--fail-on'] ?? 'error';
     const allowReadLint = options['--allow-read'] === true;
     const staleAfterDays = options['--stale-after-days'] !== undefined ? Number(options['--stale-after-days']) : 365;
@@ -2575,10 +2578,10 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     assertActive();
     const isKdnaContainer = file.toLowerCase().endsWith('.kdna') || (probeBytes.length >= 4 && probeBytes[0] === 0x50 && probeBytes[1] === 0x4b);
 
-    const decideLintExit = (errors, sysWarns, closureInfo, craftAdvisories) => {
-      if (errors.length > 0) return 1;
+    const decideLintExit = (errors, sysWarns, closureInfo, craftAdvisories, traceInfo = null) => {
+      if (errors.length > 0 || (traceInfo?.error_count ?? 0) > 0) return 1;
       const hasSystem = (sysWarns?.warning_count ?? 0) > 0 || ((closureInfo?.cascade_warnings?.length ?? 0) > 0);
-      const hasAdvisory = craftAdvisories.length > 0;
+      const hasAdvisory = craftAdvisories.length > 0 || ((traceInfo?.warning_count ?? 0) > 0);
       if (failOn === 'system' && hasSystem) return 1;
       if (failOn === 'advisory' && (hasSystem || hasAdvisory)) return 1;
       return 0;
@@ -2605,6 +2608,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           system_warnings: { status: 'clean', warning_count: 0, warnings: [] },
           craft_advisories: [],
           ...(runClosure ? { closure: null } : {}),
+          ...(runTrace ? { trace_check: null } : {}),
           ...(runStaleness ? { staleness: null } : {}),
           action_authorized: false,
         };
@@ -2643,6 +2647,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           sources: nodes.filter(n => n.role === 'source' && n.value).map(n => n.value),
           source_uses: nodes.filter(n => n.role === 'source_use' && n.value).map(n => n.value),
           relationships: Array.isArray(view.ir?.relationships) ? view.ir.relationships : [],
+          extensions: Array.isArray(decl.extensions) ? decl.extensions : [],
           judgments: nodes.filter(n => n.role === 'judgment' && n.value).map(n => n.value),
         },
       };
@@ -2654,17 +2659,26 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         ? rawAdvisories
         : rawAdvisories.map(a => ({ code: a.code, path: a.path }));
       const closure = runClosure ? analyzeClosureCascades(view.ir) : null;
+      const traceCheck = runTrace ? runTraceCheck(view.ir, { allowRead: allowReadLint }) : null;
+      const containerErrors = traceCheck
+        ? traceCheck.errors
+        : validateExperimentalExtensions(view.ir).diagnostics.map(d => ({
+            code: d.code,
+            severity: 'error',
+            field: d.field,
+            message: allowReadLint ? d.message : `Experimental extension validation failed (${d.code}) at ${d.field}.`,
+          }));
       const staleness = runStaleness
         ? scanStalenessSpans(
             { manifest: syntheticInput.manifest, ir: view.ir },
             { asOf, staleAfterDays, allowRead: allowReadLint },
           )
         : null;
-      const exitCode = decideLintExit([], sys, closure, safeAdvisories);
-      const hasWarnings = sys.warning_count > 0 || safeAdvisories.length > 0 || (closure?.cascade_warnings?.length ?? 0) > 0;
+      const exitCode = decideLintExit(containerErrors, sys, closure, safeAdvisories, traceCheck);
+      const hasWarnings = sys.warning_count > 0 || safeAdvisories.length > 0 || (closure?.cascade_warnings?.length ?? 0) > 0 || (traceCheck?.warning_count ?? 0) > 0;
       const report = {
         format: 'kdna.lint/1',
-        status: hasWarnings ? 'warnings' : 'clean',
+        status: containerErrors.length > 0 ? 'errors' : (hasWarnings ? 'warnings' : 'clean'),
         target_kind: 'container',
         asset: {
           asset_id: view.asset?.asset_id ?? null,
@@ -2675,10 +2689,11 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         fail_on: failOn,
         threshold_exceeded: exitCode !== 0,
         read_disclosed: allowReadLint,
-        errors: [],
+        errors: containerErrors,
         system_warnings: sys,
         craft_advisories: safeAdvisories,
         ...(runClosure ? { closure } : {}),
+        ...(runTrace ? { trace_check: traceCheck } : {}),
         ...(runStaleness ? { staleness } : {}),
         action_authorized: false,
       };
@@ -2704,6 +2719,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         system_warnings: { status: 'clean', warning_count: 0, warnings: [] },
         craft_advisories: [],
         ...(runClosure ? { closure: null } : {}),
+        ...(runTrace ? { trace_check: null } : {}),
         ...(runStaleness ? { staleness: null } : {}),
         action_authorized: false,
       };
@@ -2715,14 +2731,16 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const sys = systemWarnings(compiled.payload);
     const advisories = checked.advisories ?? [];
     const closure = runClosure ? analyzeClosureCascades(compiled.payload) : null;
+    const traceCheck = runTrace ? runTraceCheck(unwrapped, { allowRead: true }) : null;
+    const draftErrors = traceCheck ? traceCheck.errors : [];
     const staleness = runStaleness
       ? scanStalenessSpans(unwrapped, { asOf, staleAfterDays, allowRead: true })
       : null;
-    const exitCode = decideLintExit([], sys, closure, advisories);
-    const hasWarnings = sys.warning_count > 0 || advisories.length > 0 || (closure?.cascade_warnings?.length ?? 0) > 0;
+    const exitCode = decideLintExit(draftErrors, sys, closure, advisories, traceCheck);
+    const hasWarnings = sys.warning_count > 0 || advisories.length > 0 || (closure?.cascade_warnings?.length ?? 0) > 0 || (traceCheck?.warning_count ?? 0) > 0;
     const report = {
       format: 'kdna.lint/1',
-      status: hasWarnings ? 'warnings' : 'clean',
+      status: draftErrors.length > 0 ? 'errors' : (hasWarnings ? 'warnings' : 'clean'),
       target_kind: checked.input_kind ?? 'draft',
       asset: {
         asset_id: compiled.manifest?.asset_id ?? null,
@@ -2731,10 +2749,11 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       judgment_count: checked.judgment_count ?? 0,
       fail_on: failOn,
       threshold_exceeded: exitCode !== 0,
-      errors: [],
+      errors: draftErrors,
       system_warnings: sys,
       craft_advisories: advisories,
       ...(runClosure ? { closure } : {}),
+      ...(runTrace ? { trace_check: traceCheck } : {}),
       ...(runStaleness ? { staleness } : {}),
       action_authorized: false,
     };
