@@ -53,6 +53,32 @@ const FOCUS_GRAPHEMES = typeof Intl === 'object' && typeof Intl.Segmenter === 'f
   : null;
 const SOURCE_PROVENANCE_EXTENSION_ID = 'ext:kdna-source-provenance';
 const SOURCE_PROVENANCE_DEFINITION = 'kdna.provenance.sources/1.0.0';
+const EXP_EXEMPLAR_PAIRS_EXTENSION_ID = 'ext:kdna-exp-exemplar-pairs';
+const EXP_EXEMPLAR_PAIRS_DEFINITION = 'kdna.exp.exemplar-pairs/0.1';
+const EXP_OPEN_QUESTIONS_EXTENSION_ID = 'ext:kdna-exp-open-questions';
+const EXP_OPEN_QUESTIONS_DEFINITION = 'kdna.exp.open-questions/0.1';
+const EXP_PREMISES_EXTENSION_ID = 'ext:kdna-exp-premises';
+const EXP_PREMISES_DEFINITION = 'kdna.exp.premises/0.1';
+const EXP_CARRIER_MAX_DEPTH = 16;
+const EXP_CARRIER_MAX_TEXT_CHARS = 4096;
+const EXP_CARRIER_MAX_TOTAL_BYTES = 256 * 1024;
+const EXP_EXEMPLAR_PAIRS_MAX_ITEMS = 128;
+const EXP_OPEN_QUESTIONS_MAX_ITEMS = 512;
+const EXP_PREMISES_MAX_ITEMS = 128;
+const EXP_CARRIERS_BY_ID = Object.freeze({
+  [EXP_EXEMPLAR_PAIRS_EXTENSION_ID]: EXP_EXEMPLAR_PAIRS_DEFINITION,
+  [EXP_OPEN_QUESTIONS_EXTENSION_ID]: EXP_OPEN_QUESTIONS_DEFINITION,
+  [EXP_PREMISES_EXTENSION_ID]: EXP_PREMISES_DEFINITION,
+});
+const EXP_CARRIERS_BY_DEF = Object.freeze({
+  [EXP_EXEMPLAR_PAIRS_DEFINITION]: EXP_EXEMPLAR_PAIRS_EXTENSION_ID,
+  [EXP_OPEN_QUESTIONS_DEFINITION]: EXP_OPEN_QUESTIONS_EXTENSION_ID,
+  [EXP_PREMISES_DEFINITION]: EXP_PREMISES_EXTENSION_ID,
+});
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const EXEC_HINT_RE = /(?:^|\s)#!\/|\$\([^)]+\)|(?:^|\s)(?:bash|sh|zsh|dash|powershell|pwsh|cmd)\s+(?:-c|\/c|-command)\b|\|\s*(?:sh|bash|zsh|dash|python3?|node|perl|pwsh|powershell)\b|(?:&&|\|\|)\s*[a-z0-9_./-]+|;\s*(?:rm|curl|wget|bash|sh|python3?|node|perl|nc|chmod|chown|sudo)\b|<script\b|\b(?:eval|exec|execSync|spawnSync|Function)\s*\(|`[^`]*(?:\|\s*(?:sh|bash)|&&|\|\||;\s*rm\b|\b(?:curl|wget)\s+)[^`]*`/iu;
+const EMBEDDED_BINARY_RE = /\bdata:[^;\s]+;base64,/iu;
+const FORBIDDEN_MEDIA_TYPE_RE = /^(?:audio|video)\//iu;
 const LIFECYCLE_STATUSES = new Set(['active', 'deprecated', 'superseded', 'withdrawn']);
 const SINGLE_ROLE_METHOD_DEFAULTS = Object.freeze({
   experience: 'lesson',
@@ -852,9 +878,15 @@ function isValidSemanticValue(sv, depth = 0) {
   if (sv.kind === 'text') return keys.length === 2 && typeof sv.value === 'string' && isWellFormedString(sv.value);
   if (sv.kind === 'list') return keys.length === 2 && Array.isArray(sv.items) && sv.items.every(item => isValidSemanticValue(item, depth + 1));
   if (sv.kind === 'record') {
-    return keys.length === 2
-      && Array.isArray(sv.fields)
-      && sv.fields.every(f => isObj(f) && Object.keys(f).length === 2 && isCoreIdentifier(f.name) && isValidSemanticValue(f.value, depth + 1));
+    if (keys.length !== 2 || !Array.isArray(sv.fields)) return false;
+    const seenFieldNames = new Set();
+    for (const f of sv.fields) {
+      if (!isObj(f) || Object.keys(f).length !== 2 || !isCoreIdentifier(f.name) || seenFieldNames.has(f.name) || !isValidSemanticValue(f.value, depth + 1)) {
+        return false;
+      }
+      seenFieldNames.add(f.name);
+    }
+    return true;
   }
   return false;
 }
@@ -902,6 +934,467 @@ function fromSemanticValue(sv, depth = 0) {
     return out;
   }
   return sv;
+}
+
+function canonicalJsonLocal(value) {
+  if (Array.isArray(value)) return '[' + value.map(canonicalJsonLocal).join(',') + ']';
+  if (value !== null && typeof value === 'object') {
+    return '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + canonicalJsonLocal(value[k])).join(',') + '}';
+  }
+  return JSON.stringify(value === undefined ? null : value);
+}
+
+function isValidCalendarDate(value) {
+  if (typeof value !== 'string' || !DATE_ONLY_RE.test(value)) return false;
+  const ms = Date.parse(`${value}T00:00:00Z`);
+  if (!Number.isFinite(ms)) return false;
+  return new Date(ms).toISOString().slice(0, 10) === value;
+}
+
+function isValidUtcTimestamp(value) {
+  if (typeof value !== 'string' || !ISO.test(value)) return false;
+  if (!isValidCalendarDate(value.slice(0, 10))) return false;
+  return Number.isFinite(Date.parse(value));
+}
+
+function isExperimentalCarrierExtension(ext) {
+  if (!isObj(ext)) return false;
+  const id = typeof ext.id === 'string' ? ext.id : '';
+  const def = typeof ext.definition === 'string' ? ext.definition : '';
+  return Object.hasOwn(EXP_CARRIERS_BY_ID, id)
+    || Object.hasOwn(EXP_CARRIERS_BY_DEF, def)
+    || id.startsWith('ext:kdna-exp-')
+    || def.startsWith('kdna.exp.');
+}
+
+function inspectLogicalValueConstraints(value, pathBase, out, depth = 0) {
+  if (depth > EXP_CARRIER_MAX_DEPTH) {
+    out.push(diag(pathBase, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${pathBase} exceeds maximum logical nesting depth (${EXP_CARRIER_MAX_DEPTH}).`, `Keep experimental extension JSON nesting depth <= ${EXP_CARRIER_MAX_DEPTH}.`));
+    return false;
+  }
+  if (value === null || typeof value === 'boolean') return true;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      out.push(diag(pathBase, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${pathBase} must be a finite number.`, 'Use finite JSON numbers only.'));
+      return false;
+    }
+    return true;
+  }
+  if (typeof value === 'string') {
+    if (!isWellFormedString(value)) {
+      out.push(diag(pathBase, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${pathBase} contains unpaired UTF-16 surrogates.`, 'Provide well-formed Unicode text.'));
+      return false;
+    }
+    if ([...value].length > EXP_CARRIER_MAX_TEXT_CHARS) {
+      out.push(diag(pathBase, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${pathBase} exceeds ${EXP_CARRIER_MAX_TEXT_CHARS} characters.`, `Keep experimental extension text fields <= ${EXP_CARRIER_MAX_TEXT_CHARS} characters.`));
+      return false;
+    }
+    return true;
+  }
+  if (Array.isArray(value)) {
+    let ok = true;
+    for (let i = 0; i < value.length; i++) {
+      if (!inspectLogicalValueConstraints(value[i], `${pathBase}[${i}]`, out, depth + 1)) ok = false;
+    }
+    return ok;
+  }
+  if (isObj(value)) {
+    let ok = true;
+    for (const [k, v] of Object.entries(value)) {
+      if (!isCoreIdentifier(k)) {
+        out.push(diag(`${pathBase}.${k}`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `Key "${k}" is not a valid Core Identifier (1..256 UTF-8 bytes, no control characters).`, 'Use valid Identifier keys.'));
+        ok = false;
+        continue;
+      }
+      if (!inspectLogicalValueConstraints(v, `${pathBase}.${k}`, out, depth + 1)) ok = false;
+    }
+    return ok;
+  }
+  out.push(diag(pathBase, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${pathBase} is not a valid JSON value.`, 'Use JSON primitives, arrays, and plain objects.'));
+  return false;
+}
+
+function validateAllowedKeys(obj, allowedList, fieldBase, out) {
+  const allowed = new Set(allowedList);
+  let ok = true;
+  for (const k of Object.keys(obj)) {
+    if (!allowed.has(k)) {
+      out.push(diag(`${fieldBase}.${k}`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `Unknown field "${k}" in ${fieldBase} (additionalProperties: false).`, `Allowed keys: ${allowedList.join(', ')}.`));
+      ok = false;
+    }
+  }
+  return ok;
+}
+
+function validateExperimentalExtensions(input) {
+  const diagnostics = [];
+  const exemplarPairs = [];
+  const openQuestions = [];
+  const premises = [];
+  const openQuestionIds = new Set();
+
+  if (!isObj(input)) {
+    return { diagnostics, exemplar_pairs: exemplarPairs, open_questions: openQuestions, premises, open_question_ids: openQuestionIds, total_bytes: 0 };
+  }
+
+  let extensions = [];
+  let judgments = [];
+  let relationships = [];
+  let extFieldBase = '/payload/extensions';
+  let relFieldBase = '/payload/relationships';
+  let isDraftInput = false;
+
+  if (input.format === FORMAT) {
+    isDraftInput = true;
+    extensions = Array.isArray(input.asset?.extensions) ? input.asset.extensions : [];
+    judgments = Array.isArray(input.judgments) ? input.judgments.filter(isObj) : [];
+    relationships = Array.isArray(input.relationships) ? input.relationships.filter(isObj) : [];
+    extFieldBase = 'asset.extensions';
+    relFieldBase = 'relationships';
+  } else if (Array.isArray(input.nodes)) {
+    const decl = input.nodes.find(n => n?.role === 'asset_declaration')?.value ?? {};
+    extensions = Array.isArray(decl.extensions) ? decl.extensions : [];
+    judgments = input.nodes.filter(n => n?.role === 'judgment' && isObj(n.value)).map(n => n.value);
+    relationships = Array.isArray(input.relationships)
+      ? input.relationships
+      : input.nodes.filter(n => n?.role === 'relationship' && isObj(n.value)).map(n => n.value);
+  } else if (isObj(input.payload)) {
+    extensions = Array.isArray(input.payload.extensions) ? input.payload.extensions : [];
+    judgments = Array.isArray(input.payload.judgments) ? input.payload.judgments.filter(isObj) : [];
+    relationships = Array.isArray(input.payload.relationships) ? input.payload.relationships.filter(isObj) : [];
+  } else if (Array.isArray(input.judgments) || Array.isArray(input.extensions)) {
+    extensions = Array.isArray(input.extensions) ? input.extensions : [];
+    judgments = Array.isArray(input.judgments) ? input.judgments.filter(isObj) : [];
+    relationships = Array.isArray(input.relationships) ? input.relationships.filter(isObj) : [];
+  }
+
+  const judgmentIds = new Set(judgments.map(j => j?.id).filter(id => typeof id === 'string' && id.trim() !== ''));
+  const expNormalizedForSizing = [];
+
+  extensions.forEach((ext, extIdx) => {
+    if (!isExperimentalCarrierExtension(ext)) return;
+    const ep = `${extFieldBase}[${extIdx}]`;
+
+    // Enforce closed $defs.Extension keys and critical: false ONLY.
+    validateAllowedKeys(ext, ['id', 'critical', 'definition', 'value'], ep, diagnostics);
+    if (isDraftInput ? (ext.critical !== undefined && ext.critical !== false) : ext.critical !== false) {
+      diagnostics.push(diag(`${ep}.critical`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ep}.critical must be false (critical: true is forbidden for 0.6.x experimental carriers).`, 'Set critical: false.'));
+    }
+
+    const expectedDef = Object.hasOwn(EXP_CARRIERS_BY_ID, ext.id) ? EXP_CARRIERS_BY_ID[ext.id] : null;
+    const expectedId = Object.hasOwn(EXP_CARRIERS_BY_DEF, ext.definition) ? EXP_CARRIERS_BY_DEF[ext.definition] : null;
+    if (!expectedDef || !expectedId || ext.definition !== expectedDef || ext.id !== expectedId) {
+      diagnostics.push(diag(ep, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ep} declares mismatched or unknown experimental carrier (${String(ext.id)} / ${String(ext.definition)}).`, `Use exact (id, definition) pairs: (${EXP_EXEMPLAR_PAIRS_EXTENSION_ID}, ${EXP_EXEMPLAR_PAIRS_DEFINITION}), (${EXP_OPEN_QUESTIONS_EXTENSION_ID}, ${EXP_OPEN_QUESTIONS_DEFINITION}), or (${EXP_PREMISES_EXTENSION_ID}, ${EXP_PREMISES_DEFINITION}).`));
+      return;
+    }
+
+    if (ext.value === undefined) {
+      diagnostics.push(diag(`${ep}.value`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ep}.value is required.`, 'Provide { schema_version: "0.1", items: [...] }.'));
+      return;
+    }
+
+    // Decode SemanticValue when pre-encoded (ensuring no duplicate ValueField.name) or validate plain JSON.
+    let decoded;
+    if (isObj(ext.value) && typeof ext.value.kind === 'string' && ['null', 'boolean', 'number', 'text', 'list', 'record'].includes(ext.value.kind)) {
+      if (!isValidSemanticValue(ext.value)) {
+        diagnostics.push(diag(`${ep}.value`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ep}.value is not a valid Core SemanticValue (check types, Identifier keys, and duplicate ValueField.name).`, 'Provide a valid SemanticValue or plain JSON object.'));
+        return;
+      }
+      decoded = fromSemanticValue(ext.value);
+    } else {
+      try {
+        toSemanticValue(ext.value);
+      } catch {
+        diagnostics.push(diag(`${ep}.value`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ep}.value cannot be encoded as a valid Core SemanticValue.`, 'Use JSON primitives, arrays, and plain objects with valid Identifier keys.'));
+        return;
+      }
+      decoded = ext.value;
+    }
+
+    expNormalizedForSizing.push({
+      id: ext.id,
+      critical: false,
+      definition: ext.definition,
+      value: decoded,
+    });
+
+    if (!inspectLogicalValueConstraints(decoded, `${ep}.value`, diagnostics, 0)) {
+      // Continue structural checks where safe only if decoded is an object; depth/size errors are already recorded.
+      if (!isObj(decoded)) return;
+    }
+    if (!isObj(decoded)) {
+      diagnostics.push(diag(`${ep}.value`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ep}.value must be an object { schema_version: "0.1", items: [...] }.`, 'Provide { schema_version: "0.1", items: [...] }.'));
+      return;
+    }
+    validateAllowedKeys(decoded, ['schema_version', 'items'], `${ep}.value`, diagnostics);
+    if (decoded.schema_version !== '0.1') {
+      diagnostics.push(diag(`${ep}.value.schema_version`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ep}.value.schema_version must be "0.1".`, 'Set schema_version: "0.1".'));
+    }
+    if (!Array.isArray(decoded.items)) {
+      diagnostics.push(diag(`${ep}.value.items`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ep}.value.items must be an array.`, 'Provide items: [...].'));
+      return;
+    }
+
+    const seenItemIds = new Set();
+
+    if (ext.id === EXP_EXEMPLAR_PAIRS_EXTENSION_ID) {
+      if (decoded.items.length > EXP_EXEMPLAR_PAIRS_MAX_ITEMS) {
+        diagnostics.push(diag(`${ep}.value.items`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ep}.value.items has ${decoded.items.length} entries (maximum ${EXP_EXEMPLAR_PAIRS_MAX_ITEMS}).`, `Keep exemplar pair count <= ${EXP_EXEMPLAR_PAIRS_MAX_ITEMS}.`));
+      }
+      const allowedItemKeys = ['id', 'judgment_id', 'kind', 'context', 'rejected_before', 'accepted_after', 'contrast_note', 'artifact_anchor'];
+      decoded.items.forEach((item, idx) => {
+        const ip = `${ep}.value.items[${idx}]`;
+        if (!isObj(item)) {
+          diagnostics.push(diag(ip, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip} must be an object.`, `Allowed keys: ${allowedItemKeys.join(', ')}.`));
+          return;
+        }
+        validateAllowedKeys(item, allowedItemKeys, ip, diagnostics);
+        if (!isCoreIdentifier(item.id)) {
+          diagnostics.push(diag(`${ip}.id`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.id must be a valid Core Identifier.`, 'Provide a unique identifier such as "ep:1".'));
+        } else if (seenItemIds.has(item.id)) {
+          diagnostics.push(diag(`${ip}.id`, 'KDNA_LINT_EXT_DUPLICATE_ID', `Duplicate exemplar pair id "${item.id}" in ${ext.id}.`, 'Each item.id within an experimental carrier must be unique.'));
+        } else {
+          seenItemIds.add(item.id);
+        }
+
+        if (!isCoreIdentifier(item.judgment_id)) {
+          diagnostics.push(diag(`${ip}.judgment_id`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.judgment_id must be a valid Core Identifier.`, 'Reference an existing judgment id from payload.judgments[].'));
+        } else if (judgmentIds.size > 0 && !judgmentIds.has(item.judgment_id)) {
+          diagnostics.push(diag(`${ip}.judgment_id`, 'KDNA_LINT_EXT_DANGLING_JUDGMENT_REF', `${ip}.judgment_id "${item.judgment_id}" does not match any judgment id in payload.judgments[].`, 'Reference a declared judgment id in this asset.'));
+        }
+
+        if (item.kind !== 'observed' && item.kind !== 'illustrative') {
+          diagnostics.push(diag(`${ip}.kind`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.kind must be "observed" or "illustrative".`, 'Set kind to "observed" or "illustrative".'));
+        }
+        for (const reqText of ['context', 'rejected_before', 'accepted_after']) {
+          if (!isText(item[reqText])) {
+            diagnostics.push(diag(`${ip}.${reqText}`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.${reqText} must be a non-empty string.`, `Provide a non-empty ${reqText} string.`));
+          }
+        }
+        if (typeof item.contrast_note !== 'string') {
+          diagnostics.push(diag(`${ip}.contrast_note`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.contrast_note must be a string.`, 'Provide a contrast_note explaining why accepted_after beats rejected_before.'));
+        }
+        if (item.artifact_anchor !== undefined) {
+          const ap = `${ip}.artifact_anchor`;
+          if (!isObj(item.artifact_anchor)) {
+            diagnostics.push(diag(ap, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ap} must be an object { media_type, digest, locator_note }.`, 'Provide passive anchor metadata only.'));
+          } else {
+            validateAllowedKeys(item.artifact_anchor, ['media_type', 'digest', 'locator_note'], ap, diagnostics);
+            if (!isText(item.artifact_anchor.media_type) || FORBIDDEN_MEDIA_TYPE_RE.test(item.artifact_anchor.media_type.trim()) || EMBEDDED_BINARY_RE.test(item.artifact_anchor.media_type)) {
+              diagnostics.push(diag(`${ap}.media_type`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ap}.media_type must be a passive non-audio/non-video media type (no embedded binaries).`, 'Use e.g. "text/x-diff", "text/markdown", or "application/json".'));
+            }
+            if (typeof item.artifact_anchor.digest !== 'string' || !DIGEST_RE.test(item.artifact_anchor.digest)) {
+              diagnostics.push(diag(`${ap}.digest`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ap}.digest must be a lowercase "sha256:<64-hex>" digest.`, 'Provide a lowercase sha256:<64-hex> digest.'));
+            }
+            if (!isText(item.artifact_anchor.locator_note) || EMBEDDED_BINARY_RE.test(item.artifact_anchor.locator_note)) {
+              diagnostics.push(diag(`${ap}.locator_note`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ap}.locator_note must be a passive non-empty locator note without embedded binary data URIs.`, 'Describe the artifact location without embedding raw binary payloads.'));
+            }
+          }
+        }
+        exemplarPairs.push({ ...item, _field: ip, _extension_id: ext.id });
+      });
+    } else if (ext.id === EXP_OPEN_QUESTIONS_EXTENSION_ID) {
+      if (decoded.items.length > EXP_OPEN_QUESTIONS_MAX_ITEMS) {
+        diagnostics.push(diag(`${ep}.value.items`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ep}.value.items has ${decoded.items.length} entries (maximum ${EXP_OPEN_QUESTIONS_MAX_ITEMS}).`, `Keep open_questions count <= ${EXP_OPEN_QUESTIONS_MAX_ITEMS}.`));
+      }
+      const allowedItemKeys = ['id', 'question', 'state', 'scope_note', 'related_judgment_ids', 'basis', 'recorded_at'];
+      decoded.items.forEach((item, idx) => {
+        const ip = `${ep}.value.items[${idx}]`;
+        if (!isObj(item)) {
+          diagnostics.push(diag(ip, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip} must be an object.`, `Allowed keys: ${allowedItemKeys.join(', ')}.`));
+          return;
+        }
+        validateAllowedKeys(item, allowedItemKeys, ip, diagnostics);
+        if (!isCoreIdentifier(item.id)) {
+          diagnostics.push(diag(`${ip}.id`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.id must be a valid Core Identifier.`, 'Provide a unique open-question identifier such as "oq:1".'));
+        } else {
+          if (seenItemIds.has(item.id)) {
+            diagnostics.push(diag(`${ip}.id`, 'KDNA_LINT_EXT_DUPLICATE_ID', `Duplicate open-question id "${item.id}" in ${ext.id}.`, 'Each item.id within open_questions must be unique.'));
+          } else {
+            seenItemIds.add(item.id);
+          }
+          if (judgmentIds.has(item.id)) {
+            diagnostics.push(diag(`${ip}.id`, 'KDNA_LINT_EXT_DUPLICATE_ID', `Open-question id "${item.id}" collides with a judgment id in payload.judgments[].`, 'Choose an open-question id distinct from all payload.judgments[].id values.'));
+          }
+          openQuestionIds.add(item.id);
+        }
+
+        if (!isText(item.question)) {
+          diagnostics.push(diag(`${ip}.question`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.question must be a non-empty string.`, 'State the unresolved question.'));
+        }
+        const validState = item.state === 'open' || item.state === 'declined' || item.state === 'conflicted';
+        if (!validState) {
+          diagnostics.push(diag(`${ip}.state`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.state must be "open", "declined", or "conflicted" (got ${JSON.stringify(item.state)}).`, 'Use "open", "declined", or "conflicted"; "not_applicable" is forbidden.'));
+        }
+        if (item.scope_note !== undefined && !isText(item.scope_note)) {
+          diagnostics.push(diag(`${ip}.scope_note`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.scope_note must be a non-empty string when provided.`, 'Provide a scope note or omit scope_note.'));
+        }
+        if (item.related_judgment_ids !== undefined) {
+          if (!Array.isArray(item.related_judgment_ids) || item.related_judgment_ids.length > 64) {
+            diagnostics.push(diag(`${ip}.related_judgment_ids`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.related_judgment_ids must be an array of 0..64 unique judgment ids.`, 'Provide up to 64 unique judgment ids or omit related_judgment_ids.'));
+          } else {
+            const seenRel = new Set();
+            item.related_judgment_ids.forEach((rid, rIdx) => {
+              if (!isCoreIdentifier(rid)) {
+                diagnostics.push(diag(`${ip}.related_judgment_ids[${rIdx}]`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.related_judgment_ids[${rIdx}] must be a valid Core Identifier.`, 'Use declared judgment ids.'));
+              } else if (seenRel.has(rid)) {
+                diagnostics.push(diag(`${ip}.related_judgment_ids[${rIdx}]`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `Duplicate related_judgment_id "${rid}" in ${ip}.related_judgment_ids.`, 'List each related_judgment_id at most once.'));
+              } else {
+                seenRel.add(rid);
+                if (judgmentIds.size > 0 && !judgmentIds.has(rid)) {
+                  diagnostics.push(diag(`${ip}.related_judgment_ids[${rIdx}]`, 'KDNA_LINT_EXT_DANGLING_JUDGMENT_REF', `${ip}.related_judgment_ids[${rIdx}] "${rid}" does not match any judgment id in payload.judgments[].`, 'Reference only declared judgment ids.'));
+                }
+              }
+            });
+          }
+        }
+        if (!isValidUtcTimestamp(item.recorded_at)) {
+          diagnostics.push(diag(`${ip}.recorded_at`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.recorded_at must be a valid ISO-8601 UTC timestamp.`, 'Use e.g. "2026-12-14T00:00:00Z".'));
+        }
+        const bp = `${ip}.basis`;
+        if (!isObj(item.basis)) {
+          diagnostics.push(diag(bp, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${bp} must be an object matching state "${String(item.state)}".`, 'Provide basis with basis.kind === state.'));
+        } else if (validState) {
+          if (item.basis.kind !== item.state) {
+            diagnostics.push(diag(`${bp}.kind`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${bp}.kind (${JSON.stringify(item.basis.kind)}) must strictly equal ${ip}.state (${JSON.stringify(item.state)}).`, `Set basis.kind to "${item.state}".`));
+          } else if (item.state === 'open') {
+            validateAllowedKeys(item.basis, ['kind', 'context_note', 'source_refs'], bp, diagnostics);
+            if (item.basis.context_note !== undefined && !isText(item.basis.context_note)) {
+              diagnostics.push(diag(`${bp}.context_note`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${bp}.context_note must be a non-empty string when provided.`, 'Provide context_note or omit it.'));
+            }
+            if (item.basis.source_refs !== undefined) {
+              if (!Array.isArray(item.basis.source_refs) || item.basis.source_refs.length > 64) {
+                diagnostics.push(diag(`${bp}.source_refs`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${bp}.source_refs must be an array of 0..64 unique Identifiers.`, 'Provide valid source_refs or omit it.'));
+              } else {
+                const seenSrc = new Set();
+                item.basis.source_refs.forEach((sr, sIdx) => {
+                  if (!isCoreIdentifier(sr) || seenSrc.has(sr)) {
+                    diagnostics.push(diag(`${bp}.source_refs[${sIdx}]`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${bp}.source_refs[${sIdx}] must be a unique Core Identifier.`, 'Use unique non-empty source ids.'));
+                  } else {
+                    seenSrc.add(sr);
+                  }
+                });
+              }
+            }
+          } else if (item.state === 'declined') {
+            validateAllowedKeys(item.basis, ['kind', 'declined_by', 'declined_at', 'decline_note'], bp, diagnostics);
+            const db = item.basis.declined_by;
+            const validDeclinedByString = isCoreIdentifier(db);
+            const validDeclinedByObj = isObj(db)
+              && Object.keys(db).every(k => k === 'principal_kind' || k === 'principal_id')
+              && (db.principal_kind === 'declared_author' || db.principal_kind === 'authorized_representative')
+              && isCoreIdentifier(db.principal_id);
+            if (!validDeclinedByString && !validDeclinedByObj) {
+              diagnostics.push(diag(`${bp}.declined_by`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${bp}.declined_by must be a Core Identifier string or { principal_kind: "declared_author"|"authorized_representative", principal_id }.`, 'Specify the human principal who explicitly declined.'));
+            }
+            if (!isValidUtcTimestamp(item.basis.declined_at)) {
+              diagnostics.push(diag(`${bp}.declined_at`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${bp}.declined_at must be a valid ISO-8601 UTC timestamp.`, 'Use e.g. "2026-12-14T00:00:00Z".'));
+            }
+            if (item.basis.decline_note !== undefined && !isText(item.basis.decline_note)) {
+              diagnostics.push(diag(`${bp}.decline_note`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${bp}.decline_note must be a non-empty string when provided.`, 'Provide decline_note or omit it.'));
+            }
+          } else if (item.state === 'conflicted') {
+            validateAllowedKeys(item.basis, ['kind', 'conflicting_source_refs', 'conflict_summary'], bp, diagnostics);
+            if (!Array.isArray(item.basis.conflicting_source_refs) || item.basis.conflicting_source_refs.length < 2 || item.basis.conflicting_source_refs.length > 64) {
+              diagnostics.push(diag(`${bp}.conflicting_source_refs`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${bp}.conflicting_source_refs must contain 2..64 unique Core Identifiers.`, 'Provide at least 2 conflicting source references.'));
+            } else {
+              const seenConf = new Set();
+              item.basis.conflicting_source_refs.forEach((sr, sIdx) => {
+                if (!isCoreIdentifier(sr) || seenConf.has(sr)) {
+                  diagnostics.push(diag(`${bp}.conflicting_source_refs[${sIdx}]`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${bp}.conflicting_source_refs[${sIdx}] must be a unique Core Identifier.`, 'List each conflicting source ref once.'));
+                } else {
+                  seenConf.add(sr);
+                }
+              });
+            }
+            if (!isText(item.basis.conflict_summary)) {
+              diagnostics.push(diag(`${bp}.conflict_summary`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${bp}.conflict_summary must be a non-empty string.`, 'Summarize the conflict across the cited sources.'));
+            }
+          }
+        }
+        openQuestions.push({ ...item, _field: ip, _extension_id: ext.id });
+      });
+    } else if (ext.id === EXP_PREMISES_EXTENSION_ID) {
+      if (decoded.items.length > EXP_PREMISES_MAX_ITEMS) {
+        diagnostics.push(diag(`${ep}.value.items`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ep}.value.items has ${decoded.items.length} entries (maximum ${EXP_PREMISES_MAX_ITEMS}).`, `Keep premises count <= ${EXP_PREMISES_MAX_ITEMS}.`));
+      }
+      const allowedItemKeys = ['id', 'judgment_id', 'premise', 'as_of', 'verify_hint', 'stale_behavior'];
+      decoded.items.forEach((item, idx) => {
+        const ip = `${ep}.value.items[${idx}]`;
+        if (!isObj(item)) {
+          diagnostics.push(diag(ip, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip} must be an object.`, `Allowed keys: ${allowedItemKeys.join(', ')}.`));
+          return;
+        }
+        validateAllowedKeys(item, allowedItemKeys, ip, diagnostics);
+        if (!isCoreIdentifier(item.id)) {
+          diagnostics.push(diag(`${ip}.id`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.id must be a valid Core Identifier.`, 'Provide a unique premise identifier such as "prem:1".'));
+        } else if (seenItemIds.has(item.id)) {
+          diagnostics.push(diag(`${ip}.id`, 'KDNA_LINT_EXT_DUPLICATE_ID', `Duplicate premise id "${item.id}" in ${ext.id}.`, 'Each item.id within premises must be unique.'));
+        } else {
+          seenItemIds.add(item.id);
+        }
+        if (!isCoreIdentifier(item.judgment_id)) {
+          diagnostics.push(diag(`${ip}.judgment_id`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.judgment_id must be a valid Core Identifier.`, 'Reference an existing judgment id from payload.judgments[].'));
+        } else if (judgmentIds.size > 0 && !judgmentIds.has(item.judgment_id)) {
+          diagnostics.push(diag(`${ip}.judgment_id`, 'KDNA_LINT_EXT_DANGLING_JUDGMENT_REF', `${ip}.judgment_id "${item.judgment_id}" does not match any judgment id in payload.judgments[].`, 'Reference a declared judgment id in this asset.'));
+        }
+        if (!isText(item.premise)) {
+          diagnostics.push(diag(`${ip}.premise`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.premise must be a non-empty string.`, 'State the verifiable factual premise.'));
+        }
+        if (!isValidCalendarDate(item.as_of)) {
+          diagnostics.push(diag(`${ip}.as_of`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.as_of must be a valid "YYYY-MM-DD" calendar date.`, 'Use e.g. "2026-12-14".'));
+        }
+        if (!isText(item.verify_hint)) {
+          diagnostics.push(diag(`${ip}.verify_hint`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.verify_hint must be a non-empty human-readable verification hint.`, 'Describe how a human or agent can verify the premise without embedding executable scripts.'));
+        } else if (EXEC_HINT_RE.test(item.verify_hint)) {
+          diagnostics.push(diag(`${ip}.verify_hint`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.verify_hint must be a passive human-readable verification hint, never an executable shell command, script, or DSL.`, 'Rewrite verify_hint as plain natural-language guidance (no shell pipelines, subshells, or eval/exec).'));
+        }
+        if (item.stale_behavior !== 'yield_to_live_fact' && item.stale_behavior !== 'flag_and_ask') {
+          diagnostics.push(diag(`${ip}.stale_behavior`, 'KDNA_LINT_EXT_SCHEMA_INVALID', `${ip}.stale_behavior must be "yield_to_live_fact" or "flag_and_ask".`, 'Set stale_behavior to "yield_to_live_fact" or "flag_and_ask".'));
+        }
+        premises.push({ ...item, _field: ip, _extension_id: ext.id });
+      });
+    }
+  });
+
+  // Total normalized UTF-8 byte ceiling across all experimental extensions (<= 256 KiB).
+  const totalBytes = expNormalizedForSizing.length > 0
+    ? utf8Encoder.encode(canonicalJsonLocal(expNormalizedForSizing)).length
+    : 0;
+  if (totalBytes > EXP_CARRIER_MAX_TOTAL_BYTES) {
+    diagnostics.push(diag(extFieldBase, 'KDNA_LINT_EXT_SCHEMA_INVALID', `Combined experimental extensions total ${totalBytes} UTF-8 bytes, exceeding the ${EXP_CARRIER_MAX_TOTAL_BYTES}-byte (256 KiB) ceiling.`, 'Trim experimental carrier items so all experimental extensions together stay <= 256 KiB.'));
+  }
+
+  // Enforce strict isolation: open_questions ids must NEVER participate in Relationship edges or closure.
+  if (openQuestionIds.size > 0 && Array.isArray(relationships)) {
+    relationships.forEach((rawRel, rIdx) => {
+      const rel = isObj(rawRel) && isObj(rawRel.value) && !rawRel.kind ? rawRel.value : rawRel;
+      if (!isObj(rel)) return;
+      if (isDraftInput) {
+        for (const endKey of ['from', 'to']) {
+          if (typeof rel[endKey] === 'string' && openQuestionIds.has(rel[endKey])) {
+            diagnostics.push(diag(`${relFieldBase}[${rIdx}].${endKey}`, 'KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP', `Relationship ${relFieldBase}[${rIdx}].${endKey} references open question "${rel[endKey]}"; open questions are strictly excluded from Relationship graphs and mandatory brake closure.`, 'Remove the open-question id from relationships[]; use open_questions[].related_judgment_ids for non-graph reference only.'));
+          }
+        }
+      } else if (Array.isArray(rel.participants)) {
+        rel.participants.forEach((p, pIdx) => {
+          const ref = p?.judgment_ref;
+          if (typeof ref === 'string' && openQuestionIds.has(ref)) {
+            diagnostics.push(diag(`${relFieldBase}/${rIdx}/participants/${pIdx}/judgment_ref`, 'KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP', `Relationship participant references open question "${ref}"; open questions are strictly excluded from Relationship graphs and mandatory brake closure.`, 'Remove the open-question id from relationships[].participants; use open_questions[].related_judgment_ids for reference only.'));
+          }
+        });
+      }
+    });
+  }
+
+  return {
+    diagnostics,
+    exemplar_pairs: exemplarPairs,
+    open_questions: openQuestions,
+    premises,
+    open_question_ids: openQuestionIds,
+    total_bytes: totalBytes,
+  };
 }
 
 function diag(field, code, message, hint) { return { field, code, message, hint }; }
@@ -1101,6 +1594,9 @@ function validateDraft(draft) {
             if (!isCoreIdentifier(ext.id)) out.push(diag(`${ep}.id`, 'invalid_value', `${ep}.id must be a valid Core Identifier.`, 'Use e.g. "ext:custom".'));
             else if (extIds.has(ext.id)) out.push(diag(`${ep}.id`, 'duplicate_id', `Duplicate extension id "${ext.id}".`, 'Extension ids must be unique.'));
             else extIds.add(ext.id);
+          }
+          if (isExperimentalCarrierExtension(ext)) {
+            return;
           }
           if (ext.critical !== undefined && ext.critical !== false) {
             out.push(diag(`${ep}.critical`, 'invalid_value', `${ep}.critical must be false (kdna.draft/1 only emits non-critical extensions).`, 'Set critical: false or omit critical.'));
@@ -1570,6 +2066,8 @@ function validateDraft(draft) {
       for (const k of Object.keys(j)) if (!allowedJudgmentDraftKeySet.has(k)) out.push(diag(`${p}.${k}`, 'unknown_field', `Unknown judgment field "${k}".`, typoHint(k, JUDGMENT_TYPOS, allowedJudgmentDraftKeys)));
     });
   }
+  const expValidation = validateExperimentalExtensions(draft);
+  const expOpenQuestionIds = expValidation.open_question_ids;
   if (draft.relationships !== undefined) {
     if (!Array.isArray(draft.relationships)) {
       out.push(diag('relationships', 'invalid_value', 'relationships must be an array of {kind, from, to, statement}.', 'Use [{kind:"qualify", from:"j:1", to:"j:2", statement:"..."}].'));
@@ -1589,10 +2087,10 @@ function validateDraft(draft) {
         }
         const hasFrom = need(`${rp}.from`, rel.from, 'the source judgment id');
         const hasTo = need(`${rp}.to`, rel.to, 'the target judgment id');
-        if (hasFrom && judgmentIds.size > 0 && !judgmentIds.has(rel.from)) {
+        if (hasFrom && judgmentIds.size > 0 && !judgmentIds.has(rel.from) && !expOpenQuestionIds.has(rel.from)) {
           out.push(diag(`${rp}.from`, 'unknown_reference', `${rp}.from "${rel.from}" does not match any judgment id.`, `Use one of: ${[...judgmentIds].join(', ')}.`));
         }
-        if (hasTo && judgmentIds.size > 0 && !judgmentIds.has(rel.to)) {
+        if (hasTo && judgmentIds.size > 0 && !judgmentIds.has(rel.to) && !expOpenQuestionIds.has(rel.to)) {
           out.push(diag(`${rp}.to`, 'unknown_reference', `${rp}.to "${rel.to}" does not match any judgment id.`, `Use one of: ${[...judgmentIds].join(', ')}.`));
         }
         if (hasFrom && hasTo && rel.from === rel.to) {
@@ -1660,6 +2158,7 @@ function validateDraft(draft) {
   ];
   const known = new Set(knownList);
   for (const k of Object.keys(draft)) if (!known.has(k)) out.push(diag(k, 'unknown_field', `Unknown draft field "${k}".`, typoHint(k, TOP_LEVEL_TYPOS, knownList)));
+  if (expValidation.diagnostics.length > 0) out.push(...expValidation.diagnostics);
   return out;
 }
 
@@ -2417,6 +2916,8 @@ function validateFull(input, { sourceEdits = false } = {}) {
     } else if (input.payload.judgments !== undefined) out.push(diag('/payload/judgments', 'invalid_value', '/payload/judgments must be an array.', ''));
   }
   if (input.members !== undefined && !Array.isArray(input.members)) out.push(diag('/members', 'invalid_value', '/members must be an array.', 'Use "members": [].'));
+  const expFull = validateExperimentalExtensions(input);
+  if (expFull.diagnostics.length > 0) out.push(...expFull.diagnostics);
   return out;
 }
 
@@ -3837,11 +4338,22 @@ module.exports = {
   FOCUS_WEIGHTED_UNIT_LIMIT,
   SOURCE_PROVENANCE_EXTENSION_ID,
   SOURCE_PROVENANCE_DEFINITION,
+  EXP_EXEMPLAR_PAIRS_EXTENSION_ID,
+  EXP_EXEMPLAR_PAIRS_DEFINITION,
+  EXP_OPEN_QUESTIONS_EXTENSION_ID,
+  EXP_OPEN_QUESTIONS_DEFINITION,
+  EXP_PREMISES_EXTENSION_ID,
+  EXP_PREMISES_DEFINITION,
+  EXP_CARRIER_MAX_DEPTH,
+  EXP_CARRIER_MAX_TEXT_CHARS,
+  EXP_CARRIER_MAX_TOTAL_BYTES,
   englishAliasFor,
   chineseLabelFor,
   isCoreIdentifier,
+  isValidSemanticValue,
   toSemanticValue,
   fromSemanticValue,
+  validateExperimentalExtensions,
   weightedFocusUnits,
   checkVersionPairAlignment,
   inspectMethodComponents,

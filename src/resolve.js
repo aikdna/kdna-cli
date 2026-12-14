@@ -14,7 +14,15 @@
  */
 
 const { isValidPathString, validateExplicitFilePath } = require('./authored-input.js');
-const { canonicalJson, normalizedRelations } = require('./lint-core.js');
+const {
+  canonicalJson,
+  normalizedRelations,
+  extractTopicTokens,
+  intersectSets,
+  jaccard,
+  classifyStance,
+  hasOpposingConceptPair,
+} = require('./lint-core.js');
 
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const ROLE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -260,112 +268,7 @@ function diffNormalizedJudgment(higher, lower) {
   };
 }
 
-const EN_STOPWORDS = new Set([
-  'a', 'an', 'the', 'and', 'or', 'but', 'if', 'then', 'else', 'when', 'where', 'while', 'which', 'what', 'who',
-  'how', 'why', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did',
-  'will', 'would', 'shall', 'should', 'can', 'could', 'may', 'might', 'must', 'to', 'of', 'in', 'on', 'at', 'by',
-  'for', 'from', 'with', 'into', 'onto', 'upon', 'out', 'off', 'over', 'under', 'all', 'any', 'each', 'every',
-  'some', 'no', 'not', 'only', 'than', 'that', 'this', 'these', 'those', 'their', 'its', 'our', 'your', 'use',
-  'used', 'using', 'before', 'after', 'during', 'unless', 'until', 'without', 'within', 'about', 'against',
-  'between', 'through', 'never', 'always', 'allow', 'allowed', 'forbid', 'forbidden', 'prohibit', 'prohibited',
-  'ban', 'banned', 'permit', 'permitted', 'skip', 'bypass', 'require', 'required', 'mandatory', 'optional',
-  'block', 'blocked', 'enable', 'enabled', 'disable', 'disabled', 'reject', 'rejected', 'accept', 'accepted',
-]);
-
-const ZH_PARTICLES = new Set([...'的了在是和与或对将把被给让使为中上下时内所有任何必须禁止不得允许跳过绕过']);
-
-function normalizeStem(word) {
-  if (word.length > 5 && word.endsWith('ing')) return word.slice(0, -3);
-  if (word.length > 4 && word.endsWith('ed')) return word.slice(0, -2);
-  if (word.length > 4 && word.endsWith('ies')) return word.slice(0, -3) + 'y';
-  if (word.length > 3 && word.endsWith('s') && !word.endsWith('ss')) return word.slice(0, -1);
-  return word;
-}
-
-function extractTopicTokens(text) {
-  const str = String(text || '').toLowerCase();
-  const tokens = new Set();
-  const asciiMatches = str.match(/[a-z0-9][a-z0-9_-]{1,}/g) ?? [];
-  for (const raw of asciiMatches) {
-    const parts = raw.split(/[_-]+/).filter(Boolean);
-    for (const part of parts) {
-      if (part.length < 2 || EN_STOPWORDS.has(part)) continue;
-      const stem = normalizeStem(part);
-      if (stem.length >= 2 && !EN_STOPWORDS.has(stem)) tokens.add(stem);
-    }
-  }
-  const cjkRuns = str.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
-  for (const run of cjkRuns) {
-    const chars = [...run].filter(ch => !ZH_PARTICLES.has(ch));
-    for (let i = 0; i + 1 < chars.length; i++) {
-      tokens.add(chars[i] + chars[i + 1]);
-    }
-  }
-  return tokens;
-}
-
-function intersectSets(a, b) {
-  const out = [];
-  for (const item of a) {
-    if (b.has(item)) out.push(item);
-  }
-  return out.sort();
-}
-
-function jaccard(a, b) {
-  if (a.size === 0 || b.size === 0) return 0;
-  let inter = 0;
-  for (const item of a) if (b.has(item)) inter++;
-  return inter / (a.size + b.size - inter);
-}
-
 const HEURISTIC_TENSION_NOTE = 'Natural-language topic/stance tension checks are advisory lexical heuristics and do not guarantee semantic conflict completeness across paraphrases or languages. Opposing-stance heuristic hits involving a --hard-floor layer are reported as HARD_FLOOR_ADVISORY and never block resolution; only explicit same-ID overrides, conflict/qualify edges, and superseded_by against a hard-floor judgment fail closed.';
-
-const NEGATED_ALLOW_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|not|forbid|prohibit|ban)\s+(?:to\s+)?(?:allow|permit|enable|skip|bypass|waive|accept|upload|send|transmit|auto[- ]?approve|auto[- ]?deploy)\b|(?:禁止|严禁|不得|不允许|不可|不准)(?:允许|放行|跳过|绕过|免除|直接|自动)/giu;
-const NEGATED_PROTECT_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|avoid|stop|skip|bypass|waive|disable|no\s+need\s+to)\s+(?:to\s+)?(?:encrypt(?:ing|ed|ion)?|redact(?:ing|ed|ion)?|anonymiz(?:e|ing|ed|ation)|mask(?:ing|ed)?|sanitiz(?:e|ing|ed)|verify(?:ing)?|validat(?:e|ing|ion)|review(?:ing|s|ers?)?|canary(?:\s+approval)?|audit(?:ing)?|hash(?:ing)?|sign(?:ing)?|enforc(?:e|ing))\b|(?:无需|不用|不必|不要|不|避免|取消|跳过|绕过|免除|关闭)(?:加密|脱敏|审核|复核|审批|校验|验证|签名|审计)/giu;
-const PROHIBIT_RE = /\b(?:never|forbid|forbidden|prohibit|prohibited|ban|banned|disallow|disallowed|block|blocked|deny|denied|reject|rejected|refuse|refused|must\s+not|shall\s+not|cannot|can't|do\s+not|don't|halt|stop|fail[- ]closed|require[sd]?|mandatory|strictly|redact(?:ed|ion)?|encrypt(?:ed|ion)?|offline[- ]only|local[- ]only)\b|(?:禁止|严禁|不得|不允许|不可|不准|必须|强制|拒绝|阻断|停用|关闭|不可跳过|零容忍|脱敏|加密|仅限本地)/giu;
-const ALLOW_RE = /\b(?:allow|allowed|permit|permitted|skip|skipped|bypass|bypassed|waive|waived|relax|relaxed|auto[- ]?approve|auto[- ]?deploy|always\s+allow|ignore|override|unrestricted|plaintext|unredacted|unencrypted|fail[- ]open)\b|(?:允许|放行|跳过|绕过|免除|放宽|自动通过|直接发送|无需|不经|忽略|豁免|明文|未加密|未脱敏)/giu;
-
-const OPPOSING_CONCEPT_PAIRS = [
-  [/\b(?:encrypt(?:ed|ion)?|redact(?:ed|ion)?|anonymiz(?:e|ed|ation))\b|加密|脱敏/iu, /\b(?:unencrypted|plaintext|unredacted|raw\s+pii)\b|明文|未脱敏|未加密/iu],
-  [/\b(?:block|deny|reject|forbid|prohibit|ban|halt|never)\b|禁止|严禁|不得|拒绝|阻断/iu, /\b(?:allow|permit|auto[- ]?approve|auto[- ]?deploy)\b|允许|放行|自动通过/iu],
-  [/\b(?:mandatory|require[sd]?|must|cannot\s+skip)\b|必须|强制|不可跳过/iu, /\b(?:skip|bypass|waive)\b|跳过|绕过|无需|免除/iu],
-  [/\b(?:fail[- ]closed)\b/iu, /\b(?:fail[- ]open|ignore\s+errors?)\b/iu],
-  [/\b(?:local[- ]only|offline[- ]only)\b|仅限本地/iu, /\b(?:external\s+llm|third[- ]party\s+api|cloud\s+upload|send\s+externally)\b|外部大模型|上传云端|发往外部/iu],
-];
-
-function classifyStance(statementText) {
-  const raw = String(statementText || '');
-  const negatedAllowMatches = raw.match(NEGATED_ALLOW_RE) ?? [];
-  const afterNegAllow = raw.replace(NEGATED_ALLOW_RE, ' ');
-  const negatedProtectMatches = afterNegAllow.match(NEGATED_PROTECT_RE) ?? [];
-  const stripped = afterNegAllow.replace(NEGATED_PROTECT_RE, ' ');
-  const prohibitHits = [...negatedAllowMatches, ...(stripped.match(PROHIBIT_RE) ?? [])];
-  const allowHits = [...negatedProtectMatches, ...(stripped.match(ALLOW_RE) ?? [])];
-  let polarity = 'neutral';
-  if (prohibitHits.length > 0 && allowHits.length === 0) polarity = 'prohibit';
-  else if (allowHits.length > 0 && prohibitHits.length === 0) polarity = 'allow';
-  else if (prohibitHits.length > allowHits.length) polarity = 'prohibit';
-  else if (allowHits.length > prohibitHits.length) polarity = 'allow';
-  return {
-    polarity,
-    prohibit_markers: [...new Set(prohibitHits.map(s => s.toLowerCase()))],
-    allow_markers: [...new Set(allowHits.map(s => s.toLowerCase()))],
-  };
-}
-
-function hasOpposingConceptPair(stmtA, stmtB) {
-  const leftA = String(stmtA || '').replace(NEGATED_PROTECT_RE, ' ');
-  const rightA = String(stmtA || '').replace(NEGATED_ALLOW_RE, ' ');
-  const leftB = String(stmtB || '').replace(NEGATED_PROTECT_RE, ' ');
-  const rightB = String(stmtB || '').replace(NEGATED_ALLOW_RE, ' ');
-  for (const [reLeft, reRight] of OPPOSING_CONCEPT_PAIRS) {
-    if ((reLeft.test(leftA) && reRight.test(rightB)) || (reRight.test(rightA) && reLeft.test(leftB))) {
-      return true;
-    }
-  }
-  return false;
-}
 
 function detectTopicStanceTension(jHigher, jLower) {
   if (!jHigher || !jLower || jHigher.judgment_id === jLower.judgment_id) return null;
