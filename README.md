@@ -23,7 +23,7 @@ Pull a verified public `.kdna` work and load only the judgments relevant to your
 
 ```sh
 # 1. Pull an account-free verified public work from KDNA Hub
-npx -y @aikdna/kdna-cli@0.47.8 pull aikdna/code-review-system --lang en
+npx -y @aikdna/kdna-cli@0.47.8 pull aikdna/code-review-system --lang en --out code-review-system.en.kdna
 
 # 2. Browse the lightweight catalog (judgment IDs and summaries, without bodies)
 npx -y @aikdna/kdna-cli@0.47.8 read code-review-system.en.kdna --mode catalog --allow-read --format human
