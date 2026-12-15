@@ -40,6 +40,7 @@ test('pure-JS subpath exports (@aikdna/kdna-cli/draft, /diff, /lint-core) have z
     './diff': './src/diff.js',
     './lint-core': './src/lint-core.js',
     './sidecars': './src/sidecars.js',
+    './extract-trace': './src/extract-trace.js',
     './package.json': './package.json',
   });
 
