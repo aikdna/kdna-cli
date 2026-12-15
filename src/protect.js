@@ -29,6 +29,25 @@ function coreFailure(result, fallback) {
 }
 
 // ---- protected container detection -------------------------------------------------
+const UNSUPPORTED_KEY_SLOT_CODE = 'KDNA_PROTECT_UNSUPPORTED_KEY_SLOT';
+const UNSUPPORTED_KEY_SLOT_NEXT = 'Keep the original archive intact; edit the unprotected source or authoring draft and re-protect it with a tool that preserves every required key slot, or use `kdna source-open` for read-only inspection.';
+const PASSPHRASE_KDFS = new Set(['scrypt-sha256', 'argon2id']);
+const PASSPHRASE_SLOT_TYPES = new Set(['passphrase', 'password']);
+const UNSUPPORTED_SLOT_NAME_RE = /(?:^|[:_.-])x25519(?:$|[:_.-])|^(?:phone|device|hardware|recovery|external-grant|passkey|security-key|biometric|enclave|tee|hsm|tpm|fido2|piv|smartcard)(?:$|[:_.-])/i;
+const HARDWARE_OR_ASYMMETRIC_SLOT_FIELDS = [
+  'ephemeral_public_key',
+  'recipient_key_fingerprint',
+  'public_key',
+  'recipient_public_key',
+  'key_agreement',
+  'wrap_iv',
+  'wrap_tag',
+  'hardware_id',
+  'device_id',
+  'phone_id',
+];
+const MAX_ENVELOPE_DECODE_BYTES = 25 * 1024 * 1024;
+
 function zipEntries(bytes) {
   const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const min = Math.max(0, buf.length - 65557);
@@ -38,30 +57,45 @@ function zipEntries(bytes) {
   const count = buf.readUInt16LE(eocd + 10);
   let p = buf.readUInt32LE(eocd + 16);
   const out = new Map();
+  const duplicates = new Set();
   for (let n = 0; n < count; n++) {
     if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) return null;
     const method = buf.readUInt16LE(p + 10), csize = buf.readUInt32LE(p + 20);
     const nlen = buf.readUInt16LE(p + 28), xlen = buf.readUInt16LE(p + 30), clen = buf.readUInt16LE(p + 32);
     const local = buf.readUInt32LE(p + 42);
-    out.set(buf.toString('utf8', p + 46, p + 46 + nlen), { method, csize, local });
+    if (p + 46 + nlen + xlen + clen > buf.length) return null;
+    const name = buf.toString('utf8', p + 46, p + 46 + nlen);
+    if (out.has(name)) duplicates.add(name);
+    out.set(name, { method, csize, local });
     p += 46 + nlen + xlen + clen;
   }
-  return { buf, entries: out };
+  return { buf, entries: out, duplicates };
 }
 function entryBytes(zip, name) {
   const e = zip.entries.get(name);
-  if (!e || zip.buf.readUInt32LE(e.local) !== 0x04034b50) return null;
+  if (!e || e.local + 30 > zip.buf.length || zip.buf.readUInt32LE(e.local) !== 0x04034b50) return null;
   const start = e.local + 30 + zip.buf.readUInt16LE(e.local + 26) + zip.buf.readUInt16LE(e.local + 28);
+  if (start + e.csize > zip.buf.length) return null;
   const raw = zip.buf.subarray(start, start + e.csize);
   return e.method === 0 ? raw : e.method === 8 ? zlib.inflateRawSync(raw, { maxOutputLength: 8 * 1024 * 1024 }) : null;
 }
-// Cheap, non-authoritative detection: manifest declares protection/encryption.
+// Cheap, non-authoritative detection: manifest or sidecar declares protection/encryption.
 function isProtectedBytes(bytes) {
   try {
     const zip = zipEntries(bytes);
     if (!zip || !zip.entries.has('kdna.json')) return false;
-    const manifest = JSON.parse(entryBytes(zip, 'kdna.json').toString('utf8'));
-    return Boolean(manifest && (manifest.protection || (manifest.payload && manifest.payload.encrypted === true)));
+    if (zip.entries.has('protection.json')) return true;
+    const raw = entryBytes(zip, 'kdna.json');
+    if (!raw) return false;
+    const manifest = JSON.parse(raw.toString('utf8'));
+    return Boolean(
+      manifest && typeof manifest === 'object' && !Array.isArray(manifest) && (
+        manifest.protection
+        || manifest.encryption
+        || manifest.entitlement
+        || (manifest.payload && manifest.payload.encrypted === true)
+      ),
+    );
   } catch { return false; }
 }
 
@@ -401,47 +435,376 @@ async function unprotectAsset(protectedBytes, passwordBytes, { expectedA, now, s
   } catch { return failure('KDNA_UNPROTECT_UNAVAILABLE'); }
 }
 
-function readEnvelopeSlotDescriptor(protectedBytes, slotIndex = 0) {
+function decodeEnvelopeBytes(raw) {
+  if (!(raw instanceof Uint8Array) || raw.length === 0 || raw.length > MAX_ENVELOPE_DECODE_BYTES) return null;
+  // Accept JSON presentation envelopes as well as canonical CBOR envelopes.
+  let firstNonWs = 0;
+  while (firstNonWs < raw.length && (raw[firstNonWs] === 0x20 || raw[firstNonWs] === 0x09 || raw[firstNonWs] === 0x0a || raw[firstNonWs] === 0x0d)) {
+    firstNonWs++;
+  }
+  if (firstNonWs < raw.length && raw[firstNonWs] === 0x7b) {
+    try {
+      const parsed = JSON.parse(Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch { /* fall through to CBOR */ }
+  }
   try {
-    const zip = zipEntries(protectedBytes);
-    const raw = zip ? entryBytes(zip, 'payload.kdnab') : null;
-    if (!raw || raw.length === 0) return { slot: 'primary', kdf_profile: 'scrypt-sha256' };
     const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let offset = 0, count = 0;
     const decoder = new TextDecoder('utf-8', { fatal: true });
+    const readUint = (add) => {
+      if (add < 24) return add;
+      if (add > 27) throw new Error('cbor');
+      const w = 2 ** (add - 24);
+      if (offset + w > bytes.length) throw new Error('cbor');
+      const n = w === 8 ? Number(view.getBigUint64(offset, false)) : w === 4 ? view.getUint32(offset, false) : w === 2 ? view.getUint16(offset, false) : bytes[offset];
+      offset += w;
+      if (!Number.isSafeInteger(n) || n < 0) throw new Error('cbor');
+      return n;
+    };
     const decode = (depth) => {
-      if (++count > 50000 || depth > 12 || offset >= bytes.length) throw new Error('cbor');
+      if (++count > 100000 || depth > 16 || offset >= bytes.length) throw new Error('cbor');
       const first = bytes[offset++], major = first >> 5, add = first & 31;
-      if (![0, 3, 4, 5].includes(major) || add > 27) throw new Error('cbor');
-      let n = add;
-      if (add >= 24) {
-        const w = 2 ** (add - 24);
-        if (offset + w > bytes.length) throw new Error('cbor');
-        n = w === 8 ? Number(view.getBigUint64(offset, false)) : w === 4 ? view.getUint32(offset, false) : w === 2 ? view.getUint16(offset, false) : bytes[offset];
-        offset += w;
+      if (major === 7) {
+        if (add === 20) return false;
+        if (add === 21) return true;
+        if (add === 22) return null;
+        if (add === 23) return undefined;
+        if (add === 24) { if (offset + 1 > bytes.length) throw new Error('cbor'); return bytes[offset++]; }
+        if (add === 25) { if (offset + 2 > bytes.length) throw new Error('cbor'); offset += 2; return 0; }
+        if (add === 26) { if (offset + 4 > bytes.length) throw new Error('cbor'); const v = view.getFloat32(offset, false); offset += 4; return v; }
+        if (add === 27) { if (offset + 8 > bytes.length) throw new Error('cbor'); const v = view.getFloat64(offset, false); offset += 8; return v; }
+        throw new Error('cbor');
       }
+      const n = readUint(add);
       if (major === 0) return n;
+      if (major === 1) return -1 - n;
+      if (major === 2) {
+        if (offset + n > bytes.length) throw new Error('cbor');
+        const slice = bytes.subarray(offset, offset + n);
+        offset += n;
+        return slice;
+      }
       if (major === 3) {
+        if (offset + n > bytes.length) throw new Error('cbor');
         const s = decoder.decode(bytes.subarray(offset, offset + n));
         offset += n;
         return s;
       }
-      if (major === 4) return Array.from({ length: n }, () => decode(depth + 1));
-      const obj = {};
-      for (let i = 0; i < n; i++) {
-        const k = decode(depth + 1);
-        obj[k] = decode(depth + 1);
+      if (major === 4) {
+        if (n > 100000) throw new Error('cbor');
+        return Array.from({ length: n }, () => decode(depth + 1));
       }
-      return obj;
+      if (major === 5) {
+        if (n > 100000) throw new Error('cbor');
+        const obj = {};
+        for (let i = 0; i < n; i++) {
+          const k = decode(depth + 1);
+          const v = decode(depth + 1);
+          if (typeof k === 'string' || typeof k === 'number') {
+            Object.defineProperty(obj, String(k), { value: v, enumerable: true, writable: true, configurable: true });
+          }
+        }
+        return obj;
+      }
+      if (major === 6) return decode(depth + 1);
+      throw new Error('cbor');
     };
     const env = decode(0);
-    const entry = Array.isArray(env?.key_slots) ? env.key_slots[slotIndex] : null;
-    if (entry && typeof entry.slot === 'string' && ['scrypt-sha256', 'argon2id'].includes(entry.kdf_profile)) {
-      return { slot: entry.slot, kdf_profile: entry.kdf_profile };
+    if (offset !== bytes.length || !env || typeof env !== 'object' || Array.isArray(env)) return null;
+    return env;
+  } catch {
+    return null;
+  }
+}
+
+function nonEmptyString(value) {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+function classifyKeySlot(slot) {
+  if (!slot || typeof slot !== 'object' || Array.isArray(slot)) {
+    return { supported: false, label: 'malformed' };
+  }
+  const rawSlotType = nonEmptyString(slot.slot_type) ?? nonEmptyString(slot.type) ?? nonEmptyString(slot.kind);
+  const rawSlotName = nonEmptyString(slot.slot) ?? nonEmptyString(slot.slot_id) ?? nonEmptyString(slot.id) ?? nonEmptyString(slot.name);
+  const kdf = nonEmptyString(slot.kdf_profile) ?? nonEmptyString(slot.kdf);
+  const wrap = nonEmptyString(slot.wrap);
+  const label = rawSlotType ?? rawSlotName ?? kdf ?? 'unknown';
+
+  if (rawSlotType && !PASSPHRASE_SLOT_TYPES.has(rawSlotType.toLowerCase())) {
+    return { supported: false, label };
+  }
+  if (rawSlotName && UNSUPPORTED_SLOT_NAME_RE.test(rawSlotName)) {
+    return { supported: false, label: rawSlotName };
+  }
+  for (const field of HARDWARE_OR_ASYMMETRIC_SLOT_FIELDS) {
+    if (Object.hasOwn(slot, field) && slot[field] !== null && slot[field] !== undefined) {
+      return { supported: false, label };
     }
-  } catch { /* default below */ }
-  return { slot: 'primary', kdf_profile: 'scrypt-sha256' };
+  }
+  if (!kdf || !PASSPHRASE_KDFS.has(kdf)) {
+    return { supported: false, label: rawSlotType ?? rawSlotName ?? (kdf ? `kdf:${kdf}` : 'unknown') };
+  }
+  if (wrap && wrap !== 'AES-256-KW') {
+    return { supported: false, label };
+  }
+  if (!rawSlotName) {
+    return { supported: false, label };
+  }
+  return { supported: true, slot: rawSlotName, kdf_profile: kdf, label };
+}
+
+function inspectSlotCollection(slots) {
+  if (!Array.isArray(slots)) return null;
+  const classified = slots.map(classifyKeySlot);
+  return {
+    count: slots.length,
+    classified,
+    slot_types: [...new Set(classified.map(s => s.label))],
+    unsupported_slots: [...new Set(classified.filter(s => !s.supported).map(s => s.label))],
+  };
+}
+
+// Fail-closed write guard for `kdna source-pack` / `packProtectedSource`.
+// Inspects kdna.json, optional protection.json, and payload.kdnab BEFORE any
+// unlock or output write. Only single-slot passphrase-protected kdna.envelope.aead
+// 0.1.0 containers are eligible for repacking; multi-slot key envelopes, hardware/
+// device X25519 slots (phone:x25519, device:x25519, hardware:*, *:x25519), recovery
+// slots, 0.2.0 or non-AEAD envelopes, and unreadable envelopes fail closed.
+function inspectProtectedSourcePackCompatibility(protectedBytes) {
+  const refuse = (reasonCode, reason, meta = {}) => ({
+    ok: false,
+    code: UNSUPPORTED_KEY_SLOT_CODE,
+    reason,
+    protection_envelope: {
+      reason_code: reasonCode,
+      profile: meta.profile ?? null,
+      profile_version: meta.profile_version ?? null,
+      entitlement_profile: meta.entitlement_profile ?? null,
+      slot_count: meta.slot_count ?? null,
+      slot_types: meta.slot_types ?? [],
+      unsupported_slots: meta.unsupported_slots ?? [],
+    },
+    next: UNSUPPORTED_KEY_SLOT_NEXT,
+  });
+
+  if (!(protectedBytes instanceof Uint8Array) || protectedBytes.length === 0) {
+    return refuse('unreadable_protection_envelope', 'could not inspect protected container bytes before repacking');
+  }
+  const zip = zipEntries(protectedBytes);
+  if (!zip || !zip.entries.has('kdna.json')) {
+    return refuse('unreadable_protection_envelope', 'could not read protected container ZIP entries before repacking');
+  }
+  if (zip.duplicates.has('kdna.json') || zip.duplicates.has('protection.json')) {
+    return refuse('unsupported_protected_container_layout', 'protected container declares duplicate metadata entries; refusing fail-closed before repacking');
+  }
+
+  let manifest;
+  try {
+    const rawManifest = entryBytes(zip, 'kdna.json');
+    if (!rawManifest) return refuse('unreadable_protection_envelope', 'could not read outer kdna.json manifest before repacking');
+    manifest = JSON.parse(rawManifest.toString('utf8'));
+  } catch {
+    return refuse('unreadable_protection_envelope', 'could not parse outer kdna.json manifest before repacking');
+  }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    return refuse('unreadable_protection_envelope', 'outer kdna.json manifest is not a valid object; refusing fail-closed before repacking');
+  }
+
+  const payloadEntry = nonEmptyString(manifest.payload?.path) ?? nonEmptyString(manifest.payload?.entry) ?? 'payload.kdnab';
+  if (zip.duplicates.has(payloadEntry)) {
+    return refuse('unsupported_protected_container_layout', `protected container declares duplicate "${payloadEntry}" entries; refusing fail-closed before repacking`);
+  }
+
+  const hasProtectionJson = zip.entries.has('protection.json');
+  let protectionDoc = null;
+  let protectionJsonMalformed = false;
+  if (hasProtectionJson) {
+    try {
+      const rawProt = entryBytes(zip, 'protection.json');
+      if (!rawProt) protectionJsonMalformed = true;
+      else {
+        const parsed = JSON.parse(rawProt.toString('utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) protectionDoc = parsed;
+        else protectionJsonMalformed = true;
+      }
+    } catch {
+      protectionJsonMalformed = true;
+    }
+  }
+
+  const rawPayload = zip.entries.has(payloadEntry) ? entryBytes(zip, payloadEntry) : null;
+  const env = rawPayload ? decodeEnvelopeBytes(rawPayload) : null;
+
+  const manifestEncProfile = nonEmptyString(manifest.encryption?.profile) ?? nonEmptyString(manifest.protection?.profile) ?? nonEmptyString(protectionDoc?.profile);
+  const manifestEncVersion = nonEmptyString(manifest.encryption?.profile_version) ?? nonEmptyString(manifest.protection?.profile_version) ?? nonEmptyString(protectionDoc?.profile_version);
+  const manifestProtProfile = nonEmptyString(manifest.protection?.profile);
+  const manifestProtVersion = nonEmptyString(manifest.protection?.profile_version);
+  const envProfile = nonEmptyString(env?.profile);
+  const envVersion = nonEmptyString(env?.profile_version) ?? nonEmptyString(env?.contract_version);
+  const entitlementProfile = nonEmptyString(manifest.entitlement?.profile);
+  const effectiveProfile = envProfile ?? manifestEncProfile;
+  const effectiveVersion = envVersion ?? manifestEncVersion;
+
+  const slotCollections = [];
+  for (const candidate of [
+    env?.key_slots,
+    env?.slots,
+    protectionDoc?.key_slots,
+    protectionDoc?.slots,
+    manifest.encryption?.key_slots,
+    manifest.encryption?.slots,
+    manifest.protection?.key_slots,
+    manifest.protection?.slots,
+  ]) {
+    const inspected = inspectSlotCollection(candidate);
+    if (inspected) slotCollections.push(inspected);
+  }
+
+  // Also check top-level slot_type declarations on protection.json or manifest.protection.
+  const declaredSingleSlotTypes = [
+    nonEmptyString(protectionDoc?.slot_type),
+    nonEmptyString(manifest.protection?.slot_type),
+    nonEmptyString(manifest.encryption?.slot_type),
+  ].filter(Boolean);
+
+  let maxSlotCount = slotCollections.length > 0 ? Math.max(...slotCollections.map(c => c.count)) : null;
+  const allSlotTypes = [...new Set([
+    ...slotCollections.flatMap(c => c.slot_types),
+    ...declaredSingleSlotTypes,
+  ])];
+  const unsupportedSlots = [...new Set([
+    ...slotCollections.flatMap(c => c.unsupported_slots),
+    ...declaredSingleSlotTypes.filter(t => !PASSPHRASE_SLOT_TYPES.has(t.toLowerCase())),
+  ])];
+  if (maxSlotCount === null && declaredSingleSlotTypes.length > 0) maxSlotCount = 1;
+
+  const meta = {
+    profile: effectiveProfile,
+    profile_version: effectiveVersion,
+    entitlement_profile: entitlementProfile,
+    slot_count: maxSlotCount,
+    slot_types: allSlotTypes,
+    unsupported_slots: unsupportedSlots,
+  };
+
+  if (maxSlotCount !== null && maxSlotCount > 1) {
+    const unsupportedDetail = unsupportedSlots.length > 0 ? `, including ${unsupportedSlots.join(', ')}` : '';
+    return refuse(
+      'multi_slot_key_envelope',
+      `protected container uses a multi-slot key envelope (${maxSlotCount} key slots${unsupportedDetail}); kdna source-pack only supports single-slot passphrase-protected 0.6.0 containers and refuses to repack multi-slot archives so existing key slots are never dropped`,
+      meta,
+    );
+  }
+
+  if (unsupportedSlots.length > 0) {
+    return refuse(
+      'unsupported_key_slot',
+      `protected container uses an unsupported hardware or non-passphrase key slot (${unsupportedSlots.join(', ')}); kdna source-pack only supports single-slot passphrase-protected 0.6.0 containers and refuses to repack archives with hardware/X25519/recovery key slots`,
+      meta,
+    );
+  }
+
+  if (
+    effectiveProfile !== 'kdna.envelope.aead'
+    || (manifestEncProfile && manifestEncProfile !== 'kdna.envelope.aead')
+    || (manifestProtProfile && !['kdna.envelope.aead', 'password', 'passphrase'].includes(manifestProtProfile))
+    || (envProfile && envProfile !== 'kdna.envelope.aead')
+  ) {
+    const reportedProfile = (manifestProtProfile && !['kdna.envelope.aead', 'password', 'passphrase'].includes(manifestProtProfile))
+      ? manifestProtProfile
+      : (effectiveProfile ?? 'unknown');
+    return refuse(
+      'unsupported_envelope_profile',
+      `protected container uses envelope profile "${reportedProfile}"; kdna source-pack only supports single-slot passphrase kdna.envelope.aead 0.1.0 containers`,
+      { ...meta, profile: reportedProfile },
+    );
+  }
+
+  if (
+    effectiveVersion !== '0.1.0'
+    || (manifestEncVersion && manifestEncVersion !== '0.1.0')
+    || (manifestProtVersion && manifestProtVersion !== '0.1.0')
+    || (envVersion && envVersion !== '0.1.0')
+  ) {
+    const reportedVersion = (manifestProtVersion && manifestProtVersion !== '0.1.0')
+      ? manifestProtVersion
+      : (effectiveVersion ?? 'unknown');
+    return refuse(
+      'unsupported_envelope_version',
+      `protected container uses envelope profile_version "${reportedVersion}"; kdna source-pack only supports single-slot passphrase kdna.envelope.aead 0.1.0 containers and refuses to downgrade newer envelope versions`,
+      { ...meta, profile_version: reportedVersion },
+    );
+  }
+
+  if (entitlementProfile !== 'password') {
+    return refuse(
+      'unsupported_entitlement_profile',
+      `protected container declares entitlement profile "${entitlementProfile ?? 'unknown'}"; kdna source-pack only supports single-slot password-protected 0.6.0 containers`,
+      meta,
+    );
+  }
+
+  if (hasProtectionJson || protectionJsonMalformed) {
+    return refuse(
+      'unsupported_protection_metadata',
+      'protected container includes protection.json metadata that kdna source-pack cannot re-wrap safely; refusing fail-closed before repacking',
+      meta,
+    );
+  }
+
+  if (payloadEntry !== 'payload.kdnab') {
+    return refuse(
+      'unsupported_protected_container_layout',
+      `protected container stores encrypted payload at "${payloadEntry}"; kdna source-pack only supports standard payload.kdnab containers`,
+      meta,
+    );
+  }
+
+  if (manifest.encryption?.encrypted_entries !== undefined) {
+    const entries = manifest.encryption.encrypted_entries;
+    if (!Array.isArray(entries) || entries.length !== 1 || entries[0] !== 'payload.kdnab') {
+      return refuse(
+        'unsupported_protected_container_layout',
+        'protected container declares non-standard encrypted_entries; refusing fail-closed before repacking',
+        meta,
+      );
+    }
+  }
+
+  const envSlots = inspectSlotCollection(env?.key_slots);
+  if (!env || !envSlots) {
+    return refuse(
+      'unreadable_protection_envelope',
+      'could not decode a valid kdna.envelope.aead key_slots table from payload.kdnab; refusing fail-closed before repacking',
+      meta,
+    );
+  }
+  if (envSlots.count === 0) {
+    return refuse(
+      'empty_key_slots',
+      'protected envelope declares zero key slots; refusing fail-closed before repacking',
+      { ...meta, slot_count: 0 },
+    );
+  }
+  if (envSlots.count !== 1 || !envSlots.classified[0]?.supported) {
+    return refuse(
+      'unsupported_key_slot',
+      'protected envelope did not verify as a single passphrase key slot; refusing fail-closed before repacking',
+      meta,
+    );
+  }
+
+  const slot = envSlots.classified[0];
+  return {
+    ok: true,
+    slotDesc: { slot: slot.slot, kdf_profile: slot.kdf_profile },
+    envelope_profile: 'kdna.envelope.aead',
+    envelope_profile_version: '0.1.0',
+    slot_count: 1,
+  };
 }
 
 async function openProtectedSource(protectedBytes, passwordBytes, { expectedA, now, slotIndex = 0 } = {}) {
@@ -508,6 +871,14 @@ async function packProtectedSource(protectedBytes, passwordBytes, editsInput, { 
       return failure('KDNA_PROTECTED_INPUT_INVALID');
     }
     if (!isProtectedBytes(protectedBytes)) return failure('KDNA_NOT_PROTECTED');
+    const compatibility = inspectProtectedSourcePackCompatibility(protectedBytes);
+    if (!compatibility.ok) {
+      return failure(compatibility.code, {
+        reason: compatibility.reason,
+        protection_envelope: compatibility.protection_envelope,
+        next: compatibility.next,
+      });
+    }
     const source = getSource();
     const A = expectedA || digestOf(protectedBytes);
     const authority = source.createNativeSourceOperationAuthority(() => true);
@@ -520,7 +891,7 @@ async function packProtectedSource(protectedBytes, passwordBytes, editsInput, { 
       signature_policy: NO_SIGNATURE,
     });
     if (openReq.status !== 'admitted_request') return openReq;
-    const slotDesc = readEnvelopeSlotDescriptor(protectedBytes, slotIndex);
+    const slotDesc = compatibility.slotDesc;
     const contextId = 'ctx:' + randomUUID(), epoch = 'process:' + process.pid;
     let expiresAt = null, lastMs = 0, revisionOutcome = null, originalPayload = null, preparedMeta = null;
     const host = source.createTrustedProtectedSectionSourceHost({
@@ -677,6 +1048,7 @@ module.exports = {
   unprotectAsset,
   openProtectedSource,
   packProtectedSource,
+  inspectProtectedSourcePackCompatibility,
   admitProtectedWithPassword,
   readProtected,
   isProtectedBytes,
@@ -684,4 +1056,5 @@ module.exports = {
   readPasswordSource,
   readPasswordPrompt,
   POLICY_ID,
+  UNSUPPORTED_KEY_SLOT_CODE,
 };
