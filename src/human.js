@@ -567,24 +567,6 @@ const ERROR_CODES = Object.freeze({
     summary: '`kdna lint` detected findings at or above the configured `--fail-on` severity threshold.',
     next: 'Inspect the reported errors, system_warnings, or craft_advisories and resolve them (or adjust --fail-on).',
   },
-  KDNA_LINT_EXT_DANGLING_JUDGMENT_REF: {
-    category: 'authoring',
-    exit_code: 1,
-    summary: 'An experimental top-level extension item references a `judgment_id` that does not exist in `payload.judgments[]`.',
-    next: 'Update the extension item to reference an existing judgment id from `payload.judgments[]` or remove the dangling item.',
-  },
-  KDNA_LINT_EXT_DUPLICATE_ID: {
-    category: 'authoring',
-    exit_code: 1,
-    summary: 'An experimental extension repeats an `item.id` within the same carrier.',
-    next: 'Assign unique item IDs within each experimental extension carrier.',
-  },
-  KDNA_LINT_EXT_SCHEMA_INVALID: {
-    category: 'authoring',
-    exit_code: 1,
-    summary: 'A top-level experimental extension violated closed schema rules (`critical: false`, `additionalProperties: false`, nesting depth <= 16, text <= 4096 chars, total <= 256 KiB, or passive `verify_hint` bounds) or declared an unsupported experimental carrier.',
-    next: 'Inspect the reported field path and fix the extension shape before compiling or packing.',
-  },
   KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION: {
     category: 'authoring',
     exit_code: 1,
@@ -3077,7 +3059,7 @@ function renderLint(report, options = {}) {
   }
   if (isObject(report.trace_check)) {
     const tc = report.trace_check;
-    lines.push(`  Trace Check [${String(tc.status || 'clean').toUpperCase()}]: ${tc.error_count ?? 0} error(s), ${tc.warning_count ?? 0} warning(s) (examples=${tc.example_count ?? 0}, open_questions=${tc.open_question_judgment_count ?? 0}, premises=${tc.premise_count ?? 0})`);
+    lines.push(`  Trace Check [${String(tc.status || 'clean').toUpperCase()}]: ${tc.error_count ?? 0} error(s), ${tc.warning_count ?? 0} warning(s) (examples=${tc.example_count ?? 0}, open_questions=${tc.open_question_judgment_count ?? 0})`);
     for (const tw of tc.warnings ?? []) {
       lines.push(wrap(`- [${tw.code}] ${tw.field ?? '/'}: ${tw.message ?? ''}`, '    ', WIDTH, wrapOpts));
     }
