@@ -53,8 +53,10 @@ test('unopted typed meanings stay undeclared, current authored roles stay declar
  const c=await create(a);assert.equal(c.code,0,JSON.stringify(c.rows));const r=await invoke(['read',c.file,'--session','--allow-read','--view','full'],[request()]);assert.equal(r.code,0);
  const m=r.rows[0].envelope.content.closure.find(n=>n.role==='judgment'&&n.value.id==='j:0').method_interpretation;assert.ok(m.component_interpretations.every(c=>c.status==='undeclared'&&c.body===null));assert.deepEqual(m.declaration_presence,{components_state:'declared',bindings_state:'declared'});
 });
-test('native component read keeps consent, zero budget and mixed tuple boundaries',async()=>{
- const denied=await invoke(['read',file]);assert.equal(denied.code,1);assert.deepEqual(denied.rows[0],{status:'rejected',code:'KDNA_READ_PERMISSION_REQUIRED',action_authorized:false});
+test('native component read keeps explicit path, zero budget and mixed tuple boundaries',async()=>{
+ const missing=await invoke(['read']);assert.equal(missing.code,2);assert.equal(missing.rows[0].code,'KDNA_ARGUMENT_INVALID');
+ const direct=await invoke(['read',file]);assert.equal(direct.code,0);assert.equal(direct.rows[0].status,'catalog_only');
+ const withAlias=await invoke(['read',file,'--allow-read']);assert.equal(withAlias.code,0);assert.equal(withAlias.rows[0].status,'catalog_only');
  const zero=await invoke(['read',file,'--allow-read','--budget','0']);assert.equal(zero.code,1);assert.equal(zero.rows[0].channel,'no_body_control');assert.equal(zero.rows[0].control.body_bytes,0);
  const wrong=request();wrong.tuple={...wrong.tuple,read:'kdna.read/0.2.0'};const r=await invoke(['read',file,'--session','--allow-read'],[wrong]);assert.equal(r.code,1);assert.equal(r.rows[0].diagnostic.code,'READ_MIXED_VERSION_TUPLE');assert.equal(r.rows[0].body,null);assert.equal(r.rows[0].body_bytes,0);
 });

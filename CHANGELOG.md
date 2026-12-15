@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.47.10
+
+- Retains exact companion packages `@aikdna/kdna-core@0.37.17` and `@aikdna/kdna-read@0.13.11` (Container `0.6.0`), staying 100% backward-compatible on the `0.47.x` line with all 29 top-level commands callable.
+- Slims default `kdna` / `kdna --help` / `kdna -h` / `kdna help` to a crisp 8-command overview (`init`, `extract-trace`, `create`, `lint`, `read`, `diff`, `protect`, `pull`, `<= 35` lines, `< 2 KB`) with `kdna help --all` (and `kdna --help --all`) printing the full 29-command reference and `kdna <command> --help` / `kdna help <command>` working for all 29 subcommands.
+- Removes mandatory `--allow-read`, `--allow-create`, and `--allow-source` friction on explicit file-path invocations (`read`, `create`, `test`, `resolve`, `review`, `source-open`, `source-pack`, `convert`, `export-draft`, `extract-trace --format kdna`) while keeping `--allow-read`, `--allow-create`, and `--allow-source` permanently accepted as silent no-op compatibility aliases on every subcommand and strictly preserving zero implicit directory scanning or auto-discovery.
+- Defaults human-readable output strictly on interactive TTY (`process.stdout.isTTY === true`, overridable via `--json` or `--format json`), while keeping piped / subprocess / CI (`!isTTY`) output 100% unchanged JSON.
+- Adds native lightweight `--password-keychain <service[:account]|account>` (macOS `security`, Linux `secret-tool`, Windows CredMan via `execFileSync` with `shell: false`, fail-closed with zero plaintext fallbacks) and `--password-cmd <command>` (safe quoted argv tokenizer executed strictly via `execFileSync(..., { shell: false, timeout: 15000, maxBuffer: 4096 })`, rejecting shell metacharacters, empty secrets, NUL bytes, and conflicting password flags with zero temp files and zero secret leakage) across all password-capable commands (including `--left-password-*` / `--right-password-*` on `diff` and `activate`, plus `read --session`).
+
 ## 0.47.9
 
 - Retains exact companion packages `@aikdna/kdna-core@0.37.17` and `@aikdna/kdna-read@0.13.11` (Container `0.6.0`), staying 100% backward-compatible on the `0.47.x` line with all existing flags and subcommands intact.

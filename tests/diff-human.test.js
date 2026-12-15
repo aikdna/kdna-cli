@@ -146,9 +146,11 @@ test('human: read shapes (body, raw, catalog, rejections)', { skip: !have }, () 
   const nope = renderReadHuman(cli('read', V1, ...SEL.slice(0, 6), '--judgment-id', 'nope', '--allow-read').json);
   assert.match(nope, /READ_SELECTION_NOT_FOUND/);
   assert.match(nope, /Next: Run `kdna read/);
-  const denied = renderReadHuman(cli('read', V1, '--mode', 'catalog').json);
-  assert.match(denied, /KDNA_READ_PERMISSION_REQUIRED/);
-  assert.match(denied, /--allow-read/);
+  const directCatalog = renderReadHuman(cli('read', V1, '--mode', 'catalog').json);
+  assert.match(directCatalog, /Catalog \(3 judgments\)/);
+  const legacyDenied = renderReadHuman({ status: 'rejected', code: 'KDNA_READ_PERMISSION_REQUIRED', action_authorized: false });
+  assert.match(legacyDenied, /KDNA_READ_PERMISSION_REQUIRED/);
+  assert.match(legacyDenied, /--allow-read/);
 });
 
 test('human: unknown shapes never throw', () => {
@@ -366,10 +368,10 @@ test('compact and human read preserve full mandatory safety closure, relationshi
   assert.match(badDiff.stdout, /^diff: rejected KDNA_ASSET_INPUT_INVALID/);
 
   if (have) {
-    const deniedHuman = spawnSync(process.execPath, [CLI, 'read', V1, '--mode', 'catalog', '--format', 'human'], { encoding: 'utf8' });
-    assert.equal(deniedHuman.status, 1);
-    assert.ok(!deniedHuman.stdout.trimStart().startsWith('{'));
-    assert.match(deniedHuman.stdout, /KDNA_READ_PERMISSION_REQUIRED/);
+    const missingHuman = spawnSync(process.execPath, [CLI, 'read', '/nonexistent/missing.kdna', '--mode', 'catalog', '--format', 'human'], { encoding: 'utf8' });
+    assert.equal(missingHuman.status, 1);
+    assert.ok(!missingHuman.stdout.trimStart().startsWith('{'));
+    assert.match(missingHuman.stdout, /KDNA_ASSET_INPUT_INVALID/);
   }
 });
 
@@ -485,16 +487,22 @@ test('clean human diff hides IR reference & ID wiring noise by default, shows --
   assert.match(impactText, /update:rationale.*complement with update:order/);
 });
 
-test('kdna review renders complete one-page author review sheet and enforces --allow-read & non-overwrite', { skip: !have }, () => {
+test('kdna review renders complete one-page author review sheet without --allow-read, accepts --allow-read alias, and enforces explicit path & non-overwrite', { skip: !have }, () => {
   const os = require('node:os');
-  // Without --allow-read, refuses with KDNA_READ_PERMISSION_REQUIRED
-  const denied = spawnSync(process.execPath, [CLI, 'review', V1], { encoding: 'utf8' });
-  assert.equal(denied.status, 1);
-  assert.match(denied.stdout, /KDNA_READ_PERMISSION_REQUIRED/);
+  // Without an explicit path, fails closed (zero auto-discovery)
+  const missingPath = spawnSync(process.execPath, [CLI, 'review'], { encoding: 'utf8' });
+  assert.equal(missingPath.status, 2);
+  assert.match(missingPath.stdout, /KDNA_ARGUMENT_INVALID/);
 
-  // Markdown default includes Quick Sign-off Summary table at top before full details, with zero JSON dumps or broken object interpolations
+  // Direct invocation without --allow-read works cleanly
+  const directMdRun = spawnSync(process.execPath, [CLI, 'review', V1], { encoding: 'utf8', maxBuffer: 1 << 26 });
+  assert.equal(directMdRun.status, 0, directMdRun.stderr);
+  assert.match(directMdRun.stdout, /^# A sample author/);
+
+  // Markdown default with --allow-read alias matches and includes Quick Sign-off Summary table at top before full details, with zero JSON dumps or broken object interpolations
   const mdRun = spawnSync(process.execPath, [CLI, 'review', V1, '--allow-read'], { encoding: 'utf8', maxBuffer: 1 << 26 });
   assert.equal(mdRun.status, 0, mdRun.stderr);
+  assert.equal(directMdRun.stdout, mdRun.stdout);
   assert.match(mdRun.stdout, /^# A sample author/);
   assert.match(mdRun.stdout, /## 1\. Quick Sign-off Summary \(3 Judgments\)/);
   assert.match(mdRun.stdout, /\| # \| Judgment ID \| Core Question \| Core Claim \| Guardrails \| Sign-off \|/);

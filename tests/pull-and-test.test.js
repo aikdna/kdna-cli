@@ -611,10 +611,13 @@ test('kdna test --suite: deterministic regression & brake-closure CI gate, failu
     };
     fs.writeFileSync(suitePath, JSON.stringify(baseSuite, null, 2));
 
-    // 1. Requires --allow-read
-    const noPerm = await invoke(['test', kdnaOkPath, '--suite', suitePath]);
-    assert.equal(noPerm.code, 1);
-    assert.equal(noPerm.json.code, 'KDNA_READ_PERMISSION_REQUIRED');
+    // 1. Works directly without --allow-read when explicit file path is supplied, and refuses missing file (zero auto-discovery)
+    const missingFile = await invoke(['test', '--suite', suitePath]);
+    assert.equal(missingFile.code, 2);
+    assert.equal(missingFile.json.code, 'KDNA_ARGUMENT_INVALID');
+    const directPass = await invoke(['test', kdnaOkPath, '--suite', suitePath, '--format', 'json']);
+    assert.equal(directPass.code, 0, directPass.text);
+    assert.equal(directPass.json.status, 'passed');
 
     // 2. Passing suite in JSON & human format
     const passJson = await invoke(['test', kdnaOkPath, '--suite', suitePath, '--allow-read', '--format', 'json']);

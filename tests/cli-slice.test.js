@@ -47,7 +47,7 @@ function session(makeRequest, args=[]) {
  });
 }
 test('exact package/source record retains the public tuple and same Core module identity',()=>{
- assert.equal(pkg.version,'0.47.9');assert.equal(pkg.dependencies['@aikdna/kdna-core'],'0.37.17');assert.equal(pkg.dependencies['@aikdna/kdna-read'],'0.13.11');
+ assert.equal(pkg.version,'0.47.10');assert.equal(pkg.dependencies['@aikdna/kdna-core'],'0.37.17');assert.equal(pkg.dependencies['@aikdna/kdna-read'],'0.13.11');
  assert.equal(binding.tuple.read,'kdna.read/0.7.0-candidate');assert.equal(binding.tuple.container,'0.6.0');
  assert.deepEqual(binding.route_contracts, [
   {
@@ -102,9 +102,10 @@ test('real bin preserves all four modes, in-process handles, mutation rejection 
  const forged=await session(rows=>rows.length===2?null:rows.length?request('expand',{...rows[0].envelope.content.expansion_handles.find(h=>h.target.kind==='dependency'&&h.target.id==='dependency:optional'),handle_id:'handle:unissued'}):request(),['--view','full']);
  assert.equal(forged.code,1);assert.equal(forged.rows[1].envelope.diagnostics[0].code,'READ_HANDLE_UNTRUSTED');
 });
-test('bin admission, explicit consent and zero budget keep reading and action separate',()=>{
+test('bin admission, explicit path read and zero budget keep reading and action separate',()=>{
  for(const command of ['inspect','validate']) {const p=binary([command,file]);assert.equal(p.status,0);const out=JSON.parse(p.stdout);assert.equal(out.states.action_authorization,'not_evaluated');assert.equal(out.states.read_permission,'not_evaluated');}
- const denied=binary(['read',file]);assert.equal(denied.status,1);assert.deepEqual(JSON.parse(denied.stdout),{status:'rejected',code:'KDNA_READ_PERMISSION_REQUIRED',action_authorized:false});
+ const missingPath=binary(['read']);assert.equal(missingPath.status,2);assert.equal(JSON.parse(missingPath.stdout).code,'KDNA_ARGUMENT_INVALID');
+ const direct=binary(['read',file,'--view','full']);assert.equal(direct.status,0);assert.equal(JSON.parse(direct.stdout).envelope.states.action_authorization,'not_evaluated');
  const zero=binary(['read',file,'--allow-read','--budget','0']);assert.equal(zero.status,1);assert.equal(JSON.parse(zero.stdout).control.body_bytes,0);
  const allowed=binary(['read',file,'--allow-read','--view','full']);assert.equal(allowed.status,0);assert.equal(JSON.parse(allowed.stdout).envelope.states.action_authorization,'not_evaluated');
 });
@@ -144,8 +145,8 @@ test('all retired commands and public execution claims remain unavailable',()=>{
   const p=binary([name,file]);assert.equal(p.status,2,name);const r=JSON.parse(p.stdout);assert.equal(r.status,'unavailable');assert.equal(r.action_authorized,false);
  }
 
- const noCreate=binary(['create',file,'--output',path.join(os.tmpdir(),'cli-denied-'+process.pid+'.kdna')]);
- assert.equal(noCreate.status,1);const deniedCreate=JSON.parse(noCreate.stdout);assert.equal(deniedCreate.code,'KDNA_CREATE_PERMISSION_REQUIRED');assert.equal(deniedCreate.action_authorized,false);assert.equal(deniedCreate.creation_accepted,false);
+ const badCreateInput=binary(['create',file,'--output',path.join(os.tmpdir(),'cli-denied-'+process.pid+'.kdna')]);
+ assert.equal(badCreateInput.status,2);const rejectedCreate=JSON.parse(badCreateInput.stdout);assert.equal(rejectedCreate.code,'KDNA_AUTHORED_INPUT_INVALID');assert.equal(rejectedCreate.action_authorized,false);
  assert.notEqual(pkg.private,true);assert.match(pkg.scripts.prepublishOnly,/LOCAL_WORKTREE_NOT_AUTHORIZED_FOR_PUBLICATION/);
  for(const sub of ['/src/public-cli.js','/retired/src/cli.js'])assert.throws(()=>local('@aikdna/kdna-cli'+sub),{code:'ERR_PACKAGE_PATH_NOT_EXPORTED'});
 });

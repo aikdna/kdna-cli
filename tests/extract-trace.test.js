@@ -392,22 +392,25 @@ test('EN and ZH pure 0.6.0 .kdna compilation, validation, read, export-draft, AG
     assert.ok(zhJson.json.draft.judgments[0].example.result.startsWith('改后（采用写法）：'));
     assert.equal(zhJson.json.trace_check.status, 'clean');
 
-    // 2. --format kdna refuses without --allow-create or --confirm-human
-    const outKdna = path.join(dir, 'zh-taste.kdna');
-    const deniedKdna = await invoke([
+    // 2. --format kdna succeeds cleanly with explicit output without requiring --allow-create / --confirm-human
+    const outDirectKdna = path.join(dir, 'zh-taste-direct.kdna');
+    const directKdna = await invoke([
       'extract-trace',
       '--redlines', zhRedlinesPath,
       '--asset-id', 'zh-editorial-taste',
       '--title', '中文对外表达边界',
       '--language', 'zh-CN',
       '--format', 'kdna',
-      '--output', outKdna,
+      '--output', outDirectKdna,
     ]);
-    assert.equal(deniedKdna.code, 1);
-    assert.equal(deniedKdna.json.code, 'KDNA_CREATE_PERMISSION_REQUIRED');
-    assert.equal(fs.existsSync(outKdna), false);
+    assert.equal(directKdna.code, 0, directKdna.text);
+    assert.equal(directKdna.json.status, 'saved');
+    assert.equal(directKdna.json.sovereignty, 'human_only');
+    assert.equal(directKdna.json.auto_apply_allowed, false);
+    assert.equal(fs.existsSync(outDirectKdna), true);
 
-    // 3. --format kdna succeeds with --confirm-human, validates cleanly, and round-trips losslessly
+    // 3. --format kdna still accepts --confirm-human as a compatibility alias, validates cleanly, and round-trips losslessly
+    const outKdna = path.join(dir, 'zh-taste.kdna');
     const builtKdna = await invoke([
       'extract-trace',
       '--redlines', zhRedlinesPath,

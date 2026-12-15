@@ -32,6 +32,7 @@ const {
   readZipEntryTable, recompressTier0Entries, verifyRfc0024Container,
   inspectAuthoredProtection, inspectContainerProtection,
 } = require('./source-input.js');
+const { parseKeychainSpec, parsePasswordCommand } = require('./password-sources.js');
 const { Readable, Writable } = require('node:stream');
 const binding = require('../public-contract-binding.json');
 let _protect = null, _diff = null, _pull = null, _testSuite = null, _resolve = null, _extractTrace = null, _sectionsNode = null, _sectionsBytesNode = null, _retainedCore = null, _retainedRead = null, _creationNode = null, _sourceNode = null, _migrationNode = null;
@@ -139,6 +140,11 @@ const commands = new Set([
 const RAW_PROJECTED_CEILING = 32_000_000;
 const independentStates = () => ({ writer: 'not_evaluated', confirmation: 'not_evaluated', read_permission: 'not_evaluated', action_authorization: 'not_evaluated' });
 const COMMAND_HELP = {
+  help: [
+    'kdna help [<command> | --all]',
+    '  Shows the 8-command everyday summary by default, full help for all 29 commands with --all,',
+    '  or detailed usage for a specific command.',
+  ],
   init: [
     'kdna init [--mode minimal|interview|works|research] [--template single|graph] [--lang en|zh] [--example] [--output <draft.json>]',
     '  Scaffolds a 0.6.0 draft (kdna.draft/1) with canonical ASCII role keys (--lang en default; --lang zh',
@@ -160,7 +166,7 @@ const COMMAND_HELP = {
     'kdna lint <file.kdna | draft.json | authored.json> [--closure|--no-closure] [--trace-check]',
     '  [--staleness [--as-of <YYYY-MM-DD>] [--stale-after-days <N>]]',
     '  [--fail-on error|system|advisory] [--allow-read] [--format json|human] [--no-wrap]',
-    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
+    '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
     '  Unified read-only health check: Tier A structural errors (exit 1), Tier B 5-class system-integrity',
     '  graph warnings + weighted craft advisories + single-snapshot mandatory closure floor & BFS cascade',
     '  bridge-edge attribution (default exit 0 unless --fail-on system|advisory), opt-in --trace-check',
@@ -168,16 +174,16 @@ const COMMAND_HELP = {
     '  --staleness span locators (exit 0, zero synthetic diffs). Never quotes .kdna prose without --allow-read.',
   ],
   create: [
-    'kdna create --draft <draft.json> --output <new-asset.kdna> --allow-create [--compression none|rfc0024-tier0|rfc0024-tier1] [--allow-compressed-protected] [--format json|human] [--no-checksums]',
+    'kdna create --draft <draft.json> --output <new-asset.kdna> [--compression none|rfc0024-tier0|rfc0024-tier1] [--allow-compressed-protected] [--format json|human] [--no-checksums]',
     '  Same as compile then create in one step, embedding checksums.json by default.',
-    'kdna create <authored.json> --output <new-asset.kdna> --allow-create [--compression none|rfc0024-tier0|rfc0024-tier1] [--allow-compressed-protected] [--format json|human] [--no-checksums]',
+    'kdna create <authored.json> --output <new-asset.kdna> [--compression none|rfc0024-tier0|rfc0024-tier1] [--allow-compressed-protected] [--format json|human] [--no-checksums]',
     '  Input: {manifest,payload,members:[{name,type:"file",mode,bytes_base64}]}; never replaces a file.',
     '  --compression defaults to "none" (0.6.0 STORED); rfc0024-tier0/rfc0024-tier1 fail closed (KDNA_COMPRESSION_UNSUPPORTED) if the loaded Core lacks RFC-0024 writer support.',
     '  Protected containers (payload.kdnab / manifest.encryption / manifest.protection / access: licensed) refuse RFC-0024 compression by default (KDNA_COMPRESSION_PROTECTED_CONTAINER) because the shipped macOS Reader and iOS unlock paths reject method != 0; --allow-compressed-protected is the explicit opt-in.',
   ],
   'export-draft': [
-    'kdna export-draft <asset.kdna> --output <draft.json> (--allow-source | --allow-read) [--allow-lossy]',
-    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
+    'kdna export-draft <asset.kdna> --output <draft.json> [--allow-lossy]',
+    '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
     '  [--format json|human] [--no-wrap]',
     '  Exports a controlled kdna.draft/1 JSON projection (mode 0600), round-tripping asset_uid, created_at,',
     '  judgment_version, lifecycle, sections, and kdna.provenance.sources/1.0.0. Fails closed by default',
@@ -194,7 +200,7 @@ const COMMAND_HELP = {
   ],
   activate: [
     'kdna activate <candidate.kdna> --target <live.kdna> [--expect-a <sha256:...>] [--archive-dir <dir>]',
-    '  [--allow-same-version] [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
+    '  [--allow-same-version] [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  [--slot-index <0-15>] [--format json|human] [--no-wrap]',
     'kdna activate --restore <archived.kdna> --target <live.kdna> [--expect-a <sha256:...>] [--archive-dir <dir>]',
     '  Atomic live asset switch & rollback: acquires exclusive <target>.lock, verifies pre-switch --expect-a,',
@@ -219,14 +225,14 @@ const COMMAND_HELP = {
     '  trace into unapplied RFC-0023 Track A kdna.proposal/1.0.0 envelopes (mode 0600).',
   ],
   'source-open': [
-    'kdna source-open <asset.kdna> --expected-a <sha256:...> --allow-source [--output <edits.json>]',
-    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
+    'kdna source-open <asset.kdna> --expected-a <sha256:...> [--output <edits.json>]',
+    '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
     '  Emits an observation and edits:{manifest,payload} (or writes edits:{manifest,payload} with mode 0600 to --output);',
     '  supports both public and password-protected 0.6.0 containers; original resource bytes stay in the asset.',
   ],
   'source-pack': [
-    'kdna source-pack <asset.kdna> --edits <edits.json> --expected-a <sha256:...> --output <new-asset.kdna> --allow-source',
-    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
+    'kdna source-pack <asset.kdna> --edits <edits.json> --expected-a <sha256:...> --output <new-asset.kdna>',
+    '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
     '  Edit transport: {manifest,payload} (from source-open --output or raw source-open JSON); supports public and',
     '  single-slot passphrase-protected 0.6.0 containers (refuses multi-slot key envelopes and hardware/X25519/recovery',
     '  key slots fail-closed with KDNA_PROTECT_UNSUPPORTED_KEY_SLOT); old files are never replaced. Keep',
@@ -237,7 +243,7 @@ const COMMAND_HELP = {
     '  of the judgments this revision changed; complement carries no dependence and is excluded.',
   ],
   convert: [
-    'kdna convert <asset.kdna> --expected-a <sha256:...> --output <new-asset.kdna> --allow-source',
+    'kdna convert <asset.kdna> --expected-a <sha256:...> --output <new-asset.kdna>',
     '  Explicit 0.5 -> 0.6 migration of a current-generation public source: reads exactly the',
     '  container 0.5.0 / kdna.payload.judgment generation, writes an admitted 0.6 container with',
     '  a confirmed representation_origin, and saves a new file; old files are never replaced.',
@@ -245,26 +251,26 @@ const COMMAND_HELP = {
     '  conversion; the read and source routes are unchanged.',
   ],
   protect: [
-    'kdna protect <asset.kdna> --output <protected.kdna> (--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>) [--format json|human]',
+    'kdna protect <asset.kdna> --output <protected.kdna> (--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>) [--format json|human]',
     '  Local password protection, no account and no network: writes a new 0.6.0 container whose',
     '  payload.kdnab is an AEAD envelope (scrypt-sha256 + AES-256-KW + AES-256-GCM, offline). The password is read once',
-    '  from an environment variable, hidden TTY prompt (confirmed twice), inherited descriptor (3 or higher), or file,',
+    '  from an environment variable, OS keychain, direct command (shell: false), hidden TTY prompt (confirmed twice), inherited descriptor (3 or higher), or file,',
     '  one trailing newline stripped; it is never accepted on the command line. Outer manifest fields (title, summary,',
     '  creator, keywords, version) remain unencrypted in kdna.json so readers can identify the file; only payload.kdnab',
     '  is AEAD-encrypted. Retain the unencrypted public .kdna or authoring draft (or pass your passphrase to',
     '  kdna unprotect, kdna source-open, or kdna source-pack) for future revisions.',
   ],
   unprotect: [
-    'kdna unprotect <protected.kdna> --output <plain.kdna> (--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>) [--format json|human]',
+    'kdna unprotect <protected.kdna> --output <plain.kdna> (--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>) [--format json|human]',
     '  [--slot-index <0-15>] Selects the password slot (default 0).',
     '  Offline decryption of a password-protected 0.6.0 container back to an unprotected 0.6.0 section',
     '  container, preserving manifest, payload and attachment members; never replaces an existing file.',
   ],
   diff: [
     'kdna diff <left.kdna> <right.kdna> [--format json|human] [--verbose] [--no-wrap]',
-    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
-    '  [--left-password-env <var> | --left-password-prompt | --left-password-fd <fd> | --left-password-file <path>]',
-    '  [--right-password-env <var> | --right-password-prompt | --right-password-fd <fd> | --right-password-file <path>]',
+    '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>]',
+    '  [--left-password-env <var> | --left-password-keychain <spec> | --left-password-cmd <cmd> | --left-password-prompt | --left-password-fd <fd> | --left-password-file <path>]',
+    '  [--right-password-env <var> | --right-password-keychain <spec> | --right-password-cmd <cmd> | --right-password-prompt | --right-password-fd <fd> | --right-password-file <path>]',
     'kdna diff --git-external-diff <path> <old-file> <old-hex> <old-mode> <new-file> <new-hex> <new-mode>',
     '  Compares two assets: identity, digests, judgments added/removed/changed, conditions,',
     '  relations and downstream affected judgments. --format human suppresses internal IR edge',
@@ -274,23 +280,23 @@ const COMMAND_HELP = {
     '  Use --slot-index <0-15> with a shared password, or --left-slot-index and --right-slot-index with side-specific passwords.',
   ],
   review: [
-    'kdna review <asset.kdna> --allow-read [--format markdown|human|json] [--output <review.md>]',
-    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
+    'kdna review <asset.kdna> [--format markdown|human|json] [--output <review.md>]',
+    '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  [--slot-index <0-15>] Selects the password slot (default 0).',
     '  Renders a complete one-page author review sheet (asset scope, shared declarations, every',
     '  judgment with method, reasons, boundaries, conditional exceptions, misuse warnings, examples',
-    '  and relationships) without truncation. Requires explicit --allow-read; --output never',
+    '  and relationships) without truncation. Explicit file path required; --output never',
     '  overwrites an existing file.',
   ],
   inspect: [
     'kdna inspect <asset.kdna> [--metadata] [--json] [--format json|human] [--no-wrap]',
-    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
+    '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  [--slot-index <0-15>] Selects the password slot (default 0).',
     '  --metadata reads only the unencrypted outer kdna.json manifest (useful before unlocking a protected asset).',
   ],
   validate: [
     'kdna validate <asset.kdna> [--json] [--system] [--format json|human] [--no-wrap]',
-    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
+    '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  [--slot-index <0-15>] Selects the password slot (default 0).',
     '  --system adds warnings-only system-integrity checks: support cycles, a pair that is',
     '  both supported and in conflict, a withdrawn judgment with an active downstream, and',
@@ -298,11 +304,11 @@ const COMMAND_HELP = {
     '  warning never refuses a structurally valid asset; the exit status stays 0.',
   ],
   read: [
-    'kdna read <asset.kdna> --allow-read [--mode catalog|overview|whole_asset|exact_selection] [--budget <bytes>]',
+    'kdna read <asset.kdna> [--mode catalog|overview|whole_asset|exact_selection] [--budget <bytes>]',
     '  [--budget-strategy strict|degrade] [--max-inline-brake-hops <int>] [--expand-target <kind>:<id>] [--artifact-digest <sha256:...>]',
     '  [--asset-id <id> --asset-version <version>] [--judgment-id <id[,id...]>] [--section <id>]',
-    '  [--view body|full|raw] [--view-accept <model-view-contract>] [--compact] [--format json|human] [--no-wrap]',
-    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>]',
+    '  [--view body|full|raw] [--view-accept <model-view-contract>] [--compact] [--format json|human] [--json] [--no-wrap]',
+    '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  [--slot-index <0-15>] Selects the password slot (default 0), including in a session.',
     '  --mode defaults to catalog; overview returns a single-call bounded asset overview (orientation, trust,',
     '  sections/catalog, worldview, value_order, boundaries/misuse, conflicts, and lightweight headers for',
@@ -338,14 +344,14 @@ const COMMAND_HELP = {
     '  omits the asset index/handles. Use catalog then exact_selection for each judgment,',
     '  or one session request with multiple judgment_ids, when the task needs the bodies.',
     '  --view full shows what is inline and deferred.',
-    'kdna read --assets <a.kdna,b.kdna> --allow-read [--mode catalog|overview|exact_selection | --session]',
+    'kdna read --assets <a.kdna,b.kdna> [--mode catalog|overview|exact_selection | --session]',
     '  [--artifact-digest <sha256:...>] [--judgment-id <id[,id...]>] [--section <id>] [--expand-target <kind>:<id>]',
     '  [--budget-strategy strict|degrade] [--format json|human] [--compact]',
     '  Reads multiple explicitly listed .kdna files in a single process (no directory scanning); pass',
     '  --artifact-digest <sha256:...> to disambiguate bilingual/coexisting editions for one-shot selection or expansion.',
-    'kdna read <asset.kdna> --session --allow-read [--compact] [--budget-strategy strict|degrade]',
+    'kdna read <asset.kdna> --session [--compact] [--budget-strategy strict|degrade]',
     '  [--view body|full|raw] [--view-accept <model-view-contract>] [--format json|human] [--no-wrap]',
-    '  [--password-env <var> | --password-fd <fd> | --password-file <path>]',
+    '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-fd <fd> | --password-file <path>]',
     '  Persistent NDJSON session: one JSON request per input line, one result per output line.',
     '  Supports standard ReadRequest lines plus overview (`mode:"overview"`), target-scoped expand',
     '  (`expand_target:{kind,id}` or `"<kind>:<id>"`), and per-request `compact`, `budget_strategy`, `include_handles`.',
@@ -370,16 +376,16 @@ const COMMAND_HELP = {
     '  HTTPS host allowlist & private/loopback/metadata IP blocking on every redirect hop, and refuses symlinks.',
   ],
   test: [
-    'kdna test <asset.kdna> --suite <suite.json> --allow-read [--format json|human] [--no-wrap] [--json]',
-    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
+    'kdna test <asset.kdna> --suite <suite.json> [--format json|human] [--no-wrap] [--json]',
+    '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
     '  Deterministic, offline CI regression & brake-closure gate (zero LLM calls): checks asset_id,',
     '  min_version, optional artifact_digest/ir_digest, required_judgment_ids, Step-2 selective-read',
     '  closure_assertions (must_include / must_not_include / relationship_types), and content_assertions.',
   ],
   resolve: [
-    'kdna resolve (--layer <role>:<path.kdna> [...] | --lock <kdna.lock> [--strict]) --allow-read',
+    'kdna resolve (--layer <role>:<path.kdna> [...] | --lock <kdna.lock> [--strict])',
     '  [--hard-floor <role> ...] [--judgment-id <id[,id...]>] [--report-only] [--format json|human] [--no-wrap] [--json]',
-    '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
+    '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
     '  Deterministic offline multi-asset layer resolution (layers ordered highest priority first; explicit file paths only).',
     '  --lock <path> loads kdna.lock/1.0.0 or kdna.lock/1.1.0 (mutually exclusive with --layer; O_NOFOLLOW & traversal checked).',
     '  CLI --hard-floor is strictly additive and never weakens hard_floor:true locked in kdna.lock.',
@@ -406,13 +412,41 @@ const COMMAND_HELP = {
     '  Ingests local Git diffs/ADRs (`-c core.fsmonitor=false`), PR comments, redlines, or JSON trace',
     '  payloads; distills negative-first guardrails and native 0.6.0 contrastive before/after examples;',
     '  runs in-process `runTraceCheck`; holds unresolved contradictions and open tensions in human-only',
-    '  triage (`auto_apply_allowed: false`); and exports JSON, human summary, pure 0.6.0 `.kdna`',
-    '  (requiring `--allow-create` or `--confirm-human`), Git-diffable `AGENTS.md`, or OKF v0.3 Markdown.',
+    '  triage (`auto_apply_allowed: false`); and exports JSON, human summary, pure 0.6.0 `.kdna`,',
+    '  Git-diffable `AGENTS.md`, or OKF v0.3 Markdown (`--allow-create` / `--confirm-human` accepted as aliases).',
   ],
   plan: ['plan/load are unavailable until public Plan admission and execution exist.'],
   load: ['plan/load are unavailable until public Plan admission and execution exist.'],
 };
-const help = [
+const slimHelp = () => [
+  `kdna ${require('../package.json').version} — Offline CLI for Container 0.6.0 .kdna judgment assets (no account required)`,
+  '',
+  'Usage: kdna <command> [options]',
+  '',
+  'Core commands:',
+  '  init            Scaffold a kdna.draft/1 authoring draft (--template single|graph)',
+  '  extract-trace   Crystallize judgments from Git diffs, PR comments, or redlines',
+  '  create          Pack a draft (--draft) or authored JSON into a 0.6.0 .kdna file',
+  '  lint            Check structure, graph integrity, closures, and trace craft rules',
+  '  read            Read catalog, overview, or selected judgments with safety closure',
+  '  diff            Compare two .kdna versions semantically (judgments & impact)',
+  '  protect         Encrypt a .kdna container offline with AEAD passphrase protection',
+  '  pull            Fetch and SHA-256 verify a public .kdna asset from a hub index',
+  '',
+  'Password sources (never passed on argv):',
+  '  --password-env <VAR> | --password-keychain <service[:account]> | --password-cmd <cmd>',
+  '  --password-file <path> | --password-fd <fd> | --password-prompt',
+  '',
+  'Output:',
+  '  Human-readable on interactive TTY; JSON when piped or with --json / --format json.',
+  '',
+  'Help:',
+  '  kdna <command> --help | kdna help <command>   Detailed usage for any command',
+  '  kdna --version | -v                           Print CLI version',
+  '',
+  'Run "kdna help --all" to see all 29 commands.',
+].join('\n') + '\n';
+const fullHelp = [
   ...COMMAND_HELP.init,
   ...COMMAND_HELP.compile,
   ...COMMAND_HELP['validate-input'],
@@ -441,11 +475,13 @@ const help = [
   ...COMMAND_HELP.read,
   ...COMMAND_HELP.doctor,
   ...COMMAND_HELP.explain,
+  ...COMMAND_HELP.help,
   'kdna [<command>] --help | -h',
+  'kdna help --all | kdna --help --all',
   'kdna --version | -v',
   'plan/load are unavailable until public Plan admission and execution exist.',
 ].join('\n') + '\n';
-const helpForCommand = cmd => (COMMAND_HELP[cmd] ? COMMAND_HELP[cmd].join('\n') + '\n' : help);
+const helpForCommand = cmd => (Object.hasOwn(COMMAND_HELP, cmd) ? COMMAND_HELP[cmd].join('\n') + '\n' : slimHelp());
 
 function budgetNote(result) {
   if (!result || typeof result !== 'object') return null;
@@ -477,20 +513,33 @@ const UNKNOWN_FLAG_HINTS = Object.freeze({
   '--judgment-ids': 'Did you mean `--judgment-id <id[,id...]>`?',
   '--judgments': 'Did you mean `--judgment-id <id[,id...]>`?',
   '--digest': 'Did you mean `--artifact-digest <sha256:...>` (for `kdna read`) or `--expected-a <sha256:...>` (for `kdna source-open` / `source-pack`)?',
-  '--password': 'Passwords are never accepted on the command line; use `--password-env <VAR>`, `--password-file <path>`, `--password-fd <fd>`, or `--password-prompt`.',
-  '--passphrase': 'Passwords are never accepted on the command line; use `--password-env <VAR>`, `--password-file <path>`, `--password-fd <fd>`, or `--password-prompt`.',
+  '--password': 'Passwords are never accepted on the command line; use `--password-env <VAR>`, `--password-keychain <service[:account]>`, `--password-cmd <cmd>`, `--password-file <path>`, `--password-fd <fd>`, or `--password-prompt`.',
+  '--passphrase': 'Passwords are never accepted on the command line; use `--password-env <VAR>`, `--password-keychain <service[:account]>`, `--password-cmd <cmd>`, `--password-file <path>`, `--password-fd <fd>`, or `--password-prompt`.',
 });
 
-function detectHumanRequested(argv) {
+function detectExplicitFormat(argv) {
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--format' && argv[i + 1] === 'human') return true;
+    if (argv[i] === '--format' && i + 1 < argv.length) return argv[i + 1];
   }
-  return false;
+  return null;
 }
 
-function parse(argv) {
+function detectHumanRequested(argv, stdoutIsTTY = false) {
+  if (argv.includes('--json')) return false;
+  const explicit = detectExplicitFormat(argv);
+  if (explicit !== null) return explicit === 'human';
+  return stdoutIsTTY === true;
+}
+
+function resolveHumanDefault(options, stdoutIsTTY = false, { allowTtyDefault = true } = {}) {
+  if (options['--json'] === true) return false;
+  if (options['--format'] !== undefined) return options['--format'] === 'human';
+  return allowTtyDefault && stdoutIsTTY === true;
+}
+
+function parse(argv, stdoutIsTTY = false) {
   const [command, ...rest] = argv;
-  const humanRequested = detectHumanRequested(rest);
+  const humanRequested = detectHumanRequested(rest, stdoutIsTTY);
   const noWrapRequested = rest.includes('--no-wrap');
   const fail = (error, diagnostic) => ({ error, command, diagnostic, humanRequested, noWrapRequested });
   const badArg = (flag, value, reason, hint) => fail('KDNA_ARGUMENT_INVALID', {
@@ -505,7 +554,7 @@ function parse(argv) {
     return fail('KDNA_COMMAND_UNAVAILABLE', {
       command: command ?? null,
       reason: 'unknown_or_retired_command',
-      hint: 'Run `kdna --help` to see all available commands.',
+      hint: 'Run `kdna help --all` to see all available commands.',
     });
   }
   const options = Object.create(null);
@@ -520,9 +569,9 @@ function parse(argv) {
     '--title', '--language', '--max-judgments', '--author', '--domain', '--summary', '--now',
     '--edits', '--patch', '--view', '--view-accept', '--draft',
     '--as-of', '--stale-after-days', '--fail-on',
-    '--password-fd', '--password-file', '--password-env',
-    '--left-password-fd', '--left-password-file', '--left-password-env',
-    '--right-password-fd', '--right-password-file', '--right-password-env',
+    '--password-fd', '--password-file', '--password-env', '--password-keychain', '--password-cmd',
+    '--left-password-fd', '--left-password-file', '--left-password-env', '--left-password-keychain', '--left-password-cmd',
+    '--right-password-fd', '--right-password-file', '--right-password-env', '--right-password-keychain', '--right-password-cmd',
     '--slot-index', '--left-slot-index', '--right-slot-index',
     '--format',
   ]);
@@ -660,9 +709,10 @@ function parse(argv) {
       return badArg(null, undefined, 'missing_second_file', '`kdna diff` requires two asset paths: `kdna diff <left.kdna> <right.kdna>`.');
     }
   }
-  const sharedPw = ['--password-fd', '--password-file', '--password-env', '--password-prompt'];
-  const leftPw = ['--left-password-fd', '--left-password-file', '--left-password-env', '--left-password-prompt'];
-  const rightPw = ['--right-password-fd', '--right-password-file', '--right-password-env', '--right-password-prompt'];
+  const sharedPw = ['--password-fd', '--password-file', '--password-env', '--password-prompt', '--password-keychain', '--password-cmd'];
+  const leftPw = ['--left-password-fd', '--left-password-file', '--left-password-env', '--left-password-prompt', '--left-password-keychain', '--left-password-cmd'];
+  const rightPw = ['--right-password-fd', '--right-password-file', '--right-password-env', '--right-password-prompt', '--right-password-keychain', '--right-password-cmd'];
+  const legacyAllowFlags = ['--allow-read', '--allow-create', '--allow-source'];
   const allowed = command === 'init' ? ['--output', '--mode', '--template', '--lang', '--example', '--json']
     : command === 'compile' ? ['--output', '--format', '--no-wrap', '--json']
     : command === 'validate-input' ? ['--format', '--no-wrap', '--json']
@@ -696,12 +746,9 @@ function parse(argv) {
     : command === 'doctor' ? ['--json', '--format', '--no-wrap']
     : command === 'explain' ? ['--list', '--json', '--format', '--no-wrap']
     : ['--json', '--format', '--no-wrap', '--metadata', '--slot-index', ...sharedPw];
-  const disallowedFlag = Object.keys(options).find(k => !allowed.includes(k));
+  const disallowedFlag = Object.keys(options).find(k => !allowed.includes(k) && !legacyAllowFlags.includes(k));
   if (disallowedFlag) {
-    const tailoredHint = (command === 'validate' || command === 'inspect') && disallowedFlag === '--allow-read'
-      ? `\`kdna ${command}\` verifies structure without reading judgment bodies and does not accept --allow-read; remove --allow-read.`
-      : `Allowed flags for \`kdna ${command}\`: ${allowed.join(', ')}.`;
-    return badArg(disallowedFlag, options[disallowedFlag] === true ? undefined : options[disallowedFlag], 'flag_not_allowed_for_command', tailoredHint);
+    return badArg(disallowedFlag, options[disallowedFlag] === true ? undefined : options[disallowedFlag], 'flag_not_allowed_for_command', `Allowed flags for \`kdna ${command}\`: ${allowed.join(', ')}.`);
   }
   if (gitExtDiffRequested) {
     options._gitExtDiffArgs = gitExtPositionals;
@@ -752,6 +799,30 @@ function parse(argv) {
   for (const envKey of ['--password-env', '--left-password-env', '--right-password-env']) {
     if (options[envKey] !== undefined && options[envKey].trim() === '') {
       return badArg(envKey, options[envKey], 'empty_env_var_name', `${envKey} must name a non-empty environment variable.`);
+    }
+  }
+  for (const kcKey of ['--password-keychain', '--left-password-keychain', '--right-password-keychain']) {
+    if (options[kcKey] !== undefined) {
+      try { parseKeychainSpec(options[kcKey]); }
+      catch (err) {
+        return fail('KDNA_PASSWORD_KEYCHAIN_INVALID', {
+          flag: kcKey,
+          reason: err?.reason || 'invalid_keychain_spec',
+          hint: `Pass ${kcKey} <account> or ${kcKey} <service>:<account> without control characters or leading dashes.`,
+        });
+      }
+    }
+  }
+  for (const cmdKey of ['--password-cmd', '--left-password-cmd', '--right-password-cmd']) {
+    if (options[cmdKey] !== undefined) {
+      try { parsePasswordCommand(options[cmdKey]); }
+      catch (err) {
+        return fail('KDNA_PASSWORD_CMD_UNSAFE', {
+          flag: cmdKey,
+          reason: err?.reason || 'unsafe_password_command',
+          hint: `${cmdKey} runs an executable directly without a shell; omit shell metacharacters (;, |, &, \`, $(, >, <, newlines, NUL) and close all quotes.`,
+        });
+      }
     }
   }
   if ((command === 'protect' || command === 'unprotect') && sharedPwCount === 0) return fail('KDNA_PASSWORD_SOURCE_REQUIRED', { reason: 'missing_password_source' });
@@ -1008,9 +1079,9 @@ function parse(argv) {
   // --password-prompt is refused with --session because --session owns stdin.
   if (options['--session']) {
     if (options['--password-prompt'] === true) {
-      return conflict(['--session', '--password-prompt'], 'session_owns_stdin', 'Use --password-env, --password-file, or --password-fd with --session.');
+      return conflict(['--session', '--password-prompt'], 'session_owns_stdin', 'Use --password-env, --password-keychain, --password-cmd, --password-file, or --password-fd with --session.');
     }
-    const disallowedInSession = Object.keys(options).find(k => !['--view', '--view-accept', '--format', '--assets', '--budget-strategy', '--max-inline-brake-hops', '--password-fd', '--password-file', '--password-env', '--slot-index'].includes(k) && valued.has(k));
+    const disallowedInSession = Object.keys(options).find(k => !['--view', '--view-accept', '--format', '--assets', '--budget-strategy', '--max-inline-brake-hops', '--password-fd', '--password-file', '--password-env', '--password-keychain', '--password-cmd', '--slot-index'].includes(k) && valued.has(k));
     if (disallowedInSession) {
       return badArg(disallowedInSession, options[disallowedInSession], 'flag_not_allowed_with_session', `${disallowedInSession} cannot be combined with --session; send per-request fields on stdin instead.`);
     }
@@ -1139,12 +1210,13 @@ function outputWriter(stdout) {
   };
 }
 
-async function run(argv, stdout = process.stdout, stdin = process.stdin, { now = () => Date.now() } = {}) {
+async function run(argv, stdout = process.stdout, stdin = process.stdin, { now = () => Date.now(), isTTY } = {}) {
+  const stdoutIsTTY = typeof isTTY === 'boolean' ? isTTY : stdout?.isTTY === true;
   const output = outputWriter(stdout);
   const input = sessionInput(stdin);
   output.onFailure(input.cancel);
   let code, failure, rejected = false;
-  try { code = await output.settle(runWithOutput(argv, text => output.write(text), input.iterable, () => output.check(), now, stdin)); }
+  try { code = await output.settle(runWithOutput(argv, text => output.write(text), input.iterable, () => output.check(), now, stdin, stdoutIsTTY)); }
   catch (error) { rejected = true; failure = error; input.cancel(); }
   finally { await output.release(); }
   output.check();
@@ -1152,10 +1224,10 @@ async function run(argv, stdout = process.stdout, stdin = process.stdin, { now =
   return code;
 }
 
-async function runWithOutput(argv, write, stdin, assertActive, now = () => Date.now(), rawStdin = process.stdin) {
+async function runWithOutput(argv, write, stdin, assertActive, now = () => Date.now(), rawStdin = process.stdin, stdoutIsTTY = false) {
   // Whatever a run unlocked or read for a password is released when it ends.
   const cleanups = [];
-  try { return await runCommand(argv, write, stdin, assertActive, now, cleanups, rawStdin); }
+  try { return await runCommand(argv, write, stdin, assertActive, now, cleanups, rawStdin, stdoutIsTTY); }
   finally { for (const cleanup of cleanups) { try { cleanup(); } catch { /* already released */ } } }
 }
 
@@ -1376,7 +1448,7 @@ function buildExplainResult(codeArg, listAll) {
   };
 }
 
-async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawStdin = process.stdin) {
+async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawStdin = process.stdin, stdoutIsTTY = false) {
   const emit = value => write(JSON.stringify(value) + '\n');
   const unavailable = async (code, diagnostic, opts = {}) => {
     const result = { status: 'unavailable', code, action_authorized: false };
@@ -1388,10 +1460,25 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     }
     return 2;
   };
-  if (!argv.length || argv.length === 1 && ['--help', '-h'].includes(argv[0])) { await write(help); return 0; }
+  if (!argv.length || (argv.length === 1 && ['--help', '-h'].includes(argv[0]))) { await write(slimHelp()); return 0; }
+  if (argv.length === 2 && ((['--help', '-h'].includes(argv[0]) && argv[1] === '--all') || (argv[0] === '--all' && ['--help', '-h'].includes(argv[1])))) {
+    await write(fullHelp);
+    return 0;
+  }
+  if (argv[0] === 'help') {
+    if (argv.length === 1) { await write(slimHelp()); return 0; }
+    if (argv.length === 2 && argv[1] === '--all') { await write(fullHelp); return 0; }
+    if (argv.length === 2 && ['--help', '-h'].includes(argv[1])) { await write(helpForCommand('help')); return 0; }
+    if (argv.length === 2 && Object.hasOwn(COMMAND_HELP, argv[1])) { await write(helpForCommand(argv[1])); return 0; }
+    return unavailable('KDNA_COMMAND_UNAVAILABLE', {
+      command: argv[1] ?? null,
+      reason: 'unknown_or_retired_command',
+      hint: 'Run `kdna help --all` to see all available commands.',
+    }, { human: detectHumanRequested(argv.slice(1), stdoutIsTTY), commandName: 'help', noWrap: argv.includes('--no-wrap') });
+  }
   if (argv.length === 1 && ['--version', '-v'].includes(argv[0])) { await write(require('../package.json').version + '\n'); return 0; }
   if (commands.has(argv[0]) && argv.slice(1).some(arg => arg === '--help' || arg === '-h')) { await write(helpForCommand(argv[0])); return 0; }
-  const parsed = parse(argv);
+  const parsed = parse(argv, stdoutIsTTY);
   if (parsed.error) {
     return unavailable(parsed.error, parsed.diagnostic ?? null, {
       human: parsed.humanRequested,
@@ -1403,13 +1490,13 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   const noWrap = options['--no-wrap'] === true;
   if (command === 'doctor') {
     const report = collectDoctorReport();
-    if (options['--format'] === 'human') await write(renderDoctorHuman(report, { noWrap }));
+    if (resolveHumanDefault(options, stdoutIsTTY)) await write(renderDoctorHuman(report, { noWrap }));
     else await emit(report);
     return report.status === 'ok' ? 0 : 1;
   }
   if (command === 'explain') {
     const info = buildExplainResult(file, options['--list'] === true);
-    if (options['--format'] === 'human') await write(renderExplainHuman(info, { noWrap }));
+    if (resolveHumanDefault(options, stdoutIsTTY)) await write(renderExplainHuman(info, { noWrap }));
     else await emit(info);
     return info.status === 'ok' ? 0 : 1;
   }
@@ -1429,7 +1516,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       force: options['--force'] === true,
       assertActive,
     });
-    if (options['--format'] === 'human') await write(renderPullHuman(pullRes, { noWrap }) + '\n');
+    if (resolveHumanDefault(options, stdoutIsTTY)) await write(renderPullHuman(pullRes, { noWrap }) + '\n');
     else await emit(pullRes);
     return pullRes.status === 'pulled' ? 0 : 1;
   }
@@ -1443,8 +1530,12 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       renderOkfMarkdown,
       renderExtractTraceHuman,
     } = getExtractTrace();
-    const effFormat = options['--format'] ?? 'json';
     const effOutput = options['--output'] ?? options['--out'];
+    const effFormat = options['--format'] ?? (
+      options['--json'] === true || (typeof effOutput === 'string' && effOutput.endsWith('.json'))
+        ? 'json'
+        : (stdoutIsTTY ? 'human' : 'json')
+    );
     const isHumanFmt = effFormat === 'human';
     const TRACE_INPUT_LIMIT = 20 * 1024 * 1024;
 
@@ -1608,22 +1699,6 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     }
 
     if (effFormat === 'kdna') {
-      if (options['--allow-create'] !== true && options['--confirm-human'] !== true) {
-        await emit({
-          status: 'rejected',
-          ok: false,
-          schema: EXTRACT_SCHEMA,
-          format: 'kdna',
-          code: 'KDNA_CREATE_PERMISSION_REQUIRED',
-          sovereignty: 'human_only',
-          auto_apply_allowed: false,
-          auto_sign_allowed: false,
-          action_authorized: false,
-          creation_accepted: false,
-          hint: 'Review the extracted draft and pass --allow-create or --confirm-human to compile a pure 0.6.0 .kdna container.',
-        });
-        return 1;
-      }
       const tc = packet.trace_check;
       if (tc.error_count > 0 || (tc.warning_count > 0 && options['--allow-warnings'] !== true)) {
         await emit({
@@ -1782,7 +1857,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return 0;
   }
   if (command === 'git-setup') {
-    const gitHuman = options['--format'] === 'human';
+    const gitHuman = resolveHumanDefault(options, stdoutIsTTY);
     const emitGitSetup = async obj => (
       gitHuman ? write(renderGitSetupHuman(obj, { noWrap }) + '\n') : emit(obj)
     );
@@ -1949,20 +2024,21 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     admitProtectedWithPassword, readProtected, inspectProtectionProbe, isProtectedBytes, readUnencryptedManifestSummary,
     readPasswordSource, readPasswordPrompt,
   } = getProtect();
-  // A password comes from an env var, hidden TTY prompt, inherited descriptor,
-  // or file — never from argv — is read once per side per run and is zeroed
-  // when the run ends.
+  // A password comes from an env var, OS keychain, direct command (shell: false),
+  // hidden TTY prompt, inherited descriptor, or file — never from argv — is read
+  // once per side per run and is zeroed when the run ends.
   const passwordCache = new Map();
   const slotFor = side => Number(options[side === 'shared' ? '--slot-index' : `--${side}-slot-index`] ?? options['--slot-index'] ?? 0);
   const passwordBytes = async (side = 'shared', { confirm = false, promptText } = {}) => {
     const prefix = side === 'left' ? '--left-password-' : side === 'right' ? '--right-password-' : '--password-';
     const hasSideSpecific = (side === 'left' || side === 'right')
-      && ['fd', 'file', 'env', 'prompt'].some(k => options[prefix + k] !== undefined);
+      && ['fd', 'file', 'env', 'prompt', 'keychain', 'cmd'].some(k => options[prefix + k] !== undefined);
     const effectiveSide = hasSideSpecific ? side : 'shared';
     if (passwordCache.has(effectiveSide)) return passwordCache.get(effectiveSide);
     const p = effectiveSide === 'left' ? '--left-password-' : effectiveSide === 'right' ? '--right-password-' : '--password-';
-    const fd = options[p + 'fd'], passwordFile = options[p + 'file'], env = options[p + 'env'], prompt = options[p + 'prompt'] === true;
-    if (fd === undefined && passwordFile === undefined && env === undefined && !prompt) {
+    const fd = options[p + 'fd'], passwordFile = options[p + 'file'], env = options[p + 'env'],
+      keychain = options[p + 'keychain'], cmd = options[p + 'cmd'], prompt = options[p + 'prompt'] === true;
+    if (fd === undefined && passwordFile === undefined && env === undefined && keychain === undefined && cmd === undefined && !prompt) {
       passwordCache.set(effectiveSide, null);
       return null;
     }
@@ -1975,7 +2051,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           : 'Enter KDNA passphrase: ';
       value = await readPasswordPrompt({ stdin: rawStdin, stderr: process.stderr, confirm, promptText: promptText ?? defaultPrompt });
     } else {
-      value = readPasswordSource({ fd: fd === undefined ? undefined : Number(fd), file: passwordFile, env });
+      value = readPasswordSource({ fd: fd === undefined ? undefined : Number(fd), file: passwordFile, env, keychain, cmd });
     }
     passwordCache.set(effectiveSide, value);
     cleanups.push(() => value?.fill(0));
@@ -1998,16 +2074,12 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       code: 'KDNA_PASSWORD_REQUIRED',
       reason: 'the asset is password-protected',
       ...manifestHint,
-      next: 'pass --password-env <var>, --password-prompt (TTY), --password-file <path>, or --password-fd <fd> (or run `kdna inspect --metadata` for unencrypted manifest summary); passwords are never accepted on the command line',
+      next: 'pass --password-env <var>, --password-keychain <service[:account]>, --password-cmd <cmd>, --password-prompt (TTY), --password-file <path>, or --password-fd <fd> (or run `kdna inspect --metadata` for unencrypted manifest summary); passwords are never accepted on the command line',
       action_authorized: false,
     };
   };
 
   if (command === 'source-open' || command === 'source-pack') {
-    if (!options['--allow-source']) {
-      await emit({ status: 'rejected', code: 'KDNA_SOURCE_PERMISSION_REQUIRED', action_authorized: false });
-      return 1;
-    }
     assertActive();
     let edits, bytes;
     if (command === 'source-pack') {
@@ -2255,10 +2327,6 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return 0;
   }
   if (command === 'convert') {
-    if (!options['--allow-source']) {
-      await emit({ status: 'rejected', code: 'KDNA_SOURCE_PERMISSION_REQUIRED', action_authorized: false });
-      return 1;
-    }
     assertActive();
     let bytes;
     try { bytes = await readAssetBytes(file, assertActive); }
@@ -2310,7 +2378,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return 0;
   }
   if (command === 'compile') {
-    const compileHuman = options['--format'] === 'human';
+    const compileHuman = resolveHumanDefault(options, stdoutIsTTY);
     const loaded = await readJson(file);
     if (loaded.error) return loaded.error;
     let authored;
@@ -2346,20 +2414,16 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     if (loaded.error) return loaded.error;
     const checked = await validateWithCore(loaded.value);
     const payload = { ...checked, action_authorized: false, creation_accepted: false };
-    if (options['--format'] === 'human') await write(renderValidateInputHuman(payload));
+    if (resolveHumanDefault(options, stdoutIsTTY)) await write(renderValidateInputHuman(payload));
     else await emit(payload);
     return checked.status === 'valid' ? 0 : 1;
   }
   if (command === 'create') {
-    const createHuman = options['--format'] === 'human';
+    const createHuman = resolveHumanDefault(options, stdoutIsTTY);
     const emitCreate = async obj => {
       if (createHuman) await write(renderCreateHuman(obj, { noWrap }));
       else await emit(obj);
     };
-    if (!options['--allow-create']) {
-      await emitCreate({ status: 'rejected', code: 'KDNA_CREATE_PERMISSION_REQUIRED', action_authorized: false, creation_accepted: false });
-      return 1;
-    }
     let input;
     if (options['--draft'] !== undefined) {
       const loaded = await readJson(options['--draft']);
@@ -2505,7 +2569,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return 0;
   }
   if (command === 'draft-patch') {
-    const patchHuman = options['--format'] === 'human';
+    const patchHuman = resolveHumanDefault(options, stdoutIsTTY);
     const emitPatch = async (obj, renderer = renderDraftPatchHuman) => (
       patchHuman ? write(renderer(obj, { noWrap }) + '\n') : emit(obj)
     );
@@ -2570,7 +2634,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return 0;
   }
   if (command === 'attribution-check' || command === 'proposal-check' || command === 'proposal-pack') {
-    const sidecarHuman = options['--format'] === 'human';
+    const sidecarHuman = resolveHumanDefault(options, stdoutIsTTY);
     const readSidecarJson = async (targetPath) => {
       let bytes;
       try {
@@ -2767,14 +2831,10 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return 0;
   }
   if (command === 'export-draft') {
-    const expHuman = options['--format'] === 'human';
+    const expHuman = resolveHumanDefault(options, stdoutIsTTY);
     const emitExport = async (obj, renderer = renderExportDraftHuman) => (
       expHuman ? write(renderer(obj, { noWrap }) + '\n') : emit(obj)
     );
-    if (!options['--allow-source'] && !options['--allow-read']) {
-      await emitExport({ status: 'rejected', code: 'KDNA_SOURCE_PERMISSION_REQUIRED', next: 'Pass --allow-source (or --allow-read) to authorize exporting a draft from this local .kdna asset.', action_authorized: false }, r => renderRejectionHuman('export-draft', r, { noWrap }).trimEnd());
-      return 1;
-    }
     let bytes;
     try { bytes = await readAssetBytes(file, assertActive); }
     catch { assertActive(); return unavailable('KDNA_ASSET_INPUT_INVALID', { value: file, reason: 'unreadable_or_not_regular_file' }, { human: expHuman, commandName: 'export-draft', noWrap }); }
@@ -2873,7 +2933,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return admitSectionBytesNode(bytes, wholeRequest, createNativeSectionByteReadAuthority(() => { assertActive(); return true; }));
   }
   const viewOf = admission => admission.protectedAdmission ? admission.protectedAdmission.view : inspectWholeSectionSnapshot(admission.snapshot);
-  const humanOutput = options['--format'] === 'human';
+  const ttyHumanAllowed = command !== 'read'
+    || (options['--compact'] !== true && options['--session'] !== true && options['--view'] !== 'raw');
+  const humanOutput = resolveHumanDefault(options, stdoutIsTTY, { allowTtyDefault: ttyHumanAllowed });
   const emitResult = async (result, render) => humanOutput ? write(render(result, { noWrap }) + '\n') : emit(result);
   if (command === 'activate') {
     const isRestore = options['--restore'] !== undefined;
@@ -2896,10 +2958,6 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return (actRes.status === 'activated' || actRes.status === 'restored') ? 0 : 1;
   }
   if (command === 'test') {
-    if (options['--allow-read'] !== true) {
-      await emitResult({ status: 'rejected', code: 'KDNA_READ_PERMISSION_REQUIRED', action_authorized: false }, renderTestHuman);
-      return 1;
-    }
     const { validateTestSuite, runTestSuite } = getTestSuite();
     let suiteBytes;
     try {
@@ -3061,10 +3119,6 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return testRes.status === 'passed' ? 0 : 1;
   }
   if (command === 'resolve') {
-    if (options['--allow-read'] !== true) {
-      await emitResult({ status: 'rejected', code: 'KDNA_READ_PERMISSION_REQUIRED', action_authorized: false }, renderResolveHuman);
-      return 1;
-    }
     let selectedJudgmentIds = null;
     if (options['--judgment-id'] !== undefined) {
       const parts = String(options['--judgment-id']).split(',').map(s => s.trim());
@@ -3344,10 +3398,6 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const reviewFormat = options['--json'] === true ? 'json' : (options['--format'] ?? (inferredJson ? 'json' : 'markdown'));
     const reviewHuman = reviewFormat !== 'json';
     const emitReview = async (result, render) => reviewHuman ? write(render(result)) : emit(result);
-    if (options['--allow-read'] !== true) {
-      await emitReview({ status: 'rejected', code: 'KDNA_READ_PERMISSION_REQUIRED', action_authorized: false }, r => renderRejectionHuman('review', r));
-      return 1;
-    }
     const admission = await whole();
     if (admission.status !== 'accepted') { await emitReview(admission, r => renderRejectionHuman('review', r)); return 1; }
     const view = viewOf(admission);
@@ -3615,11 +3665,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   const { admitRetainedSectionRequest, createRetainedSectionReadAuthority, prepareRetainedSectionRead } = getRetainedCore();
   const { createTrustedHostReadProvider, readRetainedSection } = getRetainedRead();
   let retainedSnapshot = null, retainedView = null, retainedProtected = null, delivered = false;
-  const allow = options['--allow-read'] === true;
-  if (!allow) {
-    await emitResult({ status: 'rejected', code: 'KDNA_READ_PERMISSION_REQUIRED', action_authorized: false }, renderReadHuman);
-    return 1;
-  }
+  const allow = true;
   const authority = createRetainedSectionReadAuthority(() => allow);
   const viewOption = options['--view'];
   if (viewOption !== undefined && !['body', 'full', 'raw'].includes(viewOption)) {
@@ -4979,7 +5025,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   // the same request a two-line session would have sent.
   const judgmentIds = options['--judgment-id'] === undefined ? undefined : options['--judgment-id'].split(',');
   if (judgmentIds && judgmentIds.some(id => id === '')) {
-    return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--judgment-id', value: options['--judgment-id'], reason: 'empty_judgment_id', hint: 'Provide one or more non-empty judgment IDs from `kdna read <file> --mode catalog --allow-read`.' }, { human: humanOutput, commandName: 'read', noWrap });
+    return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--judgment-id', value: options['--judgment-id'], reason: 'empty_judgment_id', hint: 'Provide one or more non-empty judgment IDs from `kdna read <file> --mode catalog`.' }, { human: humanOutput, commandName: 'read', noWrap });
   }
   if (judgmentIds && new Set(judgmentIds).size !== judgmentIds.length) {
     return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--judgment-id', value: options['--judgment-id'], reason: 'duplicate_judgment_id', hint: 'List each judgment ID at most once.' }, { human: humanOutput, commandName: 'read', noWrap });

@@ -169,13 +169,18 @@ test("a binding mismatch leaves no output", async () => {
   assert.equal(fs.existsSync(outPath("mismatch-out")), false);
 });
 
-test("missing explicit consent refuses before reading and leaves no output", async () => {
+test("explicit-path convert works without --allow-source while missing path or --expected-a refuses fail-closed", async () => {
   const bytes = fs.readFileSync(FIXTURE);
-  const result = await invoke(["convert", FIXTURE, "--expected-a", digestOf(bytes), "--output", outPath("denied-out")]);
-  assert.equal(result.code, 1);
-  assert.equal(result.row.status, "rejected");
-  assert.equal(result.row.code, "KDNA_SOURCE_PERMISSION_REQUIRED");
-  assert.equal(fs.existsSync(outPath("denied-out")), false);
+  const missingFile = await invoke(["convert", "--expected-a", digestOf(bytes), "--output", outPath("missing-path-out")]);
+  assert.equal(missingFile.code, 2);
+  assert.equal(missingFile.row.code, "KDNA_ARGUMENT_INVALID");
+  assert.equal(fs.existsSync(outPath("missing-path-out")), false);
+
+  const directOut = outPath("direct-convert-out");
+  const result = await invoke(["convert", FIXTURE, "--expected-a", digestOf(bytes), "--output", directOut]);
+  assert.equal(result.code, 0, JSON.stringify(result.row));
+  assert.equal(result.row.status, "saved");
+  assert.equal(fs.existsSync(directOut), true);
 });
 
 test("an existing output file is never replaced", async () => {
