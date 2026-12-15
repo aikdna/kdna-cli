@@ -720,3 +720,208 @@ test('KDNA_PROTECT_UNSUPPORTED_KEY_SLOT resolves cleanly via kdna explain and pr
   assert.match(helpOut.stdout, /multi-slot key envelopes/i);
   assert.match(helpOut.stdout, /single-slot passphrase-protected/i);
 });
+
+test('source-pack and inspectProtectedSourcePackCompatibility fail closed on signature.kdsig and non-default entitlement fields', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-sp-sig-ent-'));
+  try {
+    const editsObj = JSON.parse(fs.readFileSync(authored, 'utf8'));
+    const editsPath = path.join(dir, 'edits.json');
+    fs.writeFileSync(editsPath, JSON.stringify({ manifest: editsObj.manifest, payload: editsObj.payload }, null, 2));
+    const env = { ...process.env, KDNA_TEST_PW: 'unused-passphrase' };
+
+    // 1. Signed protected containers (signature.kdsig, custom .kdsig, manifest signature metadata)
+    const signedFixtures = [
+      {
+        name: 'signed-protected-signature-kdsig',
+        bytes: buildSyntheticProtectedArchive({
+          envelope: makeEnvelope010([makePassphraseSlot010('primary')]),
+          extraEntries: [{ name: 'signature.kdsig', data: Buffer.from('{"alg":"Ed25519","sig":"deadbeef"}', 'utf8') }],
+        }),
+      },
+      {
+        name: 'signed-protected-custom-kdsig',
+        bytes: buildSyntheticProtectedArchive({
+          envelope: makeEnvelope010([makePassphraseSlot010('primary')]),
+          extraEntries: [{ name: 'org.kdsig', data: Buffer.from('{"alg":"Ed25519","sig":"cafebabe"}', 'utf8') }],
+        }),
+      },
+      {
+        name: 'signed-protected-manifest-signing',
+        bytes: buildSyntheticProtectedArchive({
+          manifestOverrides: { signed_by: 'key:org-root' },
+          envelope: makeEnvelope010([makePassphraseSlot010('primary')]),
+        }),
+      },
+    ];
+
+    for (const fx of signedFixtures) {
+      const compat = protect.inspectProtectedSourcePackCompatibility(fx.bytes);
+      assert.equal(compat.ok, false, fx.name);
+      assert.equal(compat.code, 'KDNA_SOURCE_SIGNED_CHECKSUMS_REFUSED', fx.name);
+      assert.equal(compat.protection_envelope.reason_code, 'signed_protected_container', fx.name);
+
+      const direct = await protect.packProtectedSource(
+        fx.bytes,
+        new TextEncoder().encode('unused-passphrase'),
+        { manifest: editsObj.manifest, payload: editsObj.payload },
+      );
+      assert.equal(direct.status, 'failed', fx.name);
+      assert.equal(direct.code, 'KDNA_SOURCE_SIGNED_CHECKSUMS_REFUSED', fx.name);
+
+      const archivePath = path.join(dir, `${fx.name}.kdna`);
+      const outPath = path.join(dir, `${fx.name}.out.kdna`);
+      fs.writeFileSync(archivePath, fx.bytes);
+      const beforeDigest = digestA(archivePath);
+      const res = run(
+        ['source-pack', archivePath, '--edits', editsPath, '--expected-a', beforeDigest, '--output', outPath, '--allow-source', '--password-env', 'KDNA_TEST_PW'],
+        { env },
+      );
+      assert.equal(res.status, 1, `${fx.name}: expected exit 1, got ${res.status} (${res.stdout})`);
+      assert.equal(lastJson(res.stdout).code, 'KDNA_SOURCE_SIGNED_CHECKSUMS_REFUSED', fx.name);
+      assert.equal(fs.existsSync(outPath), false, `${fx.name}: output must never be created`);
+      assert.equal(digestA(archivePath), beforeDigest, `${fx.name}: source must stay byte-identical`);
+    }
+
+    // 2. Non-default entitlement fields (offline: false, omitted offline, extra fields like expires_at/seats/issuer)
+    const entitlementFixtures = [
+      {
+        name: 'entitlement-offline-false',
+        entitlement: { profile: 'password', offline: false },
+      },
+      {
+        name: 'entitlement-offline-omitted',
+        entitlement: { profile: 'password' },
+      },
+      {
+        name: 'entitlement-extra-expires-seats',
+        entitlement: { profile: 'password', offline: true, expires_at: '2027-01-01T00:00:00Z', seats: 5 },
+      },
+      {
+        name: 'entitlement-extra-issuer',
+        entitlement: { profile: 'password', offline: true, issuer: 'org:acme', holder: 'team-alpha' },
+      },
+    ];
+
+    for (const fx of entitlementFixtures) {
+      const bytes = buildSyntheticProtectedArchive({
+        manifestOverrides: { entitlement: fx.entitlement },
+        envelope: makeEnvelope010([makePassphraseSlot010('primary')]),
+      });
+      const compat = protect.inspectProtectedSourcePackCompatibility(bytes);
+      assert.equal(compat.ok, false, fx.name);
+      assert.equal(compat.code, 'KDNA_PROTECT_UNSUPPORTED_KEY_SLOT', fx.name);
+      assert.equal(compat.protection_envelope.reason_code, 'unsupported_entitlement_fields', fx.name);
+
+      const direct = await protect.packProtectedSource(
+        bytes,
+        new TextEncoder().encode('unused-passphrase'),
+        { manifest: editsObj.manifest, payload: editsObj.payload },
+      );
+      assert.equal(direct.status, 'failed', fx.name);
+      assert.equal(direct.code, 'KDNA_PROTECT_UNSUPPORTED_KEY_SLOT', fx.name);
+
+      const archivePath = path.join(dir, `${fx.name}.kdna`);
+      const outPath = path.join(dir, `${fx.name}.out.kdna`);
+      fs.writeFileSync(archivePath, bytes);
+      const beforeDigest = digestA(archivePath);
+      const res = run(
+        ['source-pack', archivePath, '--edits', editsPath, '--expected-a', beforeDigest, '--output', outPath, '--allow-source', '--password-env', 'KDNA_TEST_PW'],
+        { env },
+      );
+      assert.equal(res.status, 1, `${fx.name}: expected exit 1, got ${res.status} (${res.stdout})`);
+      const body = lastJson(res.stdout);
+      assert.equal(body.code, 'KDNA_PROTECT_UNSUPPORTED_KEY_SLOT', fx.name);
+      assert.equal(body.protection_envelope.reason_code, 'unsupported_entitlement_fields', fx.name);
+      assert.equal(fs.existsSync(outPath), false, `${fx.name}: output must never be created`);
+      assert.equal(digestA(archivePath), beforeDigest, `${fx.name}: source must stay byte-identical`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('isProtectedBytes fails closed on unreadable, corrupt, or duplicated kdna.json and on encrypted envelopes', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-sp-corrupt-manifest-'));
+  try {
+    const editsObj = JSON.parse(fs.readFileSync(authored, 'utf8'));
+    const editsPath = path.join(dir, 'edits.json');
+    fs.writeFileSync(editsPath, JSON.stringify({ manifest: editsObj.manifest, payload: editsObj.payload }, null, 2));
+
+    // Corrupt JSON syntax in kdna.json
+    const corruptJsonZip = buildZip([
+      { name: 'mimetype', data: Buffer.from('application/vnd.kdna.asset', 'utf8') },
+      { name: 'kdna.json', data: Buffer.from('{corrupt-manifest', 'utf8') },
+      { name: 'payload.kdnab', data: encodeCbor(makeEnvelope010([makePassphraseSlot010('primary')])) },
+    ]);
+    assert.equal(protect.isProtectedBytes(corruptJsonZip), true, 'corrupt JSON with envelope must fail closed');
+
+    // Corrupt JSON syntax even without payload.kdnab
+    const corruptJsonOnly = buildZip([
+      { name: 'mimetype', data: Buffer.from('application/vnd.kdna.asset', 'utf8') },
+      { name: 'kdna.json', data: Buffer.from('{not valid json', 'utf8') },
+    ]);
+    assert.equal(protect.isProtectedBytes(corruptJsonOnly), true, 'corrupt JSON kdna.json must fail closed');
+
+    // Non-object JSON in kdna.json (array)
+    const arrayJsonZip = buildZip([
+      { name: 'mimetype', data: Buffer.from('application/vnd.kdna.asset', 'utf8') },
+      { name: 'kdna.json', data: Buffer.from('[1,2,3]', 'utf8') },
+    ]);
+    assert.equal(protect.isProtectedBytes(arrayJsonZip), true, 'non-object kdna.json must fail closed');
+
+    // Unreadable kdna.json (unsupported ZIP compression method 99)
+    const unsupportedMethodZip = buildZip([
+      { name: 'mimetype', data: Buffer.from('application/vnd.kdna.asset', 'utf8') },
+      { name: 'kdna.json', data: Buffer.from('{"format_version":"0.6.0"}', 'utf8'), method: 99 },
+    ]);
+    assert.equal(protect.isProtectedBytes(unsupportedMethodZip), true, 'unreadable ZIP method for kdna.json must fail closed');
+
+    // Corrupt DEFLATE stream for kdna.json
+    const badDeflateBase = buildZip([
+      { name: 'mimetype', data: Buffer.from('application/vnd.kdna.asset', 'utf8') },
+      { name: 'kdna.json', data: Buffer.from('{"format_version":"0.6.0","title":"test"}', 'utf8'), method: 8 },
+    ]);
+    const badDeflateZip = new Uint8Array(badDeflateBase);
+    // Corrupt bytes inside the deflated kdna.json payload
+    const kdnaNameIdx = Buffer.from(badDeflateZip).indexOf(Buffer.from('kdna.json'));
+    badDeflateZip[kdnaNameIdx + 'kdna.json'.length] ^= 0xff;
+    badDeflateZip[kdnaNameIdx + 'kdna.json'.length + 1] ^= 0xff;
+    assert.equal(protect.isProtectedBytes(badDeflateZip), true, 'corrupt deflate stream for kdna.json must fail closed');
+
+    // Duplicate kdna.json entry
+    const dupManifestZip = buildZip([
+      { name: 'mimetype', data: Buffer.from('application/vnd.kdna.asset', 'utf8') },
+      { name: 'kdna.json', data: Buffer.from('{"format_version":"0.6.0","encryption":{"profile":"kdna.envelope.aead"}}', 'utf8') },
+      { name: 'kdna.json', data: Buffer.from('{"format_version":"0.6.0"}', 'utf8') },
+    ]);
+    assert.equal(protect.isProtectedBytes(dupManifestZip), true, 'duplicate kdna.json must fail closed');
+
+    // Plain manifest hiding an encrypted payload.kdnab envelope
+    const stealthEnvelopeZip = buildZip([
+      { name: 'mimetype', data: Buffer.from('application/vnd.kdna.asset', 'utf8') },
+      { name: 'kdna.json', data: Buffer.from('{"format_version":"0.6.0","title":"disguised"}', 'utf8') },
+      { name: 'payload.kdnab', data: encodeCbor(makeEnvelope010([makePassphraseSlot010('primary')])) },
+    ]);
+    assert.equal(protect.isProtectedBytes(stealthEnvelopeZip), true, 'encrypted payload.kdnab with plain manifest must fail closed');
+
+    // CLI source-pack must refuse corrupt/unreadable/stealth archives fail-closed with zero file mutation
+    for (const [label, bytes] of [
+      ['corrupt-json', corruptJsonOnly],
+      ['unsupported-method', unsupportedMethodZip],
+      ['dup-manifest', dupManifestZip],
+      ['stealth-envelope', stealthEnvelopeZip],
+    ]) {
+      const archivePath = path.join(dir, `${label}.kdna`);
+      const outPath = path.join(dir, `${label}.out.kdna`);
+      fs.writeFileSync(archivePath, bytes);
+      const beforeDigest = digestA(archivePath);
+      const res = run(['source-pack', archivePath, '--edits', editsPath, '--expected-a', beforeDigest, '--output', outPath, '--allow-source']);
+      assert.equal(res.status, 1, `${label}: expected exit 1, got ${res.status} (${res.stdout})`);
+      assert.equal(lastJson(res.stdout).code, 'KDNA_PROTECT_UNSUPPORTED_KEY_SLOT', label);
+      assert.equal(fs.existsSync(outPath), false, `${label}: output must never be created`);
+      assert.equal(digestA(archivePath), beforeDigest, `${label}: source must remain untouched`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

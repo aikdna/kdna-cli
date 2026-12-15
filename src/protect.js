@@ -79,24 +79,85 @@ function entryBytes(zip, name) {
   const raw = zip.buf.subarray(start, start + e.csize);
   return e.method === 0 ? raw : e.method === 8 ? zlib.inflateRawSync(raw, { maxOutputLength: 8 * 1024 * 1024 }) : null;
 }
-// Cheap, non-authoritative detection: manifest or sidecar declares protection/encryption.
-function isProtectedBytes(bytes) {
+// Cheap, non-authoritative protection probe. Fails closed (protected: true) on
+// unreadable, corrupt, or duplicated kdna.json entries and on encrypted
+// payload.kdnab envelopes so write/repack paths never bypass protection guards.
+function isEncryptedEnvelope(env) {
+  if (!env || typeof env !== 'object' || Array.isArray(env)) return false;
+  if (typeof env.profile === 'string' && env.profile.startsWith('kdna.envelope.')) return true;
+  if (Array.isArray(env.key_slots) || Array.isArray(env.slots)) return true;
+  if (env.ciphertext !== undefined && env.iv !== undefined) return true;
+  return false;
+}
+
+function inspectProtectionProbe(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
+    return { protected: false, reason: 'not_zip' };
+  }
+  const zip = zipEntries(bytes);
+  if (!zip || !zip.entries.has('kdna.json')) {
+    return { protected: false, reason: 'no_manifest' };
+  }
+  if (zip.entries.has('protection.json')) {
+    return { protected: true, reason: 'protection_json' };
+  }
+  if (zip.duplicates.has('kdna.json') || zip.duplicates.has('protection.json')) {
+    return { protected: true, reason: 'duplicate_manifest' };
+  }
+  if (zip.entries.has('payload.kdnab')) {
+    try {
+      const rawPayload = entryBytes(zip, 'payload.kdnab');
+      const env = rawPayload ? decodeEnvelopeBytes(rawPayload) : null;
+      if (isEncryptedEnvelope(env)) {
+        return { protected: true, reason: 'encrypted_envelope' };
+      }
+    } catch {
+      // Defer to manifest check below
+    }
+  }
+  let raw;
   try {
-    const zip = zipEntries(bytes);
-    if (!zip || !zip.entries.has('kdna.json')) return false;
-    if (zip.entries.has('protection.json')) return true;
-    const raw = entryBytes(zip, 'kdna.json');
-    if (!raw) return false;
-    const manifest = JSON.parse(raw.toString('utf8'));
-    return Boolean(
-      manifest && typeof manifest === 'object' && !Array.isArray(manifest) && (
-        manifest.protection
-        || manifest.encryption
-        || manifest.entitlement
-        || (manifest.payload && manifest.payload.encrypted === true)
-      ),
-    );
-  } catch { return false; }
+    raw = entryBytes(zip, 'kdna.json');
+  } catch {
+    return { protected: true, reason: 'unreadable_manifest' };
+  }
+  if (!raw) {
+    return { protected: true, reason: 'unreadable_manifest' };
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(raw.toString('utf8'));
+  } catch {
+    return { protected: true, reason: 'corrupt_manifest' };
+  }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    return { protected: true, reason: 'corrupt_manifest' };
+  }
+  if (
+    manifest.protection
+    || manifest.encryption
+    || manifest.entitlement
+    || (manifest.payload && manifest.payload.encrypted === true)
+  ) {
+    return { protected: true, reason: 'manifest_declared' };
+  }
+  const payloadEntry = nonEmptyString(manifest.payload?.path) ?? nonEmptyString(manifest.payload?.entry);
+  if (payloadEntry && payloadEntry !== 'payload.kdnab' && zip.entries.has(payloadEntry)) {
+    try {
+      const rawAlt = entryBytes(zip, payloadEntry);
+      const envAlt = rawAlt ? decodeEnvelopeBytes(rawAlt) : null;
+      if (isEncryptedEnvelope(envAlt)) {
+        return { protected: true, reason: 'encrypted_envelope' };
+      }
+    } catch {
+      return { protected: true, reason: 'unreadable_payload' };
+    }
+  }
+  return { protected: false, reason: 'plain' };
+}
+
+function isProtectedBytes(bytes) {
+  return inspectProtectionProbe(bytes).protected;
 }
 
 // Non-authoritative pre-unlock manifest reader: reads ONLY unencrypted outer
@@ -739,10 +800,46 @@ function inspectProtectedSourcePackCompatibility(protectedBytes) {
     );
   }
 
-  if (entitlementProfile !== 'password') {
+  const signatureEntries = [...zip.entries.keys()].filter(n => n === 'signature.kdsig' || n.toLowerCase().endsWith('.kdsig'));
+  const manifestHasSignatureKey = (obj) => Boolean(
+    obj && typeof obj === 'object' && !Array.isArray(obj)
+    && Object.keys(obj).some(k => /signature|signing|signed_by/i.test(k)),
+  );
+  if (signatureEntries.length > 0 || manifestHasSignatureKey(manifest) || manifestHasSignatureKey(manifest.integrity)) {
+    return {
+      ok: false,
+      code: 'KDNA_SOURCE_SIGNED_CHECKSUMS_REFUSED',
+      reason: `protected container carries cryptographic signature metadata (${signatureEntries.length > 0 ? signatureEntries.join(', ') : 'manifest signature fields'}) that kdna source-pack cannot preserve; refusing fail-closed before repacking`,
+      protection_envelope: {
+        reason_code: 'signed_protected_container',
+        profile: effectiveProfile,
+        profile_version: effectiveVersion,
+        entitlement_profile: entitlementProfile,
+        slot_count: maxSlotCount,
+        slot_types: allSlotTypes,
+        unsupported_slots: unsupportedSlots,
+      },
+      next: 'Revise from the public authored input with `kdna create`, then re-sign and re-protect the new asset through your signing authority.',
+    };
+  }
+
+  const entitlementObj = manifest.entitlement;
+  if (!entitlementObj || typeof entitlementObj !== 'object' || Array.isArray(entitlementObj) || entitlementProfile !== 'password') {
     return refuse(
       'unsupported_entitlement_profile',
       `protected container declares entitlement profile "${entitlementProfile ?? 'unknown'}"; kdna source-pack only supports single-slot password-protected 0.6.0 containers`,
+      meta,
+    );
+  }
+  const nonDefaultEntitlementKeys = Object.keys(entitlementObj).filter(k => k !== 'profile' && k !== 'offline').sort();
+  if (nonDefaultEntitlementKeys.length > 0 || entitlementObj.offline !== true) {
+    const details = [
+      ...(entitlementObj.offline !== true ? [`offline=${JSON.stringify(entitlementObj.offline)}`] : []),
+      ...nonDefaultEntitlementKeys,
+    ];
+    return refuse(
+      'unsupported_entitlement_fields',
+      `protected container declares non-default entitlement fields (${details.join(', ')}); kdna source-pack only preserves default {profile:"password", offline:true} and refuses fail-closed so entitlement metadata is never silently stripped on repack`,
       meta,
     );
   }
@@ -1051,6 +1148,7 @@ module.exports = {
   inspectProtectedSourcePackCompatibility,
   admitProtectedWithPassword,
   readProtected,
+  inspectProtectionProbe,
   isProtectedBytes,
   readUnencryptedManifestSummary,
   readPasswordSource,
