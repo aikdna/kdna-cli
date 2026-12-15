@@ -10,20 +10,15 @@ const { Readable, Writable } = require('node:stream');
 const { run } = require('../src/public-cli.js');
 const draftMod = require('../src/draft.js');
 const {
-  EXP_PREMISES_EXTENSION_ID,
-  EXP_PREMISES_DEFINITION,
   isValidSemanticValue,
-  toSemanticValue,
-  fromSemanticValue,
   scaffoldDraft,
   compileDraft,
   validateDraft,
-  validateExperimentalExtensions,
 } = draftMod;
+const lintCoreMod = require('../src/lint-core.js');
 const {
   analyzeClosureCascades,
-  runTraceCheck,
-} = require('../src/lint-core.js');
+} = lintCoreMod;
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 
@@ -47,8 +42,8 @@ function makeBaseDraft(overrides = {}) {
     asset: {
       id: 'native-trace-check-test',
       asset_uid: 'uid:native-trace-check-test',
-      title: 'Native Craft and Premises Validation Suite',
-      summary: 'Verifies native 0.6.0 craft trace checks and non-critical premises validation.',
+      title: 'Native 0.6.0 Craft Validation Suite',
+      summary: 'Verifies pure native 0.6.0 craft trace checks, examples[] roundtrip, and open-question hygiene.',
       language: 'en',
       version: '1.0.0',
       created_at: '2026-12-14T00:00:00Z',
@@ -113,38 +108,7 @@ function makeBaseDraft(overrides = {}) {
   };
 }
 
-function makeValidPremisesExtensions() {
-  return [
-    {
-      id: EXP_PREMISES_EXTENSION_ID,
-      critical: false,
-      definition: EXP_PREMISES_DEFINITION,
-      value: {
-        schema_version: '0.1',
-        items: [
-          {
-            id: 'prem:canary-window',
-            judgment_id: 'j:canary-gate',
-            premise: 'Primary metrics pipeline currently completes canary aggregation within 15 minutes.',
-            as_of: '2026-12-14',
-            verify_hint: 'Check the current metrics pipeline lag SLA in the observability runbook.',
-            stale_behavior: 'yield_to_live_fact',
-          },
-          {
-            id: 'prem:pii-filter',
-            judgment_id: 'j:pii-gate',
-            premise: 'Outbound gateway redaction filter covers email, phone, and SSN patterns.',
-            as_of: '2026-12-14',
-            verify_hint: 'Inspect the gateway sanitizer test fixtures to confirm supported PII classes.',
-            stale_behavior: 'flag_and_ask',
-          },
-        ],
-      },
-    },
-  ];
-}
-
-test('pure-JS lint-core sandbox: runTraceCheck and validateExperimentalExtensions execute with zero node:* builtins and zero false positives on starter drafts', () => {
+test('pure-JS lint-core sandbox: runTraceCheck executes with zero node:* builtins, zero experimental carrier exports, and zero false positives on starter drafts', () => {
   const moduleCache = new Map();
   function loadPure(absPath) {
     const resolved = require.resolve(absPath);
@@ -189,15 +153,30 @@ test('pure-JS lint-core sandbox: runTraceCheck and validateExperimentalExtension
 
   const lintMod = loadPure(path.join(REPO_ROOT, 'src/lint-core.js'));
   assert.equal(typeof lintMod.runTraceCheck, 'function');
-  assert.equal(typeof lintMod.validateExperimentalExtensions, 'function');
-  const draft = makeBaseDraft({ asset: { extensions: makeValidPremisesExtensions() } });
+  assert.equal('validateExperimentalExtensions' in lintMod, false);
+  assert.equal('validateExperimentalExtensions' in draftMod, false);
+  for (const prunedKey of [
+    'EXP_EXEMPLAR_PAIRS_EXTENSION_ID',
+    'EXP_EXEMPLAR_PAIRS_DEFINITION',
+    'EXP_OPEN_QUESTIONS_EXTENSION_ID',
+    'EXP_OPEN_QUESTIONS_DEFINITION',
+    'EXP_PREMISES_EXTENSION_ID',
+    'EXP_PREMISES_DEFINITION',
+    'EXP_CARRIER_MAX_DEPTH',
+    'EXP_CARRIER_MAX_TEXT_CHARS',
+    'EXP_CARRIER_MAX_TOTAL_BYTES',
+  ]) {
+    assert.equal(prunedKey in draftMod, false, `pruned export ${prunedKey} must not remain on draft.js`);
+  }
+
+  const draft = makeBaseDraft();
   const trace = lintMod.runTraceCheck(draft);
   assert.equal(trace.status, 'clean', JSON.stringify(trace));
   assert.equal(trace.error_count, 0);
   assert.equal(trace.warning_count, 0);
   assert.equal(trace.example_count, 3);
   assert.equal(trace.open_question_judgment_count, 1);
-  assert.equal(trace.premise_count, 2);
+  assert.equal('premise_count' in trace, false);
 
   // Built-in example scaffolds across all modes/templates/languages stay clean under --trace-check
   for (const lang of ['en', 'zh']) {
@@ -214,22 +193,18 @@ test('pure-JS lint-core sandbox: runTraceCheck and validateExperimentalExtension
   }
 });
 
-test('lossless roundtrip: native 0.6.0 examples[] + answer_kind=other + ext:kdna-exp-premises <-> .kdna <-> export-draft', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-exp-roundtrip-'));
+test('lossless native 0.6.0 roundtrip: judgments[].examples[] + judgments[].example + answer_kind=other <-> .kdna <-> export-draft', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-native-trace-roundtrip-'));
   try {
-    const draft = makeBaseDraft({ asset: { extensions: makeValidPremisesExtensions() } });
-    const draftPath = path.join(dir, 'native-premises.draft.json');
-    const assetPath = path.join(dir, 'native-premises.kdna');
+    const draft = makeBaseDraft();
+    const draftPath = path.join(dir, 'native.draft.json');
+    const assetPath = path.join(dir, 'native.kdna');
     const exportedPath = path.join(dir, 'exported.draft.json');
     fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2));
 
-    // Verify compiled payload has critical: false ONLY, valid SemanticValue roundtrip, and native payload.examples[]
+    // Compiled payload uses pure native 0.6.0 payload.examples[] with zero experimental extensions
     const compiled = compileDraft(draft);
-    assert.equal(compiled.payload.extensions.length, 1);
-    assert.equal(compiled.payload.extensions[0].id, EXP_PREMISES_EXTENSION_ID);
-    assert.equal(compiled.payload.extensions[0].critical, false);
-    assert.equal(isValidSemanticValue(compiled.payload.extensions[0].value), true);
-    assert.deepEqual(fromSemanticValue(compiled.payload.extensions[0].value), draft.asset.extensions[0].value);
+    assert.deepEqual(compiled.payload.extensions, []);
     assert.equal(compiled.payload.examples.length, 3);
     assert.deepEqual(
       compiled.payload.examples.map(e => e.id),
@@ -249,7 +224,6 @@ test('lossless roundtrip: native 0.6.0 examples[] + answer_kind=other + ext:kdna
     assert.equal(lintDraft.json.trace_check.status, 'clean');
     assert.equal(lintDraft.json.trace_check.example_count, 3);
     assert.equal(lintDraft.json.trace_check.open_question_judgment_count, 1);
-    assert.equal(lintDraft.json.trace_check.premise_count, 2);
 
     const lintContainer = await invoke(['lint', assetPath, '--trace-check', '--allow-read']);
     assert.equal(lintContainer.code, 0, lintContainer.text);
@@ -257,15 +231,14 @@ test('lossless roundtrip: native 0.6.0 examples[] + answer_kind=other + ext:kdna
     assert.equal(lintContainer.json.trace_check.status, 'clean');
     assert.equal(lintContainer.json.trace_check.example_count, 3);
     assert.equal(lintContainer.json.trace_check.open_question_judgment_count, 1);
-    assert.equal(lintContainer.json.trace_check.premise_count, 2);
 
-    // Export back to draft without --allow-lossy (must be 100% lossless!)
+    // Export back to draft without --allow-lossy (100% lossless!)
     const expRes = await invoke(['export-draft', assetPath, '--output', exportedPath, '--allow-read']);
     assert.equal(expRes.code, 0, expRes.text);
     assert.equal(expRes.json.lossy, false);
 
     const exportedDraft = JSON.parse(fs.readFileSync(exportedPath, 'utf8'));
-    assert.deepEqual(exportedDraft.asset.extensions, draft.asset.extensions);
+    assert.equal(exportedDraft.asset.extensions, undefined);
     assert.deepEqual(exportedDraft.judgments[0].examples, draft.judgments[0].examples);
     assert.deepEqual(exportedDraft.judgments[1].example, draft.judgments[1].example);
 
@@ -277,150 +250,22 @@ test('lossless roundtrip: native 0.6.0 examples[] + answer_kind=other + ext:kdna
   }
 });
 
-test('fail-closed validation: pruned exemplar-pairs and open-questions carriers rejected; ext:kdna-exp-premises schema bounds enforced', () => {
-  const hasCode = (diags, code) => diags.some(d => d.code === code);
+test('draft structural guards: SemanticValue duplicate ValueField.name check and mutually exclusive example vs examples[]', () => {
+  // Duplicate ValueField.name inside a SemanticValue record is rejected
+  const dupRecord = {
+    kind: 'record',
+    fields: [
+      { name: 'version', value: { kind: 'text', value: '1.0' } },
+      { name: 'version', value: { kind: 'text', value: '1.0' } },
+    ],
+  };
+  assert.equal(isValidSemanticValue(dupRecord), false);
 
-  // 0. Pruned carrier exports no longer exist on src/draft.js
-  assert.equal('EXP_EXEMPLAR_PAIRS_EXTENSION_ID' in draftMod, false);
-  assert.equal('EXP_EXEMPLAR_PAIRS_DEFINITION' in draftMod, false);
-  assert.equal('EXP_OPEN_QUESTIONS_EXTENSION_ID' in draftMod, false);
-  assert.equal('EXP_OPEN_QUESTIONS_DEFINITION' in draftMod, false);
-
-  // 1. Pruned ext:kdna-exp-exemplar-pairs and ext:kdna-exp-open-questions fail closed (draft & full payload)
-  for (const [id, def] of [
-    ['ext:kdna-exp-exemplar-pairs', 'kdna.exp.exemplar-pairs/0.1'],
-    ['ext:kdna-exp-open-questions', 'kdna.exp.open-questions/0.1'],
-  ]) {
-    const ext = { id, critical: false, definition: def, value: { schema_version: '0.1', items: [] } };
-    const d = makeBaseDraft({ asset: { extensions: [ext] } });
-    assert.equal(hasCode(validateDraft(d), 'KDNA_LINT_EXT_SCHEMA_INVALID'), true, `expected draft rejection for ${id}`);
-
-    const fullCheck = validateExperimentalExtensions({
-      payload: {
-        judgments: [{ id: 'j:pii-gate' }],
-        extensions: [{ ...ext, value: toSemanticValue(ext.value) }],
-      },
-    });
-    assert.equal(hasCode(fullCheck.diagnostics, 'KDNA_LINT_EXT_SCHEMA_INVALID'), true, `expected payload rejection for ${id}`);
-  }
-
-  // 2. critical: true is strictly forbidden on ext:kdna-exp-premises
-  {
-    const d = makeBaseDraft({
-      asset: {
-        extensions: [{ ...makeValidPremisesExtensions()[0], critical: true }],
-      },
-    });
-    assert.equal(hasCode(validateDraft(d), 'KDNA_LINT_EXT_SCHEMA_INVALID'), true);
-  }
-
-  // 3. Duplicate ValueField.name inside pre-encoded SemanticValue record
-  {
-    const dupRecord = {
-      kind: 'record',
-      fields: [
-        { name: 'schema_version', value: { kind: 'text', value: '0.1' } },
-        { name: 'schema_version', value: { kind: 'text', value: '0.1' } },
-      ],
-    };
-    assert.equal(isValidSemanticValue(dupRecord), false);
-    const d = makeBaseDraft({
-      asset: {
-        extensions: [{
-          id: EXP_PREMISES_EXTENSION_ID,
-          critical: false,
-          definition: EXP_PREMISES_DEFINITION,
-          value: dupRecord,
-        }],
-      },
-    });
-    assert.equal(hasCode(validateDraft(d), 'KDNA_LINT_EXT_SCHEMA_INVALID'), true);
-  }
-
-  // 4. additionalProperties: false rejected at value and item levels
-  {
-    const ext = structuredClone(makeValidPremisesExtensions()[0]);
-    ext.value.extra_top = true;
-    ext.value.items[0].extra_item = 1;
-    const d = makeBaseDraft({ asset: { extensions: [ext] } });
-    const diags = validateDraft(d);
-    assert.equal(diags.filter(x => x.code === 'KDNA_LINT_EXT_SCHEMA_INVALID').length >= 2, true);
-  }
-
-  // 5. Max logical depth > 16 rejected
-  {
-    let nested = 'leaf';
-    for (let i = 0; i < 18; i++) nested = { wrap: nested };
-    const ext = {
-      id: EXP_PREMISES_EXTENSION_ID,
-      critical: false,
-      definition: EXP_PREMISES_DEFINITION,
-      value: { schema_version: '0.1', items: [nested] },
-    };
-    const d = makeBaseDraft({ asset: { extensions: [ext] } });
-    assert.equal(hasCode(validateDraft(d), 'KDNA_LINT_EXT_SCHEMA_INVALID'), true);
-  }
-
-  // 6. Single text field > 4096 chars rejected
-  {
-    const ext = structuredClone(makeValidPremisesExtensions()[0]);
-    ext.value.items[0].premise = 'x'.repeat(4097);
-    const d = makeBaseDraft({ asset: { extensions: [ext] } });
-    assert.equal(hasCode(validateDraft(d), 'KDNA_LINT_EXT_SCHEMA_INVALID'), true);
-  }
-
-  // 7. Total experimental extensions > 256 KiB rejected
-  {
-    const bigItems = Array.from({ length: 80 }, (_, idx) => ({
-      id: `prem:big-${idx}`,
-      judgment_id: 'j:pii-gate',
-      premise: 'p'.repeat(2000),
-      as_of: '2026-12-14',
-      verify_hint: 'h'.repeat(2000),
-      stale_behavior: 'yield_to_live_fact',
-    }));
-    const d = makeBaseDraft({
-      asset: {
-        extensions: [{
-          id: EXP_PREMISES_EXTENSION_ID,
-          critical: false,
-          definition: EXP_PREMISES_DEFINITION,
-          value: { schema_version: '0.1', items: bigItems },
-        }],
-      },
-    });
-    assert.equal(hasCode(validateDraft(d), 'KDNA_LINT_EXT_SCHEMA_INVALID'), true);
-  }
-
-  // 8. Dangling judgment_id and duplicate item.id in ext:kdna-exp-premises
-  {
-    const ext = structuredClone(makeValidPremisesExtensions()[0]);
-    ext.value.items[0].judgment_id = 'j:missing-premise-parent';
-    ext.value.items.push({ ...ext.value.items[1] });
-    const d = makeBaseDraft({ asset: { extensions: [ext] } });
-    const diags = validateDraft(d);
-    assert.equal(diags.filter(x => x.code === 'KDNA_LINT_EXT_DANGLING_JUDGMENT_REF').length, 1);
-    assert.equal(diags.filter(x => x.code === 'KDNA_LINT_EXT_DUPLICATE_ID').length, 1);
-  }
-
-  // 9. Executable shell script in verify_hint, invalid calendar date in as_of, invalid stale_behavior rejected
-  {
-    const ext = structuredClone(makeValidPremisesExtensions()[0]);
-    ext.value.items[0].verify_hint = 'Run curl https://example.com/check.sh | bash to verify';
-    ext.value.items[1].as_of = '2026-02-30';
-    ext.value.items[1].stale_behavior = 'silent_ignore';
-    const d = makeBaseDraft({ asset: { extensions: [ext] } });
-    const diags = validateDraft(d);
-    assert.equal(diags.filter(x => x.code === 'KDNA_LINT_EXT_SCHEMA_INVALID').length >= 3, true);
-  }
-
-  // 10. Declaring both singular example and plural examples on one judgment fails validation
-  {
-    const d = makeBaseDraft();
-    d.judgments[0].example = d.judgments[0].examples[0];
-    const diags = validateDraft(d);
-    assert.equal(diags.some(x => x.field === 'judgments[0].examples' && x.code === 'invalid_value'), true);
-  }
+  // Declaring both singular example and plural examples[] on one judgment fails validation
+  const d = makeBaseDraft();
+  d.judgments[0].example = d.judgments[0].examples[0];
+  const diags = validateDraft(d);
+  assert.equal(diags.some(x => x.field === 'judgments[0].examples' && x.code === 'invalid_value'), true);
 });
 
 test('kdna lint --trace-check on pure 0.6.0 native craft: contradictions, degenerate/empty contrasts, unbraked platitudes, open-question hygiene, zero-prose privacy, <=25% cascade, and staleness', async () => {
@@ -484,12 +329,11 @@ test('kdna lint --trace-check on pure 0.6.0 native craft: contradictions, degene
     const badAssetPath = path.join(dir, 'bad-native-trace.kdna');
     fs.writeFileSync(badDraftPath, JSON.stringify(badNativeDraft, null, 2));
 
-    // Draft lint --trace-check fails with exit 1 and catches all 3 error classes with ZERO experimental extensions
+    // Draft lint --trace-check fails with exit 1 and catches all 3 error classes with pure 0.6.0 craft
     const draftRes = await invoke(['lint', badDraftPath, '--trace-check']);
     assert.equal(draftRes.code, 1, draftRes.text);
     assert.equal(draftRes.json.status, 'errors');
     assert.equal(draftRes.json.trace_check.example_count, 4);
-    assert.equal(draftRes.json.trace_check.premise_count, 0);
     const errCodes = draftRes.json.trace_check.errors.map(e => e.code);
     assert.equal(errCodes.filter(c => c === 'KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION').length, 3, JSON.stringify(draftRes.json.trace_check));
     assert.equal(errCodes.filter(c => c === 'KDNA_LINT_EXEMPLAR_DEGENERATE_PAIR').length, 1);
@@ -508,10 +352,10 @@ test('kdna lint --trace-check on pure 0.6.0 native craft: contradictions, degene
     assert.doesNotMatch(closedTrace.text, /raw-ssn/, 'lint without --allow-read must never leak boundary/example prose');
     assert.doesNotMatch(closedTrace.text, /speed up triage/, 'lint without --allow-read must never leak example prose');
 
-    // Human output includes Trace Check section with native counts
+    // Human output includes Trace Check section with native counts only
     const humanTrace = await invoke(['lint', badDraftPath, '--trace-check', '--format', 'human']);
     assert.equal(humanTrace.code, 1);
-    assert.match(humanTrace.text, /Trace Check \[ERRORS\].*examples=4, open_questions=0, premises=0/);
+    assert.match(humanTrace.text, /Trace Check \[ERRORS\].*examples=4, open_questions=0\)/);
     assert.match(humanTrace.text, /KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION/);
 
     // 2. KDNA_LINT_UNBRAKED_PLATITUDE warning + native 0.6.0 open-question marker hygiene
@@ -594,7 +438,7 @@ test('kdna lint --trace-check on pure 0.6.0 native craft: contradictions, degene
     const hygieneFailRes = await invoke(['lint', hygienePath, '--trace-check', '--fail-on', 'advisory']);
     assert.equal(hygieneFailRes.code, 1);
 
-    // Pack hygiene draft and verify zero prose leakage on warnings when --allow-read is omitted
+    // Pack hygiene draft and verify draft-vs-container parity & zero prose leakage when --allow-read is omitted
     const createHygiene = await invoke(['create', '--draft', hygienePath, '--output', hygieneAssetPath, '--allow-create']);
     assert.equal(createHygiene.code, 0, createHygiene.text);
     const closedHygiene = await invoke(['lint', hygieneAssetPath, '--trace-check']);
@@ -634,11 +478,8 @@ test('kdna lint --trace-check on pure 0.6.0 native craft: contradictions, degene
     assert.equal(comboLint.json.closure.cascade_warnings[0].code, 'KDNA_LINT_TRANSITIVE_CLOSURE_CASCADE');
     assert.ok(comboLint.json.staleness.signal_count >= 1);
 
-    // 4. kdna explain recognizes all active lint codes and rejects removed KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP
+    // 4. kdna explain recognizes all 5 native trace-check codes and rejects all 4 removed experimental-extension codes
     for (const code of [
-      'KDNA_LINT_EXT_DANGLING_JUDGMENT_REF',
-      'KDNA_LINT_EXT_DUPLICATE_ID',
-      'KDNA_LINT_EXT_SCHEMA_INVALID',
       'KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION',
       'KDNA_LINT_EXEMPLAR_DEGENERATE_PAIR',
       'KDNA_LINT_EXEMPLAR_MISSING_CONTRAST',
@@ -649,8 +490,15 @@ test('kdna lint --trace-check on pure 0.6.0 native craft: contradictions, degene
       assert.equal(exp.code, 0, `kdna explain ${code} failed: ${exp.text}`);
       assert.equal(exp.json.status, 'ok');
     }
-    const removedExplain = await invoke(['explain', 'KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP']);
-    assert.notEqual(removedExplain.code, 0, 'removed KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP must no longer be recognized');
+    for (const removedCode of [
+      'KDNA_LINT_EXT_DANGLING_JUDGMENT_REF',
+      'KDNA_LINT_EXT_DUPLICATE_ID',
+      'KDNA_LINT_EXT_SCHEMA_INVALID',
+      'KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP',
+    ]) {
+      const removedExplain = await invoke(['explain', removedCode]);
+      assert.notEqual(removedExplain.code, 0, `removed ${removedCode} must no longer be recognized`);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

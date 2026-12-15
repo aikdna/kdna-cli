@@ -11,7 +11,7 @@ const {
 } = require('./draft.js');
 const {
   systemWarnings, affectedByChange, analyzeClosureCascades, scanStalenessSpans,
-  validateExperimentalExtensions, runTraceCheck,
+  runTraceCheck,
 } = require('./lint-core.js');
 const {
   validateAttributionTrace, validateProposalEnvelope, compileProposalsFromAttribution,
@@ -163,7 +163,7 @@ const COMMAND_HELP = {
     '  Unified read-only health check: Tier A structural errors (exit 1), Tier B 5-class system-integrity',
     '  graph warnings + weighted craft advisories + single-snapshot mandatory closure floor & BFS cascade',
     '  bridge-edge attribution (default exit 0 unless --fail-on system|advisory), opt-in --trace-check',
-    '  static native 0.6.0 example/craft/open-question & premise checks (zero LLM calls), and opt-in Tier C',
+    '  static native 0.6.0 example/craft/open-question checks (zero LLM calls), and opt-in Tier C',
     '  --staleness span locators (exit 0, zero synthetic diffs). Never quotes .kdna prose without --allow-read.',
   ],
   create: [
@@ -3045,14 +3045,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         : rawAdvisories.map(a => ({ code: a.code, path: a.path }));
       const closure = runClosure ? analyzeClosureCascades(view.ir) : null;
       const traceCheck = runTrace ? runTraceCheck(view.ir, { allowRead: allowReadLint }) : null;
-      const containerErrors = traceCheck
-        ? traceCheck.errors
-        : validateExperimentalExtensions(view.ir).diagnostics.map(d => ({
-            code: d.code,
-            severity: 'error',
-            field: d.field,
-            message: allowReadLint ? d.message : `Experimental extension validation failed (${d.code}) at ${d.field}.`,
-          }));
+      const containerErrors = traceCheck ? traceCheck.errors : [];
       const staleness = runStaleness
         ? scanStalenessSpans(
             { manifest: syntheticInput.manifest, ir: view.ir },

@@ -13,7 +13,6 @@ const {
   computeAdvisories,
   weightedFocusUnits,
   FOCUS_WEIGHTED_UNIT_LIMIT,
-  validateExperimentalExtensions,
 } = require('./draft.js');
 
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -1373,22 +1372,10 @@ function detectExemplarProseContradiction(endorsedText, parent) {
   return null;
 }
 
-function runTraceCheck(input, options = {}) {
-  const allowRead = options.allowRead !== false;
+function runTraceCheck(input, _options = {}) {
   const isDraft = isObj(input) && input.format === DRAFT_FORMAT;
-  const extCheck = validateExperimentalExtensions(input);
   const errors = [];
   const warnings = [];
-
-  for (const d of extCheck.diagnostics) {
-    errors.push({
-      code: d.code,
-      severity: 'error',
-      field: d.field,
-      message: allowRead ? d.message : `Experimental extension validation failed (${d.code}) at ${d.field}.`,
-      ...(allowRead && d.hint ? { hint: d.hint } : {}),
-    });
-  }
 
   const rawJudgments = isDraft
     ? (Array.isArray(input.judgments) ? input.judgments : [])
@@ -1698,7 +1685,6 @@ function runTraceCheck(input, options = {}) {
     warning_count: warnings.length,
     example_count: nativeExamples.length,
     open_question_judgment_count: openQuestionJudgmentCount,
-    premise_count: extCheck.premises.length,
     errors,
     warnings,
   };
@@ -1714,7 +1700,6 @@ module.exports = {
   verifyVerbatimQuotes,
   checkDerivationLicense,
   scanStalenessSpans,
-  validateExperimentalExtensions,
   runTraceCheck,
   EN_STOPWORDS,
   ZH_PARTICLES,
