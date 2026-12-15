@@ -62,6 +62,7 @@ const SOURCE_FILES = Object.freeze([
   'src/test-suite.js',
   'src/resolve.js',
   'src/extract-trace.js',
+  'src/password-sources.js',
   'src/protect.js',
   'src/diff.js',
   'src/human.js',

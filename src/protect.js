@@ -6,6 +6,13 @@ const fs = require('node:fs');
 const zlib = require('node:zlib');
 const { randomUUID, createHash } = require('node:crypto');
 const binding = require('../public-contract-binding.json');
+const {
+  sanitizeSecretBuffer,
+  parseKeychainSpec,
+  parsePasswordCommand,
+  resolvePasswordKeychain,
+  resolvePasswordCmd,
+} = require('./password-sources.js');
 let _source = null, _sections = null, _read = null, _creation = null;
 const getSource = () => _source ?? (_source = require('@aikdna/kdna-core/source-sections-node'));
 const getSections = () => _sections ?? (_sections = require('@aikdna/kdna-core/protected-sections-node'));
@@ -212,21 +219,24 @@ function readUnencryptedManifestSummary(bytes) {
 
 // ---- password sources --------------------------------------------------------------
 function normalizePasswordBytes(raw) {
-  let end = raw.length;
-  if (end > 0 && raw[end - 1] === 0x0a) end--;
-  if (end > 0 && raw[end - 1] === 0x0d) end--;
-  const out = new Uint8Array(raw.subarray(0, end));
-  zero(raw);
-  if (out.length === 0 || out.length > MAX_PASSWORD_BYTES) {
-    zero(out);
-    throw Object.assign(new Error('KDNA_PASSWORD_INVALID'), { code: 'KDNA_PASSWORD_INVALID' });
-  }
-  return out;
+  return sanitizeSecretBuffer(raw);
 }
 
-function readPasswordSource({ fd, file, env } = {}) {
-  const present = [fd !== undefined && fd !== null, file !== undefined && file !== null, env !== undefined && env !== null].filter(Boolean).length;
+function readPasswordSource({ fd, file, env, keychain, cmd } = {}) {
+  const present = [
+    fd !== undefined && fd !== null,
+    file !== undefined && file !== null,
+    env !== undefined && env !== null,
+    keychain !== undefined && keychain !== null,
+    cmd !== undefined && cmd !== null,
+  ].filter(Boolean).length;
   if (present !== 1) throw Object.assign(new Error('KDNA_PASSWORD_SOURCE_REQUIRED'), { code: 'KDNA_PASSWORD_SOURCE_REQUIRED' });
+  if (keychain !== undefined && keychain !== null) {
+    return resolvePasswordKeychain(keychain);
+  }
+  if (cmd !== undefined && cmd !== null) {
+    return resolvePasswordCmd(cmd);
+  }
   if (env !== undefined && env !== null) {
     if (typeof env !== 'string' || env.length === 0) throw Object.assign(new Error('KDNA_PASSWORD_SOURCE_REQUIRED'), { code: 'KDNA_PASSWORD_SOURCE_REQUIRED' });
     if (!Object.hasOwn(process.env, env) || process.env[env] === undefined) {
@@ -1153,6 +1163,10 @@ module.exports = {
   readUnencryptedManifestSummary,
   readPasswordSource,
   readPasswordPrompt,
+  parseKeychainSpec,
+  parsePasswordCommand,
+  resolvePasswordKeychain,
+  resolvePasswordCmd,
   POLICY_ID,
   UNSUPPORTED_KEY_SLOT_CODE,
 };

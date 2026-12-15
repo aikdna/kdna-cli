@@ -20,7 +20,7 @@ for (const entry of fs.readdirSync(path.join(root, 'src'), { withFileTypes: true
     sourceFiles.push(entry.name);
   }
 }
-assert.deepEqual(sourceFiles.sort(), ['activate.js', 'authored-input.js', 'cli.js', 'diff.js', 'draft.js', 'extract-trace.js', 'human.js', 'lint-core.js', 'protect.js', 'public-cli.js', 'pull.js', 'resolve.js', 'sidecars.js', 'source-input.js', 'test-suite.js']);
+assert.deepEqual(sourceFiles.sort(), ['activate.js', 'authored-input.js', 'cli.js', 'diff.js', 'draft.js', 'extract-trace.js', 'human.js', 'lint-core.js', 'password-sources.js', 'protect.js', 'public-cli.js', 'pull.js', 'resolve.js', 'sidecars.js', 'source-input.js', 'test-suite.js']);
 if (process.argv[2]) {
   const packed = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
   assert.equal(packed.length, 1);

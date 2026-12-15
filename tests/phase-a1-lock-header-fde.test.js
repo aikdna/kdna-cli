@@ -368,9 +368,9 @@ test('1-sentence Reality > File header appears cleanly on kdna read --format hum
     }
 
     // 3. Rejection output does NOT emit the header
-    const denied = await invoke(['read', asset.assetPath, '--mode', 'catalog', '--format', 'human']);
-    assert.equal(denied.code, 1);
-    assert.equal(denied.text.replace(/\s+/g, ' ').includes(expectedSentence), false);
+    const missing = await invoke(['read', path.join(dir, 'missing.kdna'), '--mode', 'catalog', '--format', 'human']);
+    assert.equal(missing.code, 1);
+    assert.equal(missing.text.replace(/\s+/g, ' ').includes(expectedSentence), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

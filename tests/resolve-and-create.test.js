@@ -186,14 +186,17 @@ test('kdna resolve: priority merging (compliance > team > personal), overridden_
       assert.equal(cRes.code, 0, cRes.text);
     }
 
-    // 1. Requires --allow-read
-    const noConsent = await invoke([
+    // 1. Works directly without --allow-read with explicit --layer paths, while missing --layer/--lock fails closed
+    const missingLayers = await invoke(['resolve']);
+    assert.equal(missingLayers.code, 2);
+    assert.equal(missingLayers.json.code, 'KDNA_ARGUMENT_INVALID');
+    const directResolve = await invoke([
       'resolve',
       '--layer', `compliance:${pComp.assetPath}`,
       '--layer', `team:${pTeam.assetPath}`,
     ]);
-    assert.equal(noConsent.code, 1);
-    assert.equal(noConsent.json.code, 'KDNA_READ_PERMISSION_REQUIRED');
+    assert.equal(directResolve.code, 0, directResolve.text);
+    assert.equal(directResolve.json.status, 'resolved');
 
     // 2. Full resolution without --hard-floor: compliance wins on j:deploy-gate, topic tension detected on PII
     const res = await invoke([

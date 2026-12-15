@@ -55,13 +55,17 @@ test('inspect exposes technical metadata and never grants reading or action auth
   assert.equal(result.rows[0].ir, undefined);
 });
 
-test('local read consent defaults to denial and exact selection preserves required support', async () => {
+test('explicit-path read works without --allow-read, keeps zero auto-discovery, and preserves --allow-read alias and required support', async () => {
+  const missingPath = await invoke(['read', '--mode', 'catalog']);
+  assert.equal(missingPath.code, 2);
+  assert.equal(missingPath.rows[0].code, 'KDNA_ARGUMENT_INVALID');
   const args = ['read', file, '--mode', 'exact_selection', '--asset-id', 'asset:bytes', '--asset-version', '1.0.0', '--judgment-id', 'j:0'];
-  const denied = await invoke(args);
-  assert.equal(denied.code, 1);
-  assert.deepEqual(denied.rows[0], {status:'rejected',code:'KDNA_READ_PERMISSION_REQUIRED',action_authorized:false});
+  const direct = await invoke(args);
+  assert.equal(direct.code, 0);
   const allowed = await invoke([...args, '--allow-read']);
   assert.equal(allowed.code, 0);
+  assert.deepEqual(direct.rows[0].content.closure, allowed.rows[0].content.closure);
+  assert.deepEqual(direct.rows[0].content.catalog, allowed.rows[0].content.catalog);
   // The installed Read package projects the default answer to the body view.
   const body = allowed.rows[0];
   assert.equal(body.view_contract, 'kdna.read.model-view/0.2.0');
@@ -134,7 +138,7 @@ test('Plan, load and retired commands cannot authorize actions or execute the ol
     assert.equal(result.rows[0].action_authorized, false);
   }
   assert.notEqual(require('../package.json').private, true);
-  assert.deepEqual(require('../package.json').files, ['LICENSE', 'LICENSE-DOCS', 'NOTICE', 'README.md', 'public-contract-binding.json', 'src/cli.js', 'src/public-cli.js', 'src/authored-input.js', 'src/source-input.js', 'src/draft.js', 'src/lint-core.js', 'src/sidecars.js', 'src/activate.js', 'src/pull.js', 'src/test-suite.js', 'src/resolve.js', 'src/extract-trace.js', 'src/protect.js', 'src/diff.js', 'src/human.js', 'SECURITY.md', 'docs/authoring-field-reference.md', 'docs/draft-format-reference.md', 'docs/asset-authorization.md', 'docs/consumption-runtime.md', 'docs/native-delivery.md', 'docs/examples/kdna-ci.yml', 'examples/native-workflow.cjs', 'examples/team-update/author.json', 'examples/team-update/README.md']);
+  assert.deepEqual(require('../package.json').files, ['LICENSE', 'LICENSE-DOCS', 'NOTICE', 'README.md', 'public-contract-binding.json', 'src/cli.js', 'src/public-cli.js', 'src/authored-input.js', 'src/source-input.js', 'src/draft.js', 'src/lint-core.js', 'src/sidecars.js', 'src/activate.js', 'src/pull.js', 'src/test-suite.js', 'src/resolve.js', 'src/extract-trace.js', 'src/password-sources.js', 'src/protect.js', 'src/diff.js', 'src/human.js', 'SECURITY.md', 'docs/authoring-field-reference.md', 'docs/draft-format-reference.md', 'docs/asset-authorization.md', 'docs/consumption-runtime.md', 'docs/native-delivery.md', 'docs/examples/kdna-ci.yml', 'examples/native-workflow.cjs', 'examples/team-update/author.json', 'examples/team-update/README.md']);
 });
 
 test('the actual executable handles version, valid input, rejection and unavailable Plan', () => {

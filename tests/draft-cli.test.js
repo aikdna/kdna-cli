@@ -246,7 +246,11 @@ test("-v, subcommand --help/-h, compile placeholder guard, validate-input on sou
 
   const topHelp = run(["--help"]);
   assert.equal(topHelp.status, 0);
-  assert.match(topHelp.stdout, /kdna read <asset\.kdna> --allow-read \[--mode catalog\|overview\|whole_asset\|exact_selection\] \[--budget <bytes>\]/);
+  assert.ok(topHelp.stdout.trimEnd().split("\n").length <= 35);
+  assert.match(topHelp.stdout, /Run "kdna help --all" to see all 29 commands\./);
+  const allHelp = run(["help", "--all"]);
+  assert.equal(allHelp.status, 0);
+  assert.match(allHelp.stdout, /kdna read <asset\.kdna> \[--mode catalog\|overview\|whole_asset\|exact_selection\] \[--budget <bytes>\]/);
   for (const [sub, flag, pattern] of [
     ["read", "--help", /--mode defaults to catalog; overview returns a single-call bounded asset overview[\s\S]*--budget defaults[\s\S]*to 1000000/],
     ["init", "-h", /Scaffolds a 0\.6\.0 draft/],

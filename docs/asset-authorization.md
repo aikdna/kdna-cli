@@ -1,6 +1,6 @@
-# KDNA CLI Operation Permissions & Offline Password Protection (`0.47.9`)
+# KDNA CLI Operation Permissions & Offline Password Protection (`0.47.10`)
 
-`@aikdna/kdna-cli@0.47.9` uses explicit per-invocation local operation flags and offline AEAD password protection (`scrypt-sha256` / `argon2id` + `AES-256-KW` + `AES-256-GCM`, container `0.6.0`). All operations run locally and permanently require no online account.
+`@aikdna/kdna-cli@0.47.10` requires explicit file-path arguments (zero directory scanning or auto-discovery; legacy `--allow-read`, `--allow-create`, and `--allow-source` flags remain permanently accepted as silent no-op aliases) and supports offline AEAD password protection (`scrypt-sha256` / `argon2id` + `AES-256-KW` + `AES-256-GCM`, container `0.6.0`) via `--password-env`, `--password-keychain`, `--password-cmd` (`shell: false`), `--password-prompt`, `--password-file`, or `--password-fd`. All operations run locally and permanently require no online account.
 
 ## 1. Per-Invocation Operation Flags
 
@@ -13,7 +13,7 @@
 | `attribution-check`, `proposal-check`, `proposal-pack` | Explicit JSON paths (`--receipt <read.json>` optional; `--output <file.json\|dir>` on `proposal-pack`) | Validates `kdna.attribution/1.0.0` traces against `loaded_judgment_ids` / `T_read` receipts and `kdna.proposal/1.0.0` (`RFC-0023` Track A `agent_suggested`) envelopes, or compiles proposals (`0600` permissions) without auto-applying. |
 | `activate` | `--target <live.kdna>` (`<candidate.kdna>` or `--restore <archived.kdna>`, optional `--expect-a <sha256:...>`) | Acquires `<target>.lock`, admits both assets, verifies `asset_uid` lineage and SemVer monotonicity, archives the displaced asset read-only (`0400`) in `.kdna-archive/`, and atomically swaps `<live.kdna>`. |
 | `source-open`, `source-pack` | `--allow-source` + `--expected-a <sha256:...>` (+ `--password-*` when protected) | Verifies the exact original container SHA-256 (`--expected-a`), extracts `{manifest, payload}` edits (`0600` permissions), or packs a revised public or password-protected `.kdna` to a new path. |
-| `protect`, `unprotect` | `--password-env <var>`, `--password-prompt` (TTY), `--password-file <path>`, or `--password-fd <fd>` | Encrypts a plaintext `0.6.0` `.kdna` into an offline password-protected envelope (`0600` permissions) or restores plaintext bytes to a new file. |
+| `protect`, `unprotect` | `--password-env <var>`, `--password-keychain <service[:account]>`, `--password-cmd <cmd>`, `--password-prompt` (TTY), `--password-file <path>`, or `--password-fd <fd>` | Encrypts a plaintext `0.6.0` `.kdna` into an offline password-protected envelope (`0600` permissions) or restores plaintext bytes to a new file. |
 
 Operation flags apply only to the current CLI invocation; they never grant human confirmation, editorial adoption, or external action authority.
 

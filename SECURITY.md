@@ -2,15 +2,15 @@
 
 ## Supported versions
 
-The current `@aikdna/kdna-cli` `0.47.x` line (`0.47.9`, `0.47.8`, `0.47.7`, `0.47.6`, `0.47.5`, `0.47.4`, `0.47.3`, `0.47.2`, `0.47.1`, `0.47.0`), `0.46.x` line (`0.46.0`), `0.45.x` line (`0.45.2`, `0.45.1`, `0.45.0`), `0.44.x` line (`0.44.0`), and `0.43.x` line (`0.43.5`) are supported; earlier
+The current `@aikdna/kdna-cli` `0.47.x` line (`0.47.10`, `0.47.9`, `0.47.8`, `0.47.7`, `0.47.6`, `0.47.5`, `0.47.4`, `0.47.3`, `0.47.2`, `0.47.1`, `0.47.0`), `0.46.x` line (`0.46.0`), `0.45.x` line (`0.45.2`, `0.45.1`, `0.45.0`), `0.44.x` line (`0.44.0`), and `0.43.x` line (`0.43.5`) are supported; earlier
 pre-`0.6.0` (`<= 0.36.1`) and `0.40.x`–`0.42.x` releases are unsupported.
 Reports should identify the exact package version or source commit affected.
 
 ## Current source boundary
 
-`@aikdna/kdna-cli@0.47.9` supports local offline `init`, `extract-trace`, `compile`,
+`@aikdna/kdna-cli@0.47.10` supports local offline `init`, `extract-trace`, `compile`,
 `validate-input`, `lint`, `create`, `export-draft`, `draft-patch`, `activate`, `attribution-check`, `proposal-check`, `proposal-pack`, `pull`, `test`, `resolve`, `git-setup`, `protect`, `unprotect`, `diff`, `review`, `convert`, `source-open`,
-`source-pack`, `inspect`, `validate`, `read`, `doctor`, and `explain`, including a process-local
+`source-pack`, `inspect`, `validate`, `read`, `doctor`, `explain`, and `help`, including a process-local
 retained Read session (`read --session`). It delegates native container
 production, admission, disclosure, migration, and Source operations to the exact
 `@aikdna/kdna-core@0.37.17` and `@aikdna/kdna-read@0.13.11` archives bound in
@@ -18,11 +18,16 @@ production, admission, disclosure, migration, and Source operations to the exact
 version strings alone do not substitute for those archive digests.
 
 Technical admission does not establish authorship, Creation acceptance,
-permission to disclose content, or authorization to act. Read defaults to
-denial; `--allow-read` grants this process permission to disclose the selected
-local file. Output can contain asset content and goes to the caller's chosen
-`stdout`. The CLI runs offline with the local OS account's privileges and makes
-no network requests during asset operations.
+permission to disclose content, or authorization to act. Every file operation
+requires an explicit file path argument (zero directory scanning or implicit
+auto-discovery; `--allow-read`, `--allow-create`, and `--allow-source` remain
+accepted as compatibility aliases). Password resolution supports `--password-env`,
+`--password-file`, `--password-fd`, `--password-prompt`, `--password-keychain`,
+and `--password-cmd` (invoked directly via `execFileSync` with `shell: false`,
+refusing shell metacharacters, empty/NUL secrets, and plaintext temp files).
+Output can contain asset content and goes to the caller's chosen `stdout`. The
+CLI runs offline with the local OS account's privileges and makes no network
+requests during local asset operations.
 
 Local password protection (`kdna protect`) encrypts `payload.kdnab` locally with
 a Container `0.6.0` authenticated-encryption envelope (`kdna.envelope.aead`:

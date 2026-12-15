@@ -1,5 +1,13 @@
 # Stable CLI change notes
 
+## CLI 0.47.10
+
+- Retains exact companion packages `@aikdna/kdna-core@0.37.17` and `@aikdna/kdna-read@0.13.11` (Container `0.6.0`) with 100% backward compatibility across all 29 top-level commands on the `0.47.x` line.
+- Slims default `kdna --help` (`29 -> 8` primary verbs, `<= 35` lines, `< 2 KB`) and adds `kdna help --all` / `kdna help <command>` for full command visibility.
+- Makes explicit-path invocations work cleanly by default while keeping `--allow-read`, `--allow-create`, and `--allow-source` as permanent silent no-op compatibility aliases on all subcommands and strictly enforcing zero implicit auto-discovery.
+- Defaults human-readable output strictly on interactive TTY (`process.stdout.isTTY === true`, overridable via `--json` / `--format json`), preserving 100% unchanged JSON when piped (`!isTTY`).
+- Adds native offline `--password-keychain <service[:account]|account>` (macOS `security`, Linux `secret-tool`, Windows CredMan) and `--password-cmd <command>` (`shell: false`, safe quoted argv tokenizer, fail-closed metacharacter/empty/NUL/timeout/buffer guards, zero temp files, zero secret leakage) across all password-capable commands.
+
 ## CLI 0.47.9
 
 - Retains exact companion packages `@aikdna/kdna-core@0.37.17` and `@aikdna/kdna-read@0.13.11` (Container `0.6.0`) with 100% backward compatibility on the `0.47.x` line.
