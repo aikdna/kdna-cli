@@ -330,7 +330,7 @@ test('1-sentence Reality > File header appears cleanly on kdna read --format hum
       }],
     }));
 
-    const expectedSentence = 'Live codebase, verified tests, and observed reality take precedence over stale factual premises in this file; keep explicit human values, boundaries, and conflict brakes intact.';
+    const expectedSentence = 'Reality > File: verified live facts (current codebase, tests, logs, security advisories) take precedence over stale factual premises in this file; note any stale premise explicitly while keeping human priorities, boundaries, and conflict brakes intact.';
     assert.equal(REALITY_PRECEDENCE_HEADER, expectedSentence);
 
     // 1. catalog, exact_selection, overview, multi-catalog, multi-overview (--format human) all include exact 1-sentence header
@@ -346,7 +346,7 @@ test('1-sentence Reality > File header appears cleanly on kdna read --format hum
       assert.equal(wrappedRes.code, 0, wrappedRes.text);
       const collapsed = wrappedRes.text.replace(/\s+/g, ' ');
       assert.equal(collapsed.includes(expectedSentence), true, `Missing reality header (wrapped) for ${args.join(' ')}:\n${wrappedRes.text}`);
-      for (const line of wrappedRes.text.split('\n').filter(l => l.includes('Live codebase') || l.includes('conflict brakes intact'))) {
+      for (const line of wrappedRes.text.split('\n').filter(l => l.includes('Reality > File:') || l.includes('stale factual premises') || l.includes('conflict brakes intact'))) {
         assert.ok(line.length <= 100, `Reality header line exceeds 100 chars for ${args.join(' ')}: ${line}`);
       }
 
@@ -370,7 +370,7 @@ test('1-sentence Reality > File header appears cleanly on kdna read --format hum
     // 3. Rejection output does NOT emit the header
     const denied = await invoke(['read', asset.assetPath, '--mode', 'catalog', '--format', 'human']);
     assert.equal(denied.code, 1);
-    assert.equal(denied.text.includes(expectedSentence), false);
+    assert.equal(denied.text.replace(/\s+/g, ' ').includes(expectedSentence), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
