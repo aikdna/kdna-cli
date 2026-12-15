@@ -71,7 +71,7 @@ async function createLayerAsset(dir, name, draft) {
   };
 }
 
-test('Micro-Contract 2: kdna resolve --lock supports omitted/1.0.0/1.1.0, rejects invalid/mixed schemas, enforces O_NOFOLLOW/traversal, additive --hard-floor, and exit 2 KDNA_HARD_FLOOR_CONFLICT', async () => {
+test('kdna resolve --lock supports omitted/1.0.0/1.1.0, rejects invalid/mixed schemas, enforces O_NOFOLLOW/traversal, additive --hard-floor, and exit 2 KDNA_HARD_FLOOR_CONFLICT', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-resolve-lock-'));
   try {
     const policyDir = path.join(dir, 'policy');
@@ -376,7 +376,7 @@ test('1-sentence Reality > File header appears cleanly on kdna read --format hum
   }
 });
 
-test('FDE GAP-20261212-01: kdna init --template graph scaffolds multi-judgment conflict-braked drafts (en & zh, scaffold & --example)', async () => {
+test('kdna init --template graph scaffolds multi-judgment conflict-braked drafts (en & zh, scaffold & --example)', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-init-graph-'));
   try {
     // 1. Scaffold mode (en + zh) has multi-judgment conflict brake, boundaries, conditional exceptions, sections, worldview, elimination roles
@@ -426,7 +426,7 @@ test('FDE GAP-20261212-01: kdna init --template graph scaffolds multi-judgment c
   }
 });
 
-test('FDE GAP-20261212-02: kdna git-setup configures local git diff driver safely & idempotently without mutating global ~/.gitconfig, and diff --git-external-diff handles Git 7-arg protocol', async () => {
+test('kdna git-setup configures local git diff driver safely & idempotently without mutating global ~/.gitconfig, and diff --git-external-diff handles Git 7-arg protocol', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-git-setup-'));
   const fakeHome = path.join(dir, 'home');
   const repoDir = path.join(dir, 'repo');
@@ -589,7 +589,7 @@ test('FDE GAP-20261212-02: kdna git-setup configures local git diff driver safel
   }
 });
 
-test('FDE GAP-20261212-03: kdna draft-patch --auto-lineage --in-place atomically updates draft, populates revised_from lineage, clears missing_lineage_on_revision, and refuses symlinks', async () => {
+test('kdna draft-patch --auto-lineage --in-place atomically updates draft, populates revised_from lineage, clears missing_lineage_on_revision, and refuses symlinks', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-patch-inplace-'));
   try {
     const draftPath = path.join(dir, 'team.draft.json');
@@ -721,7 +721,7 @@ test('FDE GAP-20261212-03: kdna draft-patch --auto-lineage --in-place atomically
   }
 });
 
-test('kdna explain documents every Commit 2 lock, template, git-setup, and in-place error code', async () => {
+test('kdna explain documents every lock, template, git-setup, and in-place error code', async () => {
   for (const code of [
     'KDNA_INVALID_INIT_TEMPLATE',
     'KDNA_LOCK_INVALID_SCHEMA',

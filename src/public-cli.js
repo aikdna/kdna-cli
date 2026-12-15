@@ -34,12 +34,13 @@ const {
 } = require('./source-input.js');
 const { Readable, Writable } = require('node:stream');
 const binding = require('../public-contract-binding.json');
-let _protect = null, _diff = null, _pull = null, _testSuite = null, _resolve = null, _sectionsNode = null, _sectionsBytesNode = null, _retainedCore = null, _retainedRead = null, _creationNode = null, _sourceNode = null, _migrationNode = null;
+let _protect = null, _diff = null, _pull = null, _testSuite = null, _resolve = null, _extractTrace = null, _sectionsNode = null, _sectionsBytesNode = null, _retainedCore = null, _retainedRead = null, _creationNode = null, _sourceNode = null, _migrationNode = null;
 const getProtect = () => _protect ?? (_protect = require('./protect.js'));
 const getDiff = () => _diff ?? (_diff = require('./diff.js'));
 const getPull = () => _pull ?? (_pull = require('./pull.js'));
 const getTestSuite = () => _testSuite ?? (_testSuite = require('./test-suite.js'));
 const getResolve = () => _resolve ?? (_resolve = require('./resolve.js'));
+const getExtractTrace = () => _extractTrace ?? (_extractTrace = require('./extract-trace.js'));
 const getSectionsNode = () => _sectionsNode ?? (_sectionsNode = require('@aikdna/kdna-core/sections-node'));
 const getSectionsBytesNode = () => _sectionsBytesNode ?? (_sectionsBytesNode = require('@aikdna/kdna-core/sections-bytes-node'));
 const getRetainedCore = () => _retainedCore ?? (_retainedCore = require('@aikdna/kdna-core/retained-sections-node'));
@@ -131,7 +132,7 @@ function authoringGuidance(input,rejected){
 const commands = new Set([
   'init', 'compile', 'validate-input', 'lint', 'create', 'export-draft', 'draft-patch',
   'activate', 'attribution-check', 'proposal-check', 'proposal-pack',
-  'pull', 'test', 'resolve', 'git-setup',
+  'pull', 'test', 'resolve', 'git-setup', 'extract-trace',
   'protect', 'unprotect', 'diff', 'review', 'source-open', 'source-pack', 'convert',
   'inspect', 'validate', 'read', 'doctor', 'explain', 'plan', 'load',
 ]);
@@ -394,6 +395,20 @@ const COMMAND_HELP = {
     '  and diff.kdna.command) plus idempotent *.kdna binary diff=kdna in .gitattributes.',
     '  Never mutates global ~/.gitconfig unless --global is passed explicitly.',
   ],
+  'extract-trace': [
+    'kdna extract-trace [--git <repo> [--max-commits <n>] [--since <ref>]] [--input <path|->]',
+    '  [--pr-comments <path|->] [--redlines <path|->] [--asset-id <id>] [--title <title>]',
+    '  [--language <en|zh-CN>] [--max-judgments <n>] [--author <name>] [--domain <domain>]',
+    '  [--version <semver>] [--summary <text>] [--now <iso-utc>]',
+    '  [--format json|human|kdna|agents-md|okf] [--output <path> | --out <path>]',
+    '  [--allow-create | --confirm-human] [--allow-warnings] [--no-wrap] [--json]',
+    '  Offline, zero-dependency pure-text Trace-First Taste Crystallization into pure Container 0.6.0.',
+    '  Ingests local Git diffs/ADRs (`-c core.fsmonitor=false`), PR comments, redlines, or JSON trace',
+    '  payloads; distills negative-first guardrails and native 0.6.0 contrastive before/after examples;',
+    '  runs in-process `runTraceCheck`; holds unresolved contradictions and open tensions in human-only',
+    '  triage (`auto_apply_allowed: false`); and exports JSON, human summary, pure 0.6.0 `.kdna`',
+    '  (requiring `--allow-create` or `--confirm-human`), Git-diffable `AGENTS.md`, or OKF v0.3 Markdown.',
+  ],
   plan: ['plan/load are unavailable until public Plan admission and execution exist.'],
   load: ['plan/load are unavailable until public Plan admission and execution exist.'],
 };
@@ -413,6 +428,7 @@ const help = [
   ...COMMAND_HELP.test,
   ...COMMAND_HELP.resolve,
   ...COMMAND_HELP['git-setup'],
+  ...COMMAND_HELP['extract-trace'],
   ...COMMAND_HELP['source-open'],
   ...COMMAND_HELP['source-pack'],
   ...COMMAND_HELP.convert,
@@ -500,6 +516,8 @@ function parse(argv) {
     '--receipt', '--from-attribution',
     '--index-url', '--version', '--out', '--dir', '--suite',
     '--layer', '--lock', '--hard-floor', '--compression',
+    '--git', '--max-commits', '--since', '--input', '--pr-comments', '--redlines',
+    '--title', '--language', '--max-judgments', '--author', '--domain', '--summary', '--now',
     '--edits', '--patch', '--view', '--view-accept', '--draft',
     '--as-of', '--stale-after-days', '--fail-on',
     '--password-fd', '--password-file', '--password-env',
@@ -510,7 +528,7 @@ function parse(argv) {
   ]);
   const booleanFlags = new Set([
     '--allow-create', '--allow-read', '--allow-source', '--allow-lossy', '--allow-same-version',
-    '--allow-compressed-protected',
+    '--allow-compressed-protected', '--confirm-human', '--allow-warnings',
     '--report-only', '--force', '--strict',
     '--auto-lineage', '--in-place',
     '--global', '--no-gitattributes', '--dry-run', '--git-external-diff',
@@ -520,7 +538,7 @@ function parse(argv) {
     '--no-wrap', '--no-checksums', '--list',
     '--password-prompt', '--left-password-prompt', '--right-password-prompt',
   ]);
-  const arrayValued = new Set(['--layer', '--hard-floor']);
+  const arrayValued = new Set(['--layer', '--hard-floor', '--git', '--input', '--pr-comments', '--redlines']);
   const gitExtDiffRequested = command === 'diff' && rest.includes('--git-external-diff');
   const gitExtPositionals = [];
   let file, second;
@@ -577,6 +595,23 @@ function parse(argv) {
     if (file !== undefined) return badArg(null, file, 'unexpected_positional_argument', '`kdna git-setup` takes no positional arguments; use --dir <repo> to target another directory.');
     if (options['--global'] === true && options['--dir'] !== undefined) {
       return conflict(['--global', '--dir'], 'cannot_combine_global_and_dir', 'Pass either `--global` or `--dir <repo>`, not both.');
+    }
+  } else if (command === 'extract-trace') {
+    const hasAnyInput = Boolean(
+      file !== undefined
+      || (Array.isArray(options['--git']) && options['--git'].length > 0)
+      || (Array.isArray(options['--input']) && options['--input'].length > 0)
+      || (Array.isArray(options['--pr-comments']) && options['--pr-comments'].length > 0)
+      || (Array.isArray(options['--redlines']) && options['--redlines'].length > 0),
+    );
+    if (!hasAnyInput) {
+      return badArg('--input', undefined, 'missing_required_input', '`kdna extract-trace` requires at least one trace input (`--git <repo>`, `--input <path|->`, `--pr-comments <path>`, `--redlines <path>`, or a positional file).');
+    }
+    if (options['--output'] !== undefined && options['--out'] !== undefined) {
+      return conflict(['--output', '--out'], 'cannot_combine_output_and_out', 'Pass either `--output <path>` or `--out <path>`, not both.');
+    }
+    if (options['--language'] !== undefined && options['--lang'] !== undefined) {
+      return conflict(['--language', '--lang'], 'cannot_combine_language_and_lang', 'Pass either `--language <tag>` or `--lang <tag>`, not both.');
     }
   } else if (command === 'resolve') {
     if (file !== undefined) return badArg(null, file, 'unexpected_positional_argument', '`kdna resolve` takes `--layer <role>:<path.kdna>` or `--lock <kdna.lock>` flags, not positional file arguments.');
@@ -643,6 +678,12 @@ function parse(argv) {
     : command === 'test' ? ['--suite', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'resolve' ? ['--layer', '--lock', '--strict', '--hard-floor', '--judgment-id', '--allow-read', '--report-only', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'git-setup' ? ['--dir', '--global', '--no-gitattributes', '--dry-run', '--format', '--no-wrap', '--json']
+    : command === 'extract-trace' ? [
+      '--git', '--max-commits', '--since', '--input', '--pr-comments', '--redlines',
+      '--asset-id', '--title', '--language', '--lang', '--max-judgments', '--author',
+      '--domain', '--version', '--summary', '--now', '--format', '--output', '--out',
+      '--allow-create', '--confirm-human', '--allow-warnings', '--no-wrap', '--json',
+    ]
     : command === 'protect' ? ['--output', '--format', '--no-wrap', '--json', ...sharedPw]
     : command === 'unprotect' ? ['--output', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'diff' ? ['--git-external-diff', '--format', '--verbose', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
@@ -717,7 +758,11 @@ function parse(argv) {
   if (command === 'inspect' && options['--metadata'] === true && sharedPwCount > 0) {
     return conflict(['--metadata', ...sharedPw.filter(k => options[k] !== undefined)], 'metadata_conflicts_with_password', '`--metadata` reads only the unencrypted outer manifest and takes no password source.');
   }
-  const allowedFormats = command === 'review' ? ['markdown', 'human', 'json'] : ['json', 'human'];
+  const allowedFormats = command === 'review'
+    ? ['markdown', 'human', 'json']
+    : command === 'extract-trace'
+      ? ['json', 'human', 'kdna', 'agents-md', 'okf']
+      : ['json', 'human'];
   if (options['--format'] !== undefined && !allowedFormats.includes(options['--format'])) {
     return badArg('--format', options['--format'], 'invalid_format', `Allowed --format values for \`kdna ${command}\`: ${allowedFormats.join(', ')}.`);
   }
@@ -787,6 +832,50 @@ function parse(argv) {
     }
     if (options['--index-url'] !== undefined && !isValidPathString(options['--index-url'])) {
       return badArg('--index-url', options['--index-url'], 'invalid_index_url', '--index-url must be a non-empty URL or file path without null bytes.');
+    }
+  }
+  if (command === 'extract-trace') {
+    for (const arrFlag of ['--git', '--input', '--pr-comments', '--redlines']) {
+      for (const val of (options[arrFlag] ?? [])) {
+        if (!isValidPathString(val)) {
+          return badArg(arrFlag, val, 'invalid_file_path', `${arrFlag} must be a non-empty path without null bytes.`);
+        }
+        if (arrFlag === '--git' && val === '-') {
+          return badArg(arrFlag, val, 'invalid_git_repo_path', '`--git` requires a local directory path, not `-`.');
+        }
+      }
+    }
+    const stdinCount = [
+      ...(file === '-' ? ['-'] : []),
+      ...(options['--input'] ?? []).filter(v => v === '-'),
+      ...(options['--pr-comments'] ?? []).filter(v => v === '-'),
+      ...(options['--redlines'] ?? []).filter(v => v === '-'),
+    ].length;
+    if (stdinCount > 1) {
+      return conflict(['-'], 'multiple_stdin_inputs', 'Standard input (`-`) may be specified at most once across trace input flags.');
+    }
+    if (options['--max-commits'] !== undefined) {
+      const n = Number(options['--max-commits']);
+      if (!/^[1-9][0-9]*$/.test(options['--max-commits']) || !Number.isSafeInteger(n) || n > 80) {
+        return badArg('--max-commits', options['--max-commits'], 'invalid_max_commits', '--max-commits must be an integer from 1 through 80.');
+      }
+    }
+    if (options['--max-judgments'] !== undefined) {
+      const n = Number(options['--max-judgments']);
+      if (!/^[1-9][0-9]*$/.test(options['--max-judgments']) || !Number.isSafeInteger(n) || n > 500) {
+        return badArg('--max-judgments', options['--max-judgments'], 'invalid_max_judgments', '--max-judgments must be an integer from 1 through 500.');
+      }
+    }
+    if (options['--since'] !== undefined && (options['--since'].trim() === '' || options['--since'].trim().startsWith('-'))) {
+      return badArg('--since', options['--since'], 'invalid_since', '--since must be a non-empty Git ref or date expression without a leading "-".');
+    }
+    const effOut = options['--output'] ?? options['--out'];
+    const effFmt = options['--format'] ?? 'json';
+    if (effFmt === 'kdna' && (!effOut || !effOut.endsWith('.kdna'))) {
+      return badArg('--output', effOut, 'invalid_output_extension', '`kdna extract-trace --format kdna` requires `--output <path.kdna>` (or `--out <path.kdna>`) ending in ".kdna".');
+    }
+    if (options['--version'] !== undefined && !parseStrictSemver(options['--version'])) {
+      return badArg('--version', options['--version'], 'invalid_semver', '--version must be a valid SemVer string (e.g. 0.1.0).');
     }
   }
   if (command === 'test') {
@@ -1344,6 +1433,354 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     else await emit(pullRes);
     return pullRes.status === 'pulled' ? 0 : 1;
   }
+  if (command === 'extract-trace') {
+    const {
+      SCHEMA_VERSION: EXTRACT_SCHEMA,
+      CODE_TRACE_CHECK_FAILED,
+      crystallizeTracesToDraft,
+      ingestStructuredInputContent,
+      renderAgentsMd,
+      renderOkfMarkdown,
+      renderExtractTraceHuman,
+    } = getExtractTrace();
+    const effFormat = options['--format'] ?? 'json';
+    const effOutput = options['--output'] ?? options['--out'];
+    const isHumanFmt = effFormat === 'human';
+    const TRACE_INPUT_LIMIT = 20 * 1024 * 1024;
+
+    const readUtf8Source = async (srcPath, flagName) => {
+      if (srcPath === '-') {
+        const chunks = [];
+        let total = 0;
+        try {
+          for await (const part of rawStdin) {
+            assertActive();
+            const buf = Buffer.isBuffer(part) ? part : Buffer.from(part);
+            total += buf.length;
+            if (total > TRACE_INPUT_LIMIT) {
+              return { error: unavailable('KDNA_TRACE_INPUT_INVALID', { flag: flagName, reason: 'stdin_over_limit', limit_bytes: TRACE_INPUT_LIMIT }, { human: isHumanFmt, commandName: 'extract-trace', noWrap }) };
+            }
+            chunks.push(buf);
+          }
+          return { text: Buffer.concat(chunks, total).toString('utf8'), hint: 'stdin' };
+        } catch {
+          assertActive();
+          return { error: unavailable('KDNA_TRACE_INPUT_INVALID', { flag: flagName, reason: 'stdin_unreadable' }, { human: isHumanFmt, commandName: 'extract-trace', noWrap }) };
+        }
+      }
+      let bytes;
+      try {
+        bytes = await readBoundedFile(srcPath, TRACE_INPUT_LIMIT, 'KDNA_TRACE_INPUT_INVALID', assertActive);
+      } catch {
+        assertActive();
+        return { error: unavailable('KDNA_TRACE_INPUT_INVALID', { flag: flagName, value: srcPath, reason: 'unreadable_or_symlink_or_over_limit' }, { human: isHumanFmt, commandName: 'extract-trace', noWrap }) };
+      }
+      assertActive();
+      return { text: bytes.toString('utf8'), hint: srcPath };
+    };
+
+    const req = {
+      repo_paths: [],
+      traces: [],
+      extra_traces: [],
+      pr_review_comments: [],
+      document_redlines: [],
+      postmortems: [],
+      feedback_traces: [],
+      explicit_open_questions: [],
+      explicit_premises: [],
+    };
+    const preRejectedNonText = [];
+
+    const mergeRequestObject = (obj) => {
+      if (Array.isArray(obj.repo_paths)) req.repo_paths.push(...obj.repo_paths);
+      if (Array.isArray(obj.traces)) req.traces.push(...obj.traces);
+      if (Array.isArray(obj.extra_traces)) req.extra_traces.push(...obj.extra_traces);
+      if (Array.isArray(obj.feedback_traces)) req.feedback_traces.push(...obj.feedback_traces);
+      if (Array.isArray(obj.explicit_open_questions)) req.explicit_open_questions.push(...obj.explicit_open_questions);
+      if (Array.isArray(obj.open_questions)) req.explicit_open_questions.push(...obj.open_questions);
+      if (Array.isArray(obj.explicit_premises)) req.explicit_premises.push(...obj.explicit_premises);
+      if (Array.isArray(obj.premises)) req.explicit_premises.push(...obj.premises);
+      if (typeof obj.pr_review_comments === 'string') req.pr_review_comments.push({ body: obj.pr_review_comments });
+      else if (Array.isArray(obj.pr_review_comments)) req.pr_review_comments.push(...obj.pr_review_comments);
+      if (typeof obj.document_redlines === 'string') req.document_redlines_text = (req.document_redlines_text ? req.document_redlines_text + '\n---\n' : '') + obj.document_redlines;
+      else if (Array.isArray(obj.document_redlines)) req.document_redlines.push(...obj.document_redlines);
+      if (typeof obj.postmortems === 'string') req.postmortems.push({ id: `pm-req-${req.postmortems.length + 1}`, summary: obj.postmortems });
+      else if (Array.isArray(obj.postmortems)) req.postmortems.push(...obj.postmortems);
+      for (const k of ['asset_id', 'title', 'summary', 'scope', 'domain', 'language', 'lang', 'version', 'author', 'author_name', 'max_commits', 'max_commits_per_repo', 'max_judgments', 'max_exemplars_per_judgment', 'since', 'now', 'include_adrs']) {
+        if (obj[k] !== undefined && obj[k] !== null && req[k] === undefined) req[k] = obj[k];
+      }
+    };
+
+    const inputPaths = [...(file !== undefined ? [file] : []), ...(options['--input'] ?? [])];
+    for (const inp of inputPaths) {
+      const loaded = await readUtf8Source(inp, '--input');
+      if (loaded.error) return loaded.error;
+      const parsedInp = ingestStructuredInputContent(loaded.text, { sourceHint: loaded.hint, defaultRecordedAt: options['--now'] ?? req.now ?? null });
+      if (parsedInp.request) mergeRequestObject(parsedInp.request);
+      if (Array.isArray(parsedInp.extra_traces)) req.extra_traces.push(...parsedInp.extra_traces);
+      if (Array.isArray(parsedInp.traces)) req.traces.push(...parsedInp.traces);
+      if (Array.isArray(parsedInp.open_questions)) req.explicit_open_questions.push(...parsedInp.open_questions);
+      if (Array.isArray(parsedInp.rejected_non_text)) preRejectedNonText.push(...parsedInp.rejected_non_text);
+    }
+
+    let prTextBlocks = [];
+    for (const prPath of (options['--pr-comments'] ?? [])) {
+      const loaded = await readUtf8Source(prPath, '--pr-comments');
+      if (loaded.error) return loaded.error;
+      const trimmed = loaded.text.trim();
+      let parsedJson = null;
+      if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+        try { parsedJson = JSON.parse(trimmed); } catch { parsedJson = null; }
+      }
+      if (Array.isArray(parsedJson)) req.pr_review_comments.push(...parsedJson);
+      else if (parsedJson && typeof parsedJson === 'object') req.pr_review_comments.push(parsedJson);
+      else if (trimmed) prTextBlocks.push(trimmed);
+    }
+
+    for (const rlPath of (options['--redlines'] ?? [])) {
+      const loaded = await readUtf8Source(rlPath, '--redlines');
+      if (loaded.error) return loaded.error;
+      const trimmed = loaded.text.trim();
+      let parsedJson = null;
+      if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+        try { parsedJson = JSON.parse(trimmed); } catch { parsedJson = null; }
+      }
+      if (Array.isArray(parsedJson)) req.document_redlines.push(...parsedJson);
+      else if (parsedJson && typeof parsedJson === 'object') req.document_redlines.push(parsedJson);
+      else if (trimmed) req.document_redlines_text = (req.document_redlines_text ? req.document_redlines_text + '\n---\n' : '') + trimmed;
+    }
+
+    if (Array.isArray(options['--git'])) req.repo_paths.push(...options['--git']);
+    if (options['--max-commits'] !== undefined) req.max_commits = Number(options['--max-commits']);
+    if (options['--since'] !== undefined) req.since = options['--since'];
+    if (options['--asset-id'] !== undefined) req.asset_id = options['--asset-id'];
+    if (options['--title'] !== undefined) req.title = options['--title'];
+    if (options['--language'] !== undefined) req.language = options['--language'];
+    if (options['--lang'] !== undefined) req.language = options['--lang'];
+    if (options['--max-judgments'] !== undefined) req.max_judgments = Number(options['--max-judgments']);
+    if (options['--author'] !== undefined) req.author_name = options['--author'];
+    if (options['--domain'] !== undefined) req.domain = options['--domain'];
+    if (options['--version'] !== undefined) req.version = options['--version'];
+    if (options['--summary'] !== undefined) req.summary = options['--summary'];
+    if (options['--now'] !== undefined) req.now = options['--now'];
+
+    // Parse any plain-text PR comment or document redline files before main crystallization
+    if (prTextBlocks.length > 0) {
+      const { parsePrReviewComments } = getExtractTrace();
+      for (const blk of prTextBlocks) {
+        const parsedPr = parsePrReviewComments(blk, { defaultRecordedAt: req.now ?? null });
+        req.traces.push(...parsedPr.traces);
+        req.explicit_open_questions.push(...parsedPr.open_questions);
+        preRejectedNonText.push(...parsedPr.rejected_non_text);
+      }
+    }
+    if (req.document_redlines_text) {
+      const { parseDocumentRedlines } = getExtractTrace();
+      const parsedRl = parseDocumentRedlines(req.document_redlines_text, { defaultRecordedAt: req.now ?? null });
+      req.traces.push(...parsedRl.traces);
+      preRejectedNonText.push(...parsedRl.rejected_non_text);
+      delete req.document_redlines_text;
+    }
+
+    const packet = crystallizeTracesToDraft({
+      ...req,
+      pr_review_comments: req.pr_review_comments.length ? req.pr_review_comments : null,
+      document_redlines: req.document_redlines.length ? req.document_redlines : null,
+      postmortems: req.postmortems.length ? req.postmortems : null,
+      feedback_traces: req.feedback_traces.length ? req.feedback_traces : null,
+    });
+    if (preRejectedNonText.length > 0) {
+      packet.rejected_non_text = [...preRejectedNonText, ...(packet.rejected_non_text ?? [])];
+      if (packet.ingestion) {
+        packet.ingestion.rejected_non_text_count = packet.rejected_non_text.length;
+      }
+      if (packet.summary) {
+        packet.summary.rejected_non_text_traces = packet.rejected_non_text.length;
+        packet.summary.total_traces = (packet.summary.accepted_traces ?? 0) + packet.rejected_non_text.length;
+      }
+    }
+
+    if (!packet.ok) {
+      if (isHumanFmt) await write(renderExtractTraceHuman(packet));
+      else await emit(packet);
+      return 1;
+    }
+
+    if (effFormat === 'kdna') {
+      if (options['--allow-create'] !== true && options['--confirm-human'] !== true) {
+        await emit({
+          status: 'rejected',
+          ok: false,
+          schema: EXTRACT_SCHEMA,
+          format: 'kdna',
+          code: 'KDNA_CREATE_PERMISSION_REQUIRED',
+          sovereignty: 'human_only',
+          auto_apply_allowed: false,
+          auto_sign_allowed: false,
+          action_authorized: false,
+          creation_accepted: false,
+          hint: 'Review the extracted draft and pass --allow-create or --confirm-human to compile a pure 0.6.0 .kdna container.',
+        });
+        return 1;
+      }
+      const tc = packet.trace_check;
+      if (tc.error_count > 0 || (tc.warning_count > 0 && options['--allow-warnings'] !== true)) {
+        await emit({
+          status: 'rejected',
+          ok: false,
+          schema: EXTRACT_SCHEMA,
+          format: 'kdna',
+          code: CODE_TRACE_CHECK_FAILED,
+          sovereignty: 'human_only',
+          auto_apply_allowed: false,
+          auto_sign_allowed: false,
+          action_authorized: false,
+          creation_accepted: false,
+          trace_check: tc,
+          summary: packet.summary,
+          hint: tc.error_count > 0
+            ? 'Resolve every trace-check error before emitting a .kdna container.'
+            : 'Resolve trace-check warnings or pass --allow-warnings to proceed.',
+        });
+        return 1;
+      }
+      const checkedDraft = validateInput(packet.draft);
+      if (checkedDraft.status !== 'valid') {
+        await emit({
+          status: 'rejected',
+          ok: false,
+          schema: EXTRACT_SCHEMA,
+          format: 'kdna',
+          code: 'KDNA_DRAFT_INVALID',
+          diagnostics: checkedDraft.diagnostics,
+          sovereignty: 'human_only',
+          auto_apply_allowed: false,
+          action_authorized: false,
+          creation_accepted: false,
+        });
+        return 1;
+      }
+      let compiledInput;
+      try { compiledInput = compileDraft(packet.draft); }
+      catch (err) {
+        await emit({
+          status: 'rejected',
+          ok: false,
+          schema: EXTRACT_SCHEMA,
+          format: 'kdna',
+          code: 'KDNA_DRAFT_INVALID',
+          diagnostics: err?.diagnostics ?? [],
+          sovereignty: 'human_only',
+          auto_apply_allowed: false,
+          action_authorized: false,
+          creation_accepted: false,
+        });
+        return 1;
+      }
+      const { admitNativeCreationRequest, createNativeCreationAuthority, createSectionAssetNode } = getCreationNode();
+      const createReq = admitNativeCreationRequest({ request_id: 'cli:' + randomUUID(), tuple: binding.tuple, operation: 'create_public_asset', timeout_ms: 60000 });
+      if (createReq.status !== 'admitted_request') { await emit(createReq); return 1; }
+      let produced = await createSectionAssetNode(compiledInput, createReq.request, createNativeCreationAuthority(() => true));
+      assertActive();
+      if (produced.status !== 'produced') {
+        await emit({ ...produced, ok: false, schema: EXTRACT_SCHEMA, format: 'kdna', action_authorized: false, creation_accepted: false });
+        return 1;
+      }
+      const refreshed = await refreshContainerChecksums(produced.bytes, assertActive);
+      assertActive();
+      if (refreshed.status !== 'produced') {
+        await emit({ status: 'rejected', ok: false, schema: EXTRACT_SCHEMA, format: 'kdna', code: 'KDNA_SOURCE_CHECKSUMS_REFRESH_FAILED', stage: refreshed.stage, action_authorized: false, creation_accepted: false });
+        return 1;
+      }
+      produced = { ...produced, bytes: refreshed.bytes };
+      // Self-validate produced container bytes with Core BEFORE saving to disk
+      const { admitSectionRequest, inspectWholeSectionSnapshot } = getSectionsNode();
+      const { createNativeSectionByteReadAuthority, admitSectionBytesNode } = getSectionsBytesNode();
+      const valReq = admitSectionRequest({ request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: 100000000, mode: 'whole_asset', selection: null, handle: null });
+      const valAdm = await admitSectionBytesNode(produced.bytes, valReq, createNativeSectionByteReadAuthority(() => { assertActive(); return true; }));
+      assertActive();
+      if (valAdm.status !== 'accepted') {
+        await emit({ status: 'rejected', ok: false, schema: EXTRACT_SCHEMA, format: 'kdna', code: 'READ_CORE_INVALID', validation: valAdm, action_authorized: false, creation_accepted: false });
+        return 1;
+      }
+      const valView = inspectWholeSectionSnapshot(valAdm.snapshot);
+      const sysWarnings = valView?.ir ? systemWarnings(valView.ir) : { status: 'clean', warning_count: 0, warnings: [] };
+      let saved;
+      try { saved = await saveNewAsset(effOutput, produced.bytes, assertActive); }
+      catch (error) {
+        await emit({ status: 'save_failed', ok: false, schema: EXTRACT_SCHEMA, format: 'kdna', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false });
+        return 1;
+      }
+      await emit({
+        status: 'saved',
+        ok: true,
+        schema: EXTRACT_SCHEMA,
+        format: 'kdna',
+        sovereignty: 'human_only',
+        auto_apply_allowed: false,
+        auto_sign_allowed: false,
+        action_authorized: false,
+        creation_accepted: false,
+        output: { file: effOutput, bytes: produced.bytes.length, sha256: createHash('sha256').update(produced.bytes).digest('hex'), cleanup: saved.cleanup },
+        validation: { status: 'accepted', system_warnings: sysWarnings },
+        trace_check: tc,
+        authoring_notes: packet.authoring_notes,
+        triage: packet.triage,
+        summary: packet.summary,
+      });
+      return 0;
+    }
+
+    if (effFormat === 'agents-md' || effFormat === 'okf' || effFormat === 'human') {
+      const rendered = effFormat === 'agents-md'
+        ? renderAgentsMd(packet)
+        : effFormat === 'okf'
+          ? renderOkfMarkdown(packet)
+          : renderExtractTraceHuman(packet);
+      if (effOutput) {
+        const bytes = Buffer.from(rendered, 'utf8');
+        let saved;
+        try { saved = await saveNewAsset(effOutput, bytes, assertActive); }
+        catch (error) {
+          await emit({ status: 'save_failed', ok: false, schema: EXTRACT_SCHEMA, format: effFormat, code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false });
+          return 1;
+        }
+        await emit({
+          status: 'saved',
+          ok: true,
+          schema: EXTRACT_SCHEMA,
+          format: effFormat,
+          sovereignty: 'human_only',
+          auto_apply_allowed: false,
+          action_authorized: false,
+          output: { file: effOutput, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), cleanup: saved.cleanup },
+          summary: packet.summary,
+        });
+        return 0;
+      }
+      await write(rendered);
+      return 0;
+    }
+
+    // Default `json` format
+    if (effOutput) {
+      const bytes = Buffer.from(JSON.stringify(packet, null, 2) + '\n', 'utf8');
+      let saved;
+      try { saved = await saveNewAsset(effOutput, bytes, assertActive); }
+      catch (error) {
+        await emit({ status: 'save_failed', ok: false, schema: EXTRACT_SCHEMA, format: 'json', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false });
+        return 1;
+      }
+      await emit({
+        ...packet,
+        output: { file: effOutput, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), cleanup: saved.cleanup },
+      });
+      return 0;
+    }
+    await emit(packet);
+    return 0;
+  }
   if (command === 'git-setup') {
     const gitHuman = options['--format'] === 'human';
     const emitGitSetup = async obj => (
@@ -1509,7 +1946,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   const {
     protectAsset, unprotectAsset, openProtectedSource, packProtectedSource,
     inspectProtectedSourcePackCompatibility,
-    admitProtectedWithPassword, readProtected, isProtectedBytes, readUnencryptedManifestSummary,
+    admitProtectedWithPassword, readProtected, inspectProtectionProbe, isProtectedBytes, readUnencryptedManifestSummary,
     readPasswordSource, readPasswordPrompt,
   } = getProtect();
   // A password comes from an env var, hidden TTY prompt, inherited descriptor,
@@ -1582,18 +2019,6 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     catch { assertActive(); return unavailable('KDNA_ASSET_INPUT_INVALID'); }
     assertActive();
     if (isProtectedBytes(bytes)) {
-      const classified = classifySourceContainer(bytes);
-      if (command === 'source-pack' && classified.kind === 'signed') {
-        await emit({
-          status: 'rejected',
-          code: 'KDNA_SOURCE_SIGNED_CHECKSUMS_REFUSED',
-          reason: 'the original container is signed; its checksums.json is covered by the signature and cannot be regenerated',
-          next: 'revise from the public authored input with `kdna create`, then re-sign the new asset through your signing authority',
-          action_authorized: false,
-          creation_accepted: false,
-        });
-        return 1;
-      }
       if (command === 'source-pack') {
         const packCompat = inspectProtectedSourcePackCompatibility(bytes);
         if (!packCompat.ok) {
@@ -1603,6 +2028,18 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             reason: packCompat.reason,
             protection_envelope: packCompat.protection_envelope,
             next: packCompat.next,
+            action_authorized: false,
+            creation_accepted: false,
+          });
+          return 1;
+        }
+        const classified = classifySourceContainer(bytes);
+        if (classified.kind === 'signed') {
+          await emit({
+            status: 'rejected',
+            code: 'KDNA_SOURCE_SIGNED_CHECKSUMS_REFUSED',
+            reason: 'the original container is signed; its checksums.json is covered by the signature and cannot be regenerated',
+            next: 'revise from the public authored input with `kdna create`, then re-sign the new asset through your signing authority',
             action_authorized: false,
             creation_accepted: false,
           });
@@ -2417,7 +2854,8 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     try { bytes = await readAssetBytes(target, assertActive); }
     catch { assertActive(); return { status: 'rejected', code: 'KDNA_ASSET_INPUT_INVALID', action_authorized: false }; }
     assertActive();
-    if (isProtectedBytes(bytes)) {
+    const protectionProbe = inspectProtectionProbe(bytes);
+    if (protectionProbe.protected && protectionProbe.reason !== 'corrupt_manifest' && protectionProbe.reason !== 'unreadable_manifest') {
       let password;
       try { password = await passwordBytes(side); } catch (error) { return passwordRefusal(error); }
       if (!password) return buildPasswordRequiredRefusal(bytes);

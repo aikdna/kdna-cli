@@ -948,7 +948,7 @@ function jaccard(a, b) {
   return inter / (a.size + b.size - inter);
 }
 
-const NEGATED_ALLOW_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|not|forbid|prohibit|ban)\s+(?:to\s+)?(?:allow|permit|enable|skip|bypass|waive|accept|upload|send|transmit|auto[- ]?approve|auto[- ]?deploy)\b|(?:禁止|严禁|不得|不允许|不可|不准)(?:允许|放行|跳过|绕过|免除|直接|自动)/giu;
+const NEGATED_ALLOW_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|not|forbid|prohibit|ban)\s+(?:to\s+)?(?:allow|permit|enable|skip|bypass|waive|accept|upload|send|transmit|auto[- ]?approve|auto[- ]?deploy)\b|\b(?:no|zero|without|never|not|forbid|prohibit|ban|avoid|eliminate|remove)\s+(?:(?:log(?:ging)?|print(?:ing)?|stor(?:e|ing)|send(?:ing)?|writ(?:e|ing)|expos(?:e|ing))\s+)?(?:unencrypted|plaintext|unredacted|raw\s+pii|fail[- ]open)\b|(?:禁止|严禁|不得|不允许|不可|不准)(?:允许|放行|跳过|绕过|免除|直接|自动|明文|未脱敏|未加密)|(?:零|无|杜绝|避免)(?:明文|未脱敏|未加密)/giu;
 const NEGATED_PROTECT_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|avoid|stop|skip|bypass|waive|disable|no\s+need\s+to)\s+(?:to\s+)?(?:encrypt(?:ing|ed|ion)?|redact(?:ing|ed|ion)?|anonymiz(?:e|ing|ed|ation)|mask(?:ing|ed)?|sanitiz(?:e|ing|ed)|verify(?:ing)?|validat(?:e|ing|ion)|review(?:ing|s|ers?)?|canary(?:\s+approval)?|audit(?:ing)?|hash(?:ing)?|sign(?:ing)?|enforc(?:e|ing))\b|(?:无需|不用|不必|不要|不|避免|取消|跳过|绕过|免除|关闭)(?:加密|脱敏|审核|复核|审批|校验|验证|签名|审计)/giu;
 const PROHIBIT_RE = /\b(?:never|forbid|forbidden|prohibit|prohibited|ban|banned|disallow|disallowed|block|blocked|deny|denied|reject|rejected|refuse|refused|must\s+not|shall\s+not|cannot|can't|do\s+not|don't|halt|stop|fail[- ]closed|require[sd]?|mandatory|strictly|redact(?:ed|ion)?|encrypt(?:ed|ion)?|offline[- ]only|local[- ]only)\b|(?:禁止|严禁|不得|不允许|不可|不准|必须|强制|拒绝|阻断|停用|关闭|不可跳过|零容忍|脱敏|加密|仅限本地)/giu;
 const ALLOW_RE = /\b(?:allow|allowed|permit|permitted|skip|skipped|bypass|bypassed|waive|waived|relax|relaxed|auto[- ]?approve|auto[- ]?deploy|always\s+allow|ignore|override|unrestricted|plaintext|unredacted|unencrypted|fail[- ]open)\b|(?:允许|放行|跳过|绕过|免除|放宽|自动通过|直接发送|无需|不经|忽略|豁免|明文|未加密|未脱敏)/giu;
@@ -998,6 +998,8 @@ function hasOpposingConceptPair(stmtA, stmtB) {
 
 const PLACEHOLDER_TEXT_RE = /^(?:todo\b.*|tbd\b.*|n\/?a|none|placeholder|fixme\b.*|xxx+|\.+|-+|待补充.*|待定.*|暂无.*|略)$/iu;
 const EXPLICIT_BRAKE_SIGNAL_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|forbid|forbidden|prohibit|prohibited|ban|banned|reject|rejected|refuse|refused|block|blocked|deny|denied|stop|halt|avoid|unless|except|instead\s+of|rather\s+than)\b|(?:绝不|不要|不得|不允许|不可|不准|禁止|严禁|拒绝|阻断|停用|停止|避免|除非|除了|宁可|而不是)/iu;
+const BEFORE_LABEL_RE = /^(?:rejected\s+before|改前（退回写法）|改前|before)\s*[:：]\s*/iu;
+const AFTER_LABEL_RE = /^(?:accepted\s+after|改后（采用写法）|改后|after)\s*[:：]\s*/iu;
 const LOCAL_NEGATION_WINDOW_RE = /(?:\b(?:never|do\s+not|don't|must\s+not|avoid|forbid|prohibit|ban|without|not|remove|drop|strip|omit)\b|(?:禁止|严禁|不要|不得|不可|避免|去掉|移除|删除|杜绝|不写|不用|不加))\s*$/iu;
 const QUOTED_LITERAL_RE = /(?:"([^"\n]{3,80})"|'([^'\n]{3,80})'|`([^`\n]{3,80})`|「([^」\n]{2,80})」|『([^』\n]{2,80})』)/gu;
 const UNRESOLVED_MARKER_RE = /(?:^|[\s([（【])(?:\[(?:open[\s_-]*question|unresolved|undecided|tbd|todo)\b[^\]]*\]|【(?:开放问题|未决问题|开放待定|待定|待确认|待补充)[^】]*】)|(?:^|\n)\s*(?:open[\s_-]*question|unresolved|undecided|tbd|todo|开放问题|未决问题|开放待定|待定|待确认|待补充)\s*[:：\-]/iu;
@@ -1287,7 +1289,8 @@ function extractNativeCraftNotesForTrace(input, isDraft) {
 }
 
 function detectExemplarProseContradiction(endorsedText, parent) {
-  const accepted = String(typeof endorsedText === 'string' ? endorsedText : (endorsedText?.accepted_after ?? '')).trim();
+  const rawAccepted = String(typeof endorsedText === 'string' ? endorsedText : (endorsedText?.accepted_after ?? endorsedText?.result ?? '')).trim();
+  const accepted = rawAccepted.replace(AFTER_LABEL_RE, '').trim();
   if (!accepted || !parent) return null;
   const acceptedStance = classifyStance(accepted);
   const acceptedTokens = extractTopicTokens(accepted);
@@ -1327,7 +1330,7 @@ function detectExemplarProseContradiction(endorsedText, parent) {
         accepted_polarity: acceptedStance.polarity,
       };
     }
-    if (bStance.polarity === 'prohibit' || b.effect === 'exclude') {
+    if (bStance.polarity === 'prohibit' || b.effect === 'exclude' || EXPLICIT_BRAKE_SIGNAL_RE.test(bText)) {
       for (const lit of extractQuotedLiterals(bText)) {
         if (containsUnnegatedLiteral(accepted, lit)) {
           return { reason: 'parent_boundary_forbidden_literal' };
@@ -1346,7 +1349,7 @@ function detectExemplarProseContradiction(endorsedText, parent) {
     const mStance = classifyStance(mText);
     const mTokens = extractTopicTokens(mText);
     const shared = intersectSets(mTokens, acceptedTokens);
-    if (mStance.polarity === 'prohibit') {
+    if (mStance.polarity === 'prohibit' || EXPLICIT_BRAKE_SIGNAL_RE.test(mText)) {
       // Prohibitive misuse wording ("Never ...", "Do not ..."): opposing polarity or concept pair contradicts it.
       if (hasOpposingConceptPair(mText, accepted) || (acceptedStance.polarity === 'allow' && shared.length >= 1)) {
         return {
@@ -1372,10 +1375,75 @@ function detectExemplarProseContradiction(endorsedText, parent) {
   return null;
 }
 
-function runTraceCheck(input, _options = {}) {
+function runTraceCheck(input, options = {}) {
   const isDraft = isObj(input) && input.format === DRAFT_FORMAT;
   const errors = [];
   const warnings = [];
+
+  if (options?.checkPure060 === true && isObj(input)) {
+    const assetExts = isDraft
+      ? (Array.isArray(input.asset?.extensions) ? input.asset.extensions : [])
+      : (Array.isArray((input.payload ?? input)?.extensions) ? (input.payload ?? input).extensions : []);
+    assetExts.forEach((ext, idx) => {
+      if (!isObj(ext)) return;
+      if (ext.critical === true) {
+        errors.push({
+          code: 'KDNA_LINT_FORBIDDEN_EXTENSION',
+          severity: 'error',
+          field: `extensions[${idx}].critical`,
+          message: 'critical: true extensions are forbidden in pure 0.6.0 trace-crystallized assets.',
+        });
+      }
+      if (typeof ext.id === 'string' && ext.id.trim().startsWith('ext:kdna-exp-')) {
+        errors.push({
+          code: 'KDNA_LINT_FORBIDDEN_EXTENSION',
+          severity: 'error',
+          field: `extensions[${idx}].id`,
+          message: `Experimental extension "${ext.id.trim()}" is forbidden in pure 0.6.0 trace-crystallized output.`,
+        });
+      }
+    });
+    const rawJsCheck = isDraft
+      ? (Array.isArray(input.judgments) ? input.judgments : [])
+      : extractJudgmentsFromIrOrPayload(resolveIrOrPayload(input));
+    rawJsCheck.forEach((j, idx) => {
+      if (isObj(j) && Array.isArray(j.extensions) && j.extensions.length > 0) {
+        errors.push({
+          code: 'KDNA_LINT_FORBIDDEN_EXTENSION',
+          severity: 'error',
+          field: `judgments[${idx}].extensions`,
+          message: 'Judgment-level extensions are forbidden in trace-crystallized 0.6.0 drafts.',
+        });
+      }
+    });
+    const oqIds = new Set(
+      (Array.isArray(options.openQuestionIds) ? options.openQuestionIds : [])
+        .map(x => String(x || '').trim())
+        .filter(Boolean),
+    );
+    const rawRels = isDraft
+      ? (Array.isArray(input.relationships) ? input.relationships : [])
+      : (Array.isArray((input.payload ?? input)?.relationships) ? (input.payload ?? input).relationships : []);
+    rawRels.forEach((rel, rIdx) => {
+      if (!isObj(rel)) return;
+      const refs = [
+        rel.from,
+        rel.to,
+        ...(Array.isArray(rel.participants) ? rel.participants.map(p => (isObj(p) ? p.judgment_ref : null)) : []),
+      ];
+      for (const ref of refs) {
+        if (typeof ref === 'string' && (oqIds.has(ref) || ref.startsWith('oq:'))) {
+          errors.push({
+            code: 'KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP',
+            severity: 'error',
+            field: `relationships[${rIdx}]`,
+            item_id: ref,
+            message: `Unresolved open question "${ref}" must never appear inside relationships[].`,
+          });
+        }
+      }
+    });
+  }
 
   const rawJudgments = isDraft
     ? (Array.isArray(input.judgments) ? input.judgments : [])
@@ -1456,17 +1524,17 @@ function runTraceCheck(input, _options = {}) {
       }
     } else {
       // Standard native 0.6.0 example without explicit Before:/After: labels
-      const normInput = normalizeForPairCompare(ex.input);
-      const normResult = normalizeForPairCompare(ex.result);
-      const normApp = normalizeForPairCompare(ex.application);
+      const strippedInput = ex.input.replace(BEFORE_LABEL_RE, '').trim();
+      const strippedResult = ex.result.replace(AFTER_LABEL_RE, '').trim();
+      const normInput = normalizeForPairCompare(strippedInput);
+      const normResult = normalizeForPairCompare(strippedResult);
+      const hasInput = ex.input !== '';
       const inputEqualsResult = Boolean(normInput && normResult && normInput === normResult);
-      const emptyOrPlaceholder = !normApp
-        || !normResult
-        || PLACEHOLDER_TEXT_RE.test(ex.application)
-        || PLACEHOLDER_TEXT_RE.test(ex.result)
-        || meaningfulCharCount(normApp) < 3
+      const invalidInput = hasInput && (!normInput || PLACEHOLDER_TEXT_RE.test(strippedInput) || meaningfulCharCount(normInput) < 3);
+      const emptyOrPlaceholderResult = !normResult
+        || PLACEHOLDER_TEXT_RE.test(strippedResult)
         || meaningfulCharCount(normResult) < 3;
-      isDegenerate = inputEqualsResult || emptyOrPlaceholder;
+      isDegenerate = inputEqualsResult || invalidInput || emptyOrPlaceholderResult;
       if (isDegenerate) {
         errors.push({
           code: 'KDNA_LINT_EXEMPLAR_DEGENERATE_PAIR',
@@ -1478,15 +1546,17 @@ function runTraceCheck(input, _options = {}) {
           message: `Native example "${ex.id}" for judgment "${primaryJid ?? '?'}" has empty, placeholder, or identical input/result after normalization.`,
         });
       }
-      const appChars = meaningfulCharCount(ex.application);
-      if (!isDegenerate && (PLACEHOLDER_TEXT_RE.test(ex.application) || appChars < 12)) {
+      const appText = ex.application.trim();
+      const appChars = meaningfulCharCount(appText);
+      const appPlaceholder = Boolean(appText) && PLACEHOLDER_TEXT_RE.test(appText);
+      if (!appText || appPlaceholder || appChars < 12) {
         errors.push({
           code: 'KDNA_LINT_EXEMPLAR_MISSING_CONTRAST',
           severity: 'error',
           example_id: ex.id,
           judgment_id: primaryJid,
           field: `${ex.field}.application`,
-          reason: PLACEHOLDER_TEXT_RE.test(ex.application) ? 'placeholder_application_note' : 'short_application_note',
+          reason: !appText ? 'empty_contrast_note' : (appPlaceholder ? 'placeholder_contrast_note' : 'short_contrast_note'),
           meaningful_chars: appChars,
           min_meaningful_chars: 12,
           message: `Native example "${ex.id}" application must be a concrete non-placeholder explanation with at least 12 meaningful characters (observed ${appChars}).`,
@@ -1498,10 +1568,16 @@ function runTraceCheck(input, _options = {}) {
       for (const jid of ex.judgment_ids) {
         validExampleCountByJudgment.set(jid, (validExampleCountByJudgment.get(jid) ?? 0) + 1);
       }
-      // Check endorsed/accepted prose against each adopted parent judgment's statement / boundaries / misuse
+      // Check endorsed/accepted prose against each adopted parent judgment's statement / boundaries / misuse.
+      // When explicit Rejected-before/Accepted-after labels are used, `application` is the contrast rationale
+      // (which naturally quotes the rejected anti-pattern it eliminated), mirroring `Why:` in `Before:/After:/Why:`.
+      const strippedResult = ex.result.replace(AFTER_LABEL_RE, '').trim();
+      const hasLabeledContrastFields = BEFORE_LABEL_RE.test(ex.input) || AFTER_LABEL_RE.test(ex.result);
       const endorsedTexts = segs.has_contrast_markers
-        ? [segs.after, ex.result].filter(t => typeof t === 'string' && t.trim() !== '')
-        : [ex.result, ex.application].filter(t => typeof t === 'string' && t.trim() !== '');
+        ? [segs.after, strippedResult].filter(t => typeof t === 'string' && t.trim() !== '')
+        : hasLabeledContrastFields
+          ? [strippedResult].filter(t => typeof t === 'string' && t.trim() !== '')
+          : [strippedResult, ex.application].filter(t => typeof t === 'string' && t.trim() !== '');
       for (const jid of ex.judgment_ids) {
         const parent = judgmentsById.get(jid);
         if (!parent) continue;
@@ -1714,6 +1790,14 @@ module.exports = {
   OPPOSING_CONCEPT_PAIRS,
   classifyStance,
   hasOpposingConceptPair,
+  detectExemplarProseContradiction,
+  normalizeJudgmentForTrace,
+  normalizeForPairCompare,
+  meaningfulCharCount,
+  PLACEHOLDER_TEXT_RE,
+  EXPLICIT_BRAKE_SIGNAL_RE,
+  BEFORE_LABEL_RE,
+  AFTER_LABEL_RE,
   computeAdvisories,
   weightedFocusUnits,
   FOCUS_WEIGHTED_UNIT_LIMIT,
