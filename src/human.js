@@ -429,6 +429,12 @@ const ERROR_CODES = Object.freeze({
     summary: 'Password protection failed while encrypting the container.',
     next: 'Run `kdna validate <file>` on the input asset first; protect accepts valid unprotected 0.6.0 containers.',
   },
+  KDNA_PROTECT_UNSUPPORTED_KEY_SLOT: {
+    category: 'protection',
+    exit_code: 1,
+    summary: '`kdna source-pack` refused to repack a protected container with a multi-slot key envelope, a hardware/device X25519 or non-passphrase key slot (such as `phone:x25519`, `device:x25519`, `recovery`, or `hardware:*`), or an unsupported protection envelope version/profile so existing key slots are never silently dropped.',
+    next: 'Keep the original archive intact; edit the unprotected source or authoring draft and re-protect it with a tool that preserves every required key slot, or use `kdna source-open` for read-only inspection.',
+  },
   KDNA_UNPROTECT_FAILED: {
     category: 'protection',
     exit_code: 1,

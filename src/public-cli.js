@@ -227,9 +227,10 @@ const COMMAND_HELP = {
     'kdna source-pack <asset.kdna> --edits <edits.json> --expected-a <sha256:...> --output <new-asset.kdna> --allow-source',
     '  [--password-env <var> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
     '  Edit transport: {manifest,payload} (from source-open --output or raw source-open JSON); supports public and',
-    '  password-protected 0.6.0 containers; old files are never replaced. Keep manifest.version == payload.asset.asset_version',
-    '  and manifest.judgment_version == payload.asset.judgment_version. On conclusion judgments whose',
-    '  core_expression.statement and result.value.value matched before editing, updating',
+    '  single-slot passphrase-protected 0.6.0 containers (refuses multi-slot key envelopes and hardware/X25519/recovery',
+    '  key slots fail-closed with KDNA_PROTECT_UNSUPPORTED_KEY_SLOT); old files are never replaced. Keep',
+    '  manifest.version == payload.asset.asset_version and manifest.judgment_version == payload.asset.judgment_version.',
+    '  On conclusion judgments whose core_expression.statement and result.value.value matched before editing, updating',
     '  core_expression.statement syncs result.value.value automatically.',
     '  A saved pack reports affected_by_change: the direct downstream (support, qualify, conflict)',
     '  of the judgments this revision changed; complement carries no dependence and is excluded.',
@@ -1507,6 +1508,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   }
   const {
     protectAsset, unprotectAsset, openProtectedSource, packProtectedSource,
+    inspectProtectedSourcePackCompatibility,
     admitProtectedWithPassword, readProtected, isProtectedBytes, readUnencryptedManifestSummary,
     readPasswordSource, readPasswordPrompt,
   } = getProtect();
@@ -1591,6 +1593,21 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           creation_accepted: false,
         });
         return 1;
+      }
+      if (command === 'source-pack') {
+        const packCompat = inspectProtectedSourcePackCompatibility(bytes);
+        if (!packCompat.ok) {
+          await emit({
+            status: 'rejected',
+            code: packCompat.code,
+            reason: packCompat.reason,
+            protection_envelope: packCompat.protection_envelope,
+            next: packCompat.next,
+            action_authorized: false,
+            creation_accepted: false,
+          });
+          return 1;
+        }
       }
       let password;
       try { password = await passwordBytes('shared'); }
