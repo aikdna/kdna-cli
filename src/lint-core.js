@@ -1002,7 +1002,44 @@ const BEFORE_LABEL_RE = /^(?:rejected\s+before|改前（退回写法）|改前|b
 const AFTER_LABEL_RE = /^(?:accepted\s+after|改后（采用写法）|改后|after)\s*[:：]\s*/iu;
 const LOCAL_NEGATION_WINDOW_RE = /(?:\b(?:never|do\s+not|don't|must\s+not|avoid|forbid|prohibit|ban|without|not|remove|drop|strip|omit)\b|(?:禁止|严禁|不要|不得|不可|避免|去掉|移除|删除|杜绝|不写|不用|不加))\s*$/iu;
 const QUOTED_LITERAL_RE = /(?:"([^"\n]{3,80})"|'([^'\n]{3,80})'|`([^`\n]{3,80})`|「([^」\n]{2,80})」|『([^』\n]{2,80})』)/gu;
-const UNRESOLVED_MARKER_RE = /(?:^|[\s([（【])(?:\[(?:open[\s_-]*question|unresolved|undecided|tbd|todo)\b[^\]]*\]|【(?:开放问题|未决问题|开放待定|待定|待确认|待补充)[^】]*】)|(?:^|\n)\s*(?:open[\s_-]*question|unresolved|undecided|tbd|todo|开放问题|未决问题|开放待定|待定|待确认|待补充)\s*[:：\-]/iu;
+const UNRESOLVED_LINE_PREFIX_RE = /^[ \t]*(?:open[ _-]{0,2}question|unresolved|undecided|tbd|todo|开放问题|未决问题|开放待定|待定|待确认|待补充)[ \t]*[:：\-]/iu;
+const UNRESOLVED_ASCII_BRACKET_RE = /^(?:open[ _-]{0,2}question|unresolved|undecided|tbd|todo)\b/iu;
+const UNRESOLVED_CJK_BRACKET_RE = /^(?:开放问题|未决问题|开放待定|待定|待确认|待补充)/u;
+const UNRESOLVED_BOUNDARY_PREV_RE = /[\s([（【]/u;
+
+function hasUnresolvedMarker(text) {
+  const src = String(text || '');
+  if (!src) return false;
+  // 1. Line-leading unresolved markers (linear line scan)
+  for (const line of src.split('\n')) {
+    if (UNRESOLVED_LINE_PREFIX_RE.test(line)) return true;
+  }
+  // 2. ASCII [TODO ...] / [OPEN_QUESTION ...] markers (single linear pass)
+  let pos = 0;
+  while (pos < src.length) {
+    const open = src.indexOf('[', pos);
+    if (open === -1) break;
+    const close = src.indexOf(']', open + 1);
+    if (close === -1) break;
+    if (open === 0 || UNRESOLVED_BOUNDARY_PREV_RE.test(src[open - 1])) {
+      if (UNRESOLVED_ASCII_BRACKET_RE.test(src.slice(open + 1, close))) return true;
+    }
+    pos = close + 1;
+  }
+  // 3. CJK 【待定...】 / 【开放问题...】 markers (single linear pass)
+  pos = 0;
+  while (pos < src.length) {
+    const open = src.indexOf('【', pos);
+    if (open === -1) break;
+    const close = src.indexOf('】', open + 1);
+    if (close === -1) break;
+    if (open === 0 || UNRESOLVED_BOUNDARY_PREV_RE.test(src[open - 1])) {
+      if (UNRESOLVED_CJK_BRACKET_RE.test(src.slice(open + 1, close))) return true;
+    }
+    pos = close + 1;
+  }
+  return false;
+}
 const OPEN_QUESTION_DEFERRAL_RE = /\b(?:ask|defer|escalate|confirm|human|owner|author|founder|pending|awaiting|review|revisit|pause|until\s+settled|do\s+not\s+assume|hold\s+for)\b|(?:请示|交由|交回|确认|人工|作者|创始人|暂不锁定|等待|复核|审定|不要擅自|尚未敲定)/iu;
 const CONTRAST_SEGMENT_RE = /(^|[\n\r.。;；!?！？|])\s*(?:(rejected(?:_before)?|before|bad|wrong|avoid|anti[- ]?example|don't|instead\s+of|改前|修改前|反例|错误示范|错误|误用|拒绝|不推荐|原稿)|(accepted(?:_after)?|after|good|right|prefer(?:red)?|revised|use|改后|修改后|正例|正确示范|正确|正解|采用|推荐|改稿|改为)|(contrast(?:_note)?|why|reason|rationale|explanation|对比说明|对比|原因|理由|为何|差异))\s*[:：]/giu;
 
@@ -1705,7 +1742,7 @@ function runTraceCheck(input, options = {}) {
       ...j.boundaries.map((b, bIdx) => ({ field: `${jField}.boundaries[${bIdx}]`, text: b.statement })),
     ];
     for (const entry of settledFieldsToCheck) {
-      if (entry.text && (UNRESOLVED_MARKER_RE.test(entry.text) || PLACEHOLDER_TEXT_RE.test(entry.text))) {
+      if (entry.text && (hasUnresolvedMarker(entry.text) || PLACEHOLDER_TEXT_RE.test(entry.text))) {
         warnings.push({
           code: 'KDNA_LINT_OPEN_QUESTION_HYGIENE',
           severity: 'warning',
@@ -1742,7 +1779,7 @@ function runTraceCheck(input, options = {}) {
     const parent = primaryJid ? judgmentsById.get(primaryJid) : null;
     if (parent && parent.answer_kind === 'other') continue;
     const texts = [ex.result, ex.application].filter(Boolean);
-    if (texts.some(t => UNRESOLVED_MARKER_RE.test(t))) {
+    if (texts.some(t => hasUnresolvedMarker(t))) {
       warnings.push({
         code: 'KDNA_LINT_OPEN_QUESTION_HYGIENE',
         severity: 'warning',
