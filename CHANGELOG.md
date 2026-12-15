@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.47.9
+
+- Retains exact companion packages `@aikdna/kdna-core@0.37.17` and `@aikdna/kdna-read@0.13.11` (Container `0.6.0`), staying 100% backward-compatible on the `0.47.x` line with all existing flags and subcommands intact.
+- Adds native, zero-dependency `kdna extract-trace` (and `@aikdna/kdna-cli/extract-trace` programmatic API) for offline pure-text Trace-First Taste Crystallization: ingests local Git diffs & ADRs (`-c core.fsmonitor=false`, `--max-commits`, `--since`), JSON request/trace payloads (`--input <path|->`), PR review comments (`--pr-comments`), and document redlines (`--redlines`); distills negative-first guardrails and native `0.6.0` contrastive before/after examples (`judgment.example`) with zero experimental extensions; runs `runTraceCheck` directly in-process; holds contradictory candidates and open tensions strictly in `authoring_notes` and human-sovereign Stage A/B triage (`human_only`, `auto_apply_allowed: false`); and exports `json`, `human`, pure `0.6.0` `.kdna` (requiring `--allow-create` or `--confirm-human`), Git-diffable `AGENTS.md` (`--format agents-md`), and OKF v0.3 Markdown (`--format okf`).
+- Adds pure `0.6.0` static craft verification (`kdna lint --trace-check` and exported `runTraceCheck`), verbatim `Reality > File` precedence header on `kdna read --format human`, lockfile-pinned multi-layer `kdna resolve --lock <kdna.lock>` (`kdna.lock/1.0.0` & `kdna.lock/1.1.0`, additive `--hard-floor`, `O_NOFOLLOW`/traversal guards), multi-judgment `kdna init --template graph`, local Git semantic diff setup (`kdna git-setup` and `kdna diff --git-external-diff`), and `kdna draft-patch --auto-lineage --in-place`.
+- Hardens `kdna source-pack` and `src/protect.js` fail-closed guards: refuses multi-slot key envelopes, hardware/X25519/recovery key slots, `0.2.0` downgrade attempts, `signature.kdsig` / manifest signature metadata (`KDNA_SOURCE_SIGNED_CHECKSUMS_REFUSED`), and non-default `entitlement` fields (`unsupported_entitlement_fields`) so key slots, signatures, and entitlements are never silently stripped on repack; and fails closed in `isProtectedBytes()` on unreadable, corrupt, or duplicated `kdna.json` manifests and encrypted envelopes.
+
 ## 0.47.8
 
 - Binds Core `0.37.17` and Read `0.13.11` under the pre-`1.0` 3-package exact-pin atomic lockstep policy, staying on the `0.47.x` minor so the MCP runtime guard (`MIN_RUNTIME_VERSIONS.cli = "0.47.7"`, same-minor forward compatible) accepts it.

@@ -1,6 +1,6 @@
-# KDNA CLI Operation Permissions & Offline Password Protection (`0.47.8`)
+# KDNA CLI Operation Permissions & Offline Password Protection (`0.47.9`)
 
-`@aikdna/kdna-cli@0.47.8` uses explicit per-invocation local operation flags and offline AEAD password protection (`scrypt-sha256` / `argon2id` + `AES-256-KW` + `AES-256-GCM`, container `0.6.0`). All operations run locally and permanently require no online account.
+`@aikdna/kdna-cli@0.47.9` uses explicit per-invocation local operation flags and offline AEAD password protection (`scrypt-sha256` / `argon2id` + `AES-256-KW` + `AES-256-GCM`, container `0.6.0`). All operations run locally and permanently require no online account.
 
 ## 1. Per-Invocation Operation Flags
 

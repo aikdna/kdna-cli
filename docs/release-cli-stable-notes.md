@@ -1,5 +1,12 @@
 # Stable CLI change notes
 
+## CLI 0.47.9
+
+- Retains exact companion packages `@aikdna/kdna-core@0.37.17` and `@aikdna/kdna-read@0.13.11` (Container `0.6.0`) with 100% backward compatibility on the `0.47.x` line.
+- Adds native, zero-dependency `kdna extract-trace` (and `@aikdna/kdna-cli/extract-trace`) for offline pure-text Trace-First Taste Crystallization with Git diff/ADR ingestion, PR comments, redlines, JSON request/trace payloads, in-process `runTraceCheck`, human-sovereign Stage A/B triage (`human_only`, `auto_apply_allowed: false`), pure `0.6.0` `.kdna` output, Git-diffable `AGENTS.md`, and OKF v0.3 Markdown export.
+- Ships `kdna lint --trace-check` (`runTraceCheck`), verbatim `Reality > File` precedence header on `kdna read --format human`, `kdna resolve --lock <kdna.lock>`, `kdna init --template graph`, `kdna git-setup`, `kdna diff --git-external-diff`, and `kdna draft-patch --auto-lineage --in-place`.
+- Hardens `kdna source-pack` and `src/protect.js` fail-closed guards against multi-slot/hardware/X25519/recovery/`0.2.0` envelopes, signed containers (`signature.kdsig` / manifest signature metadata), non-default `entitlement` fields, and unreadable/corrupt/duplicated `kdna.json` manifests.
+
 ## CLI 0.47.8
 
 - Stays on the `0.47.x` minor (Core `0.37.17`, Read `0.13.11`) so the MCP runtime guard (`MIN_RUNTIME_VERSIONS.cli = "0.47.7"`, same-minor forward compatibility) accepts the release.

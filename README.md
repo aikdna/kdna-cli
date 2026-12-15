@@ -2,11 +2,11 @@
 
 # KDNA CLI
 
-**Official CLI (`@aikdna/kdna-cli@0.47.8`) for authoring, linting, pulling, resolving, testing, protecting, and selectively reading `.kdna` judgment works.**
+**Official CLI (`@aikdna/kdna-cli@0.47.9`) for authoring, extracting traces, linting, pulling, resolving, testing, protecting, and selectively reading `.kdna` judgment works.**
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
 [![Container 0.6.0](https://img.shields.io/badge/Container-0.6.0-0ea5e9.svg)](https://github.com/aikdna/kdna)
-[![npm @aikdna/kdna-cli@0.47.8](https://img.shields.io/badge/npm-%40aikdna%2Fkdna--cli%400.47.8-cb3837.svg)](https://www.npmjs.com/package/@aikdna/kdna-cli)
+[![npm @aikdna/kdna-cli@0.47.9](https://img.shields.io/badge/npm-%40aikdna%2Fkdna--cli%400.47.9-cb3837.svg)](https://www.npmjs.com/package/@aikdna/kdna-cli)
 [![Node >=22](https://img.shields.io/badge/Node-%3E%3D22-339933.svg)](https://nodejs.org)
 
 [Website](https://aikdna.com) · [Exemplars & Benchmarks](https://aikdna.com/en/explore/systems) · [Downloads](https://aikdna.com/en/downloads) · [Specifications](https://github.com/aikdna/kdna) · [Skills & MCP](https://github.com/aikdna/kdna-skills) · [KDNA Work](https://github.com/aikdna/kdna-work) · [Reference Works](https://github.com/aikdna/kdna-assets)
@@ -15,7 +15,7 @@
 
 ---
 
-Public, local, and password-protected `.kdna` workflows in `@aikdna/kdna-cli@0.47.8` run offline on **Node.js `>=22`** and **permanently require no online account**.
+Public, local, and password-protected `.kdna` workflows in `@aikdna/kdna-cli@0.47.9` run offline on **Node.js `>=22`** and **permanently require no online account**.
 
 ## 10-Second Quickstart
 
@@ -23,19 +23,19 @@ Pull a verified public `.kdna` work and load only the judgments relevant to your
 
 ```sh
 # 1. Pull an account-free verified public work from KDNA Hub
-npx -y @aikdna/kdna-cli@0.47.8 pull aikdna/code-review-system --lang en --out code-review-system.en.kdna
+npx -y @aikdna/kdna-cli@0.47.9 pull aikdna/code-review-system --lang en --out code-review-system.en.kdna
 
 # 2. Browse the lightweight catalog (judgment IDs and summaries, without bodies)
-npx -y @aikdna/kdna-cli@0.47.8 read code-review-system.en.kdna --mode catalog --allow-read --format human
+npx -y @aikdna/kdna-cli@0.47.9 read code-review-system.en.kdna --mode catalog --allow-read --format human
 
 # 3. Read only the judgments needed for the current task (full supporting & brake closure attached)
-npx -y @aikdna/kdna-cli@0.47.8 read code-review-system.en.kdna --mode exact_selection --judgment-id <id1,id2> --allow-read --compact
+npx -y @aikdna/kdna-cli@0.47.9 read code-review-system.en.kdna --mode exact_selection --judgment-id <id1,id2> --allow-read --compact
 ```
 
 To install `kdna` globally on `PATH`:
 
 ```sh
-npm install -g @aikdna/kdna-cli@0.47.8
+npm install -g @aikdna/kdna-cli@0.47.9
 ```
 
 ### Everyday Workflows
@@ -70,13 +70,14 @@ Passwords are read only from `--password-env <var>`, `--password-prompt` (hidden
 
 | Operation | Command | Explicit Permission |
 | --- | --- | --- |
-| Scaffold, compile, lint, and patch authoring input | `init`, `compile`, `validate-input`, `lint` (`draft.json`), `draft-patch` | None (reads/prints input or writes a new JSON draft) |
+| Scaffold, extract traces, compile, lint, and patch authoring input | `init`, `extract-trace`, `compile`, `validate-input`, `lint` (`--trace-check`), `draft-patch` | None (reads/prints input or writes a new draft/export; `extract-trace --format kdna` requires `--allow-create` or `--confirm-human`) |
 | Pack a native `0.6.0` `.kdna` work | `create` | `--allow-create` (atomic no-replace save; optional `--compression none\|rfc0024-tier0\|rfc0024-tier1`) |
 | Encrypt or decrypt payload locally with a password | `protect`, `unprotect` | `--password-env`, `--password-prompt`, `--password-file`, or `--password-fd` |
 | Inspect metadata, validate integrity, and lint closures | `inspect` (`--metadata`), `validate`, `lint` (`asset.kdna`) | Explicit file path (`--allow-read` on `lint` to disclose prose advisories; password source if protected) |
 | Pull verified public `.kdna` assets from a hub index | `pull` (`<owner/slug \| slug>`) | Account-free HTTPS (`--index-url` for custom/local hubs; verifies SHA-256 + Core admission) |
 | Run deterministic regression & brake-closure suite | `test` (`--suite <suite.json>`) | `--allow-read` (plus password source if protected) |
-| Resolve multi-layer policy & team `.kdna` stacks | `resolve` (`--layer <role>:<path.kdna>`) | `--allow-read` (explicit file paths only; `--hard-floor <role>` fails closed on conflicts) |
+| Resolve multi-layer policy & team `.kdna` stacks | `resolve` (`--layer <role>:<path.kdna>` \| `--lock <kdna.lock>`) | `--allow-read` (explicit file paths only; `--hard-floor <role>` fails closed on conflicts) |
+| Configure local Git semantic diff driver | `git-setup` | Local `.git/config` + `.gitattributes` by default (`--global` opt-in) |
 | Read catalog, overview, selected judgments, or expansions | `read` | `--allow-read` (plus `--artifact-digest` for bilingual disambiguation; password source if protected) |
 | Render a one-page author review sheet | `review` | `--allow-read` (plus password source if protected) |
 | Compare two `.kdna` versions | `diff` | Explicit file paths (shared `--password-*` or `--left-password-*` / `--right-password-*`) |
@@ -106,12 +107,15 @@ kdna read --assets work.zh-CN.kdna,work.en.kdna --artifact-digest 'sha256:<64-lo
 kdna read asset.kdna --session --allow-read
 kdna review asset.kdna --allow-read --format markdown --output review.md
 
-# Authoring, linting & compilation
-kdna init --output draft.json
-kdna init --mode interview --output interview-draft.json
-kdna lint draft.json --format human
+# Authoring, trace extraction, linting & compilation
+kdna init --template graph --example --output draft.json
+kdna extract-trace --git . --format agents-md --output AGENTS.md
+kdna extract-trace --git . --format okf --output taste.okf.md
+kdna extract-trace --git . --format kdna --output taste.kdna --confirm-human
+kdna lint draft.json --trace-check --format human
 kdna create --draft draft.json --output asset.kdna --allow-create
-kdna lint asset.kdna --allow-read --format human
+kdna lint asset.kdna --trace-check --allow-read --format human
+kdna git-setup --dir .
 kdna compile draft.json --output authored.json
 kdna create authored.json --output asset.kdna --allow-create
 
@@ -144,7 +148,7 @@ kdna convert asset.kdna --expected-a 'sha256:<64-lowercase-hex-digits>' --output
 <details>
 <summary><strong>Behavioral Notes, Password Slots, Compression &amp; Security Guarantees</strong></summary>
 
-- **Version availability (`0.47.8`):** `kdna pull`, `kdna resolve`, `kdna test --suite`, and `create --compression rfc0024-tier0|rfc0024-tier1` require `@aikdna/kdna-cli >= 0.47.8`; earlier `0.47.x` packages do not include them.
+- **Version availability (`0.47.9`):** `kdna extract-trace`, `kdna lint --trace-check`, `kdna resolve --lock`, `kdna init --template graph`, `kdna git-setup`, and `kdna draft-patch --auto-lineage --in-place` require `@aikdna/kdna-cli >= 0.47.9`; `kdna pull`, `kdna resolve`, `kdna test --suite`, and `create --compression rfc0024-tier0|rfc0024-tier1` require `@aikdna/kdna-cli >= 0.47.8`.
 - **Multiple password slots:** For a container with multiple password slots, pass `--slot-index` (`0`–`15`, default `0`) alongside the matching passphrase source on `inspect`, `validate`, `read`, `review`, or `unprotect`. For `diff` with separate passphrases, `--left-slot-index` and `--right-slot-index` select the slot on each side.
 - **Authoring drafts (`init`, `validate-input`, `compile`, `export-draft`, `draft-patch`):** `init` generates a `kdna.draft/1` document across four cross-domain modes (`minimal`, `interview`, `works`, `research`) in English (`--lang en`, default) or Chinese (`--lang zh`) using canonical ASCII method-role keys (legacy Chinese role keys remain accepted in drafts and on admission). `kdna.draft/1` supports minimal drafts unchanged as well as optional `creator`, `worldview`, `value_order`, `sources` / `source_refs`, `sections` (`extension:reading-sections`), `relationships`, `exceptions` (`waive` or `replace_boundary`), `misuse`, `form: "rule"` (`formation_rule`), and open/undecided questions (`answer_kind: "other"` + `answer_other`). Omitting `method` on a draft judgment records that absence explicitly via `method.term: "other"`. Pass `--example` for an immediately compilable starter, or omit it for `TODO:` prompts checked before `compile` and `create --draft`. `validate-input` checks drafts, full authored JSON, and `source-open` `.edits` documents. See [`docs/draft-format-reference.md`](./docs/draft-format-reference.md) and [`docs/authoring-field-reference.md`](./docs/authoring-field-reference.md).
 - **Selective reading (`read` & `review`):** `catalog` lists judgment IDs without bodies; `exact_selection` returns the chosen judgments together with their mandatory supporting and qualifying context (`--judgment-id` may repeat or take a comma-separated list; `--compact` trims wrapper envelopes while keeping every safety boundary, conditional exception, reason, example, and relation intact; `--budget` defaults to `1000000` bytes on `catalog` / `exact_selection` and `4000000` bytes on `whole_asset`). `kdna review <asset.kdna> --allow-read [--format markdown|human|json] [--output <review.md>]` renders a complete one-page author review sheet for human sign-off. `--format human` renders `inspect`, `validate`, `read`, `review`, `protect`, `unprotect`, and `diff` in clean plain text. See [`docs/consumption-runtime.md`](./docs/consumption-runtime.md).
@@ -164,6 +168,7 @@ const { compileDraft, exportDraftFromSource, applyDraftPatch } = require('@aikdn
 const { diffViews } = require('@aikdna/kdna-cli/diff');
 const { computeAdvisories, systemWarnings, analyzeClosureCascades, verifyVerbatimQuotes, checkDerivationLicense } = require('@aikdna/kdna-cli/lint-core');
 const { validateAttributionTrace, validateProposalEnvelope, compileProposalsFromAttribution } = require('@aikdna/kdna-cli/sidecars');
+const { crystallizeTracesToDraft, extractGitDiffTraces, renderAgentsMd, renderOkfMarkdown } = require('@aikdna/kdna-cli/extract-trace');
 
 const exitCode = await run(['validate', '/absolute/path/asset.kdna'], process.stdout);
 ```
@@ -176,7 +181,7 @@ const exitCode = await run(['validate', '/absolute/path/asset.kdna'], process.st
 <details>
 <summary><strong>Offline Verification, Companion Bindings &amp; Contract Boundaries</strong></summary>
 
-`@aikdna/kdna-cli@0.47.8` binds to exact companion packages (`@aikdna/kdna-core@0.37.17` and `@aikdna/kdna-read@0.13.11`, container `0.6.0`, recorded in [`public-contract-binding.json`](./public-contract-binding.json)). See [`docs/native-delivery.md`](./docs/native-delivery.md), [`examples/team-update/README.md`](./examples/team-update/README.md), and [`aikdna/kdna` release coordinates](https://github.com/aikdna/kdna/blob/main/docs/release-coordinates.json) for offline host setup:
+`@aikdna/kdna-cli@0.47.9` binds to exact companion packages (`@aikdna/kdna-core@0.37.17` and `@aikdna/kdna-read@0.13.11`, container `0.6.0`, recorded in [`public-contract-binding.json`](./public-contract-binding.json)). See [`docs/native-delivery.md`](./docs/native-delivery.md), [`examples/team-update/README.md`](./examples/team-update/README.md), and [`aikdna/kdna` release coordinates](https://github.com/aikdna/kdna/blob/main/docs/release-coordinates.json) for offline host setup:
 
 ```sh
 npm ci --prefix release-surface/native-offline-host --offline --ignore-scripts --omit=optional --no-audit --no-fund
