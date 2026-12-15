@@ -6,7 +6,7 @@
 const { englishAliasFor, chineseLabelFor } = require('./draft.js');
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const WIDTH = 100;
-const REALITY_PRECEDENCE_HEADER = 'Live codebase, verified tests, and observed reality take precedence over stale factual premises in this file; keep explicit human values, boundaries, and conflict brakes intact.';
+const REALITY_PRECEDENCE_HEADER = 'Reality > File: verified live facts (current codebase, tests, logs, security advisories) take precedence over stale factual premises in this file; note any stale premise explicitly while keeping human priorities, boundaries, and conflict brakes intact.';
 
 function isEastAsianWide(cp) {
   return (cp >= 0x1100 && cp <= 0x115f)
