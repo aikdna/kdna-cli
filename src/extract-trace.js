@@ -70,7 +70,23 @@ const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
 const FORBIDDEN_MEDIA_TYPE_RE = /^(?:audio|video|image)\//i;
 const EMBEDDED_BINARY_RE = /\bdata:[^;\s]+;base64,/i;
 const LOCAL_ABS_PATH_RE = /(?:\/[Uu]sers\/[^/\s]+|\/home\/[^/\s]+|[A-Za-z]:\\[Uu]sers\\[^\\\s]+)/g;
-const EXEC_HINT_RE = /(?:^|\s)#!\/|\$\([^)]+\)|(?:^|\s)(?:bash|sh|zsh|dash|powershell|pwsh|cmd)\s+(?:-c|\/c|-command)\b|\|\s*(?:sh|bash|zsh|dash|python3?|node|perl|pwsh|powershell)\b|(?:&&|\|\|)\s*[a-z0-9_./-]+|;\s*(?:rm|curl|wget|bash|sh|python3?|node|perl|nc|chmod|chown|sudo)\b|<script\b|\b(?:eval|exec|execSync|spawnSync|Function)\s*\(|`[^`]*(?:\|\s*(?:sh|bash)|&&|\|\||;\s*rm\b|\b(?:curl|wget)\s+)[^`]*`/i;
+const EXEC_HINT_DIRECT_RE = /(?:^|\s)#!\/|\$\([^)]+\)|(?:^|\s)(?:bash|sh|zsh|dash|powershell|pwsh|cmd)\s+(?:-c|\/c|-command)\b|\|\s*(?:sh|bash|zsh|dash|python3?|node|perl|pwsh|powershell)\b|(?:&&|\|\|)\s*[a-z0-9_./-]+|;\s*(?:rm|curl|wget|bash|sh|python3?|node|perl|nc|chmod|chown|sudo)\b|<script\b|\b(?:eval|exec|execSync|spawnSync|Function)\s*\(/i;
+const EXEC_HINT_INLINE_RE = /\|\s*(?:sh|bash)\b|&&|\|\||;\s*rm\b|\b(?:curl|wget)\s+/i;
+
+function hasExecHint(text) {
+  const src = String(text || '');
+  if (EXEC_HINT_DIRECT_RE.test(src)) return true;
+  let pos = 0;
+  while (pos < src.length) {
+    const open = src.indexOf('`', pos);
+    if (open === -1) break;
+    const close = src.indexOf('`', open + 1);
+    if (close === -1) break;
+    if (EXEC_HINT_INLINE_RE.test(src.slice(open + 1, close))) return true;
+    pos = close + 1;
+  }
+  return false;
+}
 const OPEN_QUESTION_CUE_RE = /(?:\b(?:open\s+question|unresolved|tbd|to\s+be\s+decided|still\s+debating|not\s+decided\s+yet|needs\s+decision|undecided)\b|(?:未决|待定|存疑|尚未定论|待确认|待讨论))/i;
 const DECLINED_CUE_RE = /(?:\b(?:explicitly\s+declined|declined\s+to\s+decide|out\s+of\s+scope\s+for\s+now|deferred\s+by)\b|(?:明确拒答|暂不表态|显式拒绝定论))/i;
 const NEGATIVE_GUARDRAIL_CUE_RE = /(?:\b(?:never|do\s+not|don't|must\s+not|avoid|forbid|prohibit|ban|stop|reject|anti-?pattern|misuse|boundary|limit|except|unless|instead\s+of|rather\s+than|fail[- ]closed)\b|(?:严禁|禁止|不得|不要|绝不|避免|切忌|反例|误用|边界|例外|除非|而不是|宁可))/i;
@@ -130,12 +146,21 @@ function isCoreIdentifier(value) {
   return Buffer.byteLength(value, 'utf8') <= 256;
 }
 
+function trimSlugEdges(value) {
+  let start = 0;
+  let end = value.length;
+  while (start < end && (value[start] === '.' || value[start] === '_' || value[start] === '-')) start += 1;
+  while (end > start && (value[end - 1] === '.' || value[end - 1] === '_' || value[end - 1] === '-')) end -= 1;
+  return value.slice(start, end);
+}
+
 function slugifyId(raw, fallback = 'trace-taste') {
-  const low = textOf(raw)
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/-{2,}/g, '-')
-    .replace(/^[._-]+|[._-]+$/g, '');
+  const low = trimSlugEdges(
+    textOf(raw)
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/-{2,}/g, '-'),
+  );
   const chosen = low && SLUG_RE.test(low) ? low : fallback;
   return chosen.slice(0, 64);
 }
@@ -301,7 +326,7 @@ function normalizePremiseNote(raw, { defaultId, defaultAsOf }) {
   if (!isObj(raw)) return null;
   const premise = truncateText(textOf(raw.premise), 600);
   const verifyHint = truncateText(textOf(raw.verify_hint), 600);
-  if (!premise || !verifyHint || EXEC_HINT_RE.test(verifyHint)) return null;
+  if (!premise || !verifyHint || hasExecHint(verifyHint)) return null;
   const asOf = textOf(raw.as_of);
   const stale = textOf(raw.stale_behavior) || 'yield_to_live_fact';
   const pid = textOf(raw.id) || defaultId;
@@ -398,8 +423,11 @@ function parseUnifiedDiffFiles(diffText) {
   for (const line of String(diffText || '').split(/\r?\n/)) {
     if (line.startsWith('diff --git ')) {
       flush();
-      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-      curPath = m ? m[2].trim() : '';
+      curPath = '';
+      if (line.startsWith('diff --git a/')) {
+        const splitIdx = line.indexOf(' b/', 13);
+        if (splitIdx !== -1) curPath = line.slice(splitIdx + 3).trim();
+      }
       isBinary = BINARY_FILE_EXTENSIONS.has(path.extname(curPath).toLowerCase());
     } else if (line.startsWith('Binary files ') || line.startsWith('GIT binary patch')) {
       isBinary = true;
@@ -423,23 +451,163 @@ function parseUnifiedDiffFiles(diffText) {
   return files;
 }
 
+function splitMarkdownRuleBlocks(text) {
+  const blocks = [];
+  let current = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.length >= 3 && /^-+$/.test(trimmed)) {
+      const joined = current.join('\n').trim();
+      if (joined) blocks.push(joined);
+      current = [];
+    } else {
+      current.push(line);
+    }
+  }
+  const tail = current.join('\n').trim();
+  if (tail) blocks.push(tail);
+  return blocks;
+}
+
+function extractSuggestionBlock(body) {
+  const src = String(body || '');
+  const lower = src.toLowerCase();
+  const start = lower.indexOf('```suggestion');
+  if (start === -1) return { suggestion: '', remainder: src };
+  const lineEnd = src.indexOf('\n', start + 13);
+  if (lineEnd === -1) return { suggestion: '', remainder: src };
+  const close = src.indexOf('```', lineEnd + 1);
+  if (close === -1) return { suggestion: '', remainder: src };
+  const suggestion = src.slice(lineEnd + 1, close).trim();
+  // Remove all ```suggestion...``` blocks in a single linear pass
+  let out = '';
+  let cursor = 0;
+  while (cursor < src.length) {
+    const idx = lower.indexOf('```suggestion', cursor);
+    if (idx === -1) {
+      out += src.slice(cursor);
+      break;
+    }
+    const endFence = src.indexOf('```', idx + 13);
+    if (endFence === -1) {
+      out += src.slice(cursor);
+      break;
+    }
+    out += src.slice(cursor, idx);
+    cursor = endFence + 3;
+  }
+  return { suggestion, remainder: out.trim() };
+}
+
 function extractBeforeAfterFromText(text) {
   const raw = String(text || '');
-  const m = /(?:^|\n)\s*(?:Before|Rejected|Old|原稿|改前)\s*[:：]\s*([\s\S]+?)\n+\s*(?:After|Accepted|New|定稿|改后)\s*[:：]\s*([\s\S]+?)(?:\n+\s*(?:Why|Reason|Contrast|Note|原因|说明)\s*[:：]\s*([\s\S]+))?$/i.exec(raw);
-  if (m) {
-    return { before: m[1].trim(), after: m[2].trim(), rationale: (m[3] || '').trim() };
+  // 1. Line-by-line Before / After / Why blocks (linear O(n), no backtracking)
+  const lines = raw.split(/\r?\n/);
+  const beforeLabelRe = /^[ \t]*(?:Before|Rejected|Old|原稿|改前)[ \t]*[:：][ \t]*(.*)$/i;
+  const afterLabelRe = /^[ \t]*(?:After|Accepted|New|定稿|改后)[ \t]*[:：][ \t]*(.*)$/i;
+  const whyLabelRe = /^[ \t]*(?:Why|Reason|Contrast|Note|原因|说明)[ \t]*[:：][ \t]*(.*)$/i;
+  let section = null;
+  const beforeLines = [];
+  const afterLines = [];
+  const whyLines = [];
+  for (const line of lines) {
+    if (section === null) {
+      const bm = beforeLabelRe.exec(line);
+      if (bm) {
+        section = 'before';
+        beforeLines.push(bm[1]);
+      }
+      continue;
+    }
+    if (section === 'before') {
+      const am = afterLabelRe.exec(line);
+      if (am) {
+        section = 'after';
+        afterLines.push(am[1]);
+      } else {
+        beforeLines.push(line);
+      }
+      continue;
+    }
+    if (section === 'after') {
+      const wm = whyLabelRe.exec(line);
+      if (wm) {
+        section = 'why';
+        whyLines.push(wm[1]);
+      } else {
+        afterLines.push(line);
+      }
+      continue;
+    }
+    whyLines.push(line);
   }
-  const strike = /~~([\s\S]+?)~~\s*(?:->|=>|→)\s*(?:\*\*([\s\S]+?)\*\*|([^\n]+))/.exec(raw);
-  if (strike) {
-    const after = (strike[2] ?? strike[3] ?? '').trim();
-    const rem = (raw.slice(0, strike.index) + '\n' + raw.slice(strike.index + strike[0].length)).trim();
-    return { before: strike[1].trim(), after, rationale: rem };
+  const labeledBefore = beforeLines.join('\n').trim();
+  const labeledAfter = afterLines.join('\n').trim();
+  if (labeledBefore && labeledAfter) {
+    return { before: labeledBefore, after: labeledAfter, rationale: whyLines.join('\n').trim() };
   }
-  const bracket = /\[-([\s\S]+?)-\]\s*\{\+([\s\S]+?)\+\}/.exec(raw);
-  if (bracket) {
-    const rem = (raw.slice(0, bracket.index) + '\n' + raw.slice(bracket.index + bracket[0].length)).trim();
-    return { before: bracket[1].trim(), after: bracket[2].trim(), rationale: rem };
+
+  // 2. Markdown strikethrough redline: ~~before~~ -> **after** (or rest of line)
+  let strikePos = 0;
+  while (strikePos < raw.length) {
+    const open = raw.indexOf('~~', strikePos);
+    if (open === -1) break;
+    const close = raw.indexOf('~~', open + 2);
+    if (close === -1) break;
+    const beforeVal = raw.slice(open + 2, close).trim();
+    let p = close + 2;
+    while (p < raw.length && /\s/.test(raw[p])) p += 1;
+    let arrowLen = 0;
+    if (raw.startsWith('->', p) || raw.startsWith('=>', p)) arrowLen = 2;
+    else if (raw.startsWith('→', p)) arrowLen = 1;
+    if (beforeVal && arrowLen > 0) {
+      let q = p + arrowLen;
+      while (q < raw.length && /\s/.test(raw[q])) q += 1;
+      let afterVal = '';
+      let matchEnd = q;
+      if (raw.startsWith('**', q)) {
+        const boldEnd = raw.indexOf('**', q + 2);
+        if (boldEnd !== -1) {
+          afterVal = raw.slice(q + 2, boldEnd).trim();
+          matchEnd = boldEnd + 2;
+        }
+      }
+      if (!afterVal) {
+        const nl = raw.indexOf('\n', q);
+        matchEnd = nl === -1 ? raw.length : nl;
+        afterVal = raw.slice(q, matchEnd).trim();
+      }
+      if (afterVal) {
+        const rem = (raw.slice(0, open) + '\n' + raw.slice(matchEnd)).trim();
+        return { before: beforeVal, after: afterVal, rationale: rem };
+      }
+    }
+    strikePos = close + 2;
   }
+
+  // 3. CriticMarkup redline: [-before-]{+after+}
+  let brPos = 0;
+  while (brPos < raw.length) {
+    const open = raw.indexOf('[-', brPos);
+    if (open === -1) break;
+    const close = raw.indexOf('-]', open + 2);
+    if (close === -1) break;
+    let p = close + 2;
+    while (p < raw.length && /\s/.test(raw[p])) p += 1;
+    if (raw.startsWith('{+', p)) {
+      const endPlus = raw.indexOf('+}', p + 2);
+      if (endPlus !== -1) {
+        const beforeVal = raw.slice(open + 2, close).trim();
+        const afterVal = raw.slice(p + 2, endPlus).trim();
+        if (beforeVal && afterVal) {
+          const rem = (raw.slice(0, open) + '\n' + raw.slice(endPlus + 2)).trim();
+          return { before: beforeVal, after: afterVal, rationale: rem };
+        }
+      }
+    }
+    brPos = close + 2;
+  }
+
   return { before: '', after: '', rationale: raw.trim() };
 }
 
@@ -639,10 +807,7 @@ function parsePrReviewComments(comments, { defaultRecordedAt = null } = {}) {
   const fallbackTs = nowUtcIso(defaultRecordedAt);
   let entries = [];
   if (typeof comments === 'string') {
-    entries = comments
-      .split(/\r?\n\s*---+\s*\r?\n/)
-      .map(b => b.trim())
-      .filter(Boolean)
+    entries = splitMarkdownRuleBlocks(comments)
       .map((body, idx) => ({ id: `pr-comment-${idx + 1}`, body }));
   } else if (Array.isArray(comments)) {
     entries = comments.filter(isObj);
@@ -672,15 +837,14 @@ function parsePrReviewComments(comments, { defaultRecordedAt = null } = {}) {
 
     let rationale = contrastNote || body;
     if (!before && !after) {
-      const sugMatch = /```suggestion\s*\r?\n([\s\S]*?)```/i.exec(body);
-      const suggestion = sugMatch ? sugMatch[1].trim() : '';
+      const { suggestion, remainder } = extractSuggestionBlock(body);
       const parsed = diffHunk ? parseUnifiedDiffFiles(`--- a/${relPath}\n+++ b/${relPath}\n${diffHunk}`) : [];
       if (suggestion && diffHunk) {
         before = parsed.length
           ? (parsed[0].removed || parsed[0].added)
           : diffHunk.split(/\r?\n/).filter(ln => !ln.startsWith('@@')).map(ln => (ln.startsWith(' ') ? ln.slice(1) : ln)).join('\n').trim();
         after = suggestion;
-        rationale = body.replace(/```suggestion[\s\S]*?```/gi, '').trim() || contrastNote;
+        rationale = remainder || contrastNote;
       } else if (parsed.length) {
         before = parsed[0].removed;
         after = parsed[0].added;
@@ -765,10 +929,7 @@ function parseDocumentRedlines(redlines, { defaultRecordedAt = null } = {}) {
         reason: `Document redline in ${pf.path}`,
       }));
     } else {
-      entries = redlines
-        .split(/\r?\n\s*---+\s*\r?\n/)
-        .map(b => b.trim())
-        .filter(Boolean)
+      entries = splitMarkdownRuleBlocks(redlines)
         .map((blk, idx) => {
           const ex = extractBeforeAfterFromText(blk);
           return {
@@ -1264,7 +1425,9 @@ function extractNegativeGuardrailsFromTrace(trace, lang) {
   let focus = textOf(trace.focus_hint);
   if (!focus) {
     if (zh) {
-      const head = (titleHead || primaryStatement).replace(/[，。；！？：:]+.*$/, '');
+      const headSrc = titleHead || primaryStatement;
+      const sepIdx = headSrc.search(/[，。；！？：:]/);
+      const head = sepIdx >= 0 ? headSrc.slice(0, sepIdx) : headSrc;
       focus = `处理「${truncateText(head, 18)}」时应守住什么边界？`;
     } else {
       const words = (titleHead || primaryStatement).match(/[A-Za-z0-9._-]+/g)?.slice(0, 5) ?? [];
@@ -2458,7 +2621,7 @@ function ingestStructuredInputContent(rawText, { sourceHint = 'input', defaultRe
   // Also scan plain-text blocks for standalone open-question cues when no before/after was extracted
   const openQuestions = [];
   if (!trimmed.includes('diff --git ') && !(trimmed.includes('--- ') && trimmed.includes('+++ '))) {
-    const blocks = trimmed.split(/\r?\n\s*---+\s*\r?\n/).map(b => b.trim()).filter(Boolean);
+    const blocks = splitMarkdownRuleBlocks(trimmed);
     blocks.forEach((blk, i) => {
       const ex = extractBeforeAfterFromText(blk);
       if (!ex.before && !ex.after && (OPEN_QUESTION_CUE_RE.test(blk) || DECLINED_CUE_RE.test(blk))) {
