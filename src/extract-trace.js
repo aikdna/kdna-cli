@@ -499,41 +499,55 @@ function extractSuggestionBlock(body) {
   return { suggestion, remainder: out.trim() };
 }
 
+const BEFORE_LINE_LABELS = new Set(['before', 'rejected', 'old', '原稿', '改前']);
+const AFTER_LINE_LABELS = new Set(['after', 'accepted', 'new', '定稿', '改后']);
+const WHY_LINE_LABELS = new Set(['why', 'reason', 'contrast', 'note', '原因', '说明']);
+
+function matchLabeledLine(line, labels) {
+  const trimmed = String(line || '').trimStart();
+  const colonAscii = trimmed.indexOf(':');
+  const colonFull = trimmed.indexOf('：');
+  let sep = -1;
+  if (colonAscii !== -1 && colonFull !== -1) sep = Math.min(colonAscii, colonFull);
+  else sep = Math.max(colonAscii, colonFull);
+  if (sep <= 0 || sep > 24) return null;
+  const label = trimmed.slice(0, sep).trimEnd().toLowerCase();
+  if (!labels.has(label)) return null;
+  return trimmed.slice(sep + 1).trimStart();
+}
+
 function extractBeforeAfterFromText(text) {
   const raw = String(text || '');
-  // 1. Line-by-line Before / After / Why blocks (linear O(n), no backtracking)
+  // 1. Line-by-line Before / After / Why blocks (zero-regex O(n) scan)
   const lines = raw.split(/\r?\n/);
-  const beforeLabelRe = /^[ \t]*(?:Before|Rejected|Old|原稿|改前)[ \t]*[:：][ \t]*(.*)$/i;
-  const afterLabelRe = /^[ \t]*(?:After|Accepted|New|定稿|改后)[ \t]*[:：][ \t]*(.*)$/i;
-  const whyLabelRe = /^[ \t]*(?:Why|Reason|Contrast|Note|原因|说明)[ \t]*[:：][ \t]*(.*)$/i;
   let section = null;
   const beforeLines = [];
   const afterLines = [];
   const whyLines = [];
   for (const line of lines) {
     if (section === null) {
-      const bm = beforeLabelRe.exec(line);
-      if (bm) {
+      const val = matchLabeledLine(line, BEFORE_LINE_LABELS);
+      if (val !== null) {
         section = 'before';
-        beforeLines.push(bm[1]);
+        beforeLines.push(val);
       }
       continue;
     }
     if (section === 'before') {
-      const am = afterLabelRe.exec(line);
-      if (am) {
+      const val = matchLabeledLine(line, AFTER_LINE_LABELS);
+      if (val !== null) {
         section = 'after';
-        afterLines.push(am[1]);
+        afterLines.push(val);
       } else {
         beforeLines.push(line);
       }
       continue;
     }
     if (section === 'after') {
-      const wm = whyLabelRe.exec(line);
-      if (wm) {
+      const val = matchLabeledLine(line, WHY_LINE_LABELS);
+      if (val !== null) {
         section = 'why';
-        whyLines.push(wm[1]);
+        whyLines.push(val);
       } else {
         afterLines.push(line);
       }
