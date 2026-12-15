@@ -8,20 +8,18 @@ const vm = require('node:vm');
 const { Readable, Writable } = require('node:stream');
 
 const { run } = require('../src/public-cli.js');
+const draftMod = require('../src/draft.js');
 const {
-  EXP_EXEMPLAR_PAIRS_EXTENSION_ID,
-  EXP_EXEMPLAR_PAIRS_DEFINITION,
-  EXP_OPEN_QUESTIONS_EXTENSION_ID,
-  EXP_OPEN_QUESTIONS_DEFINITION,
   EXP_PREMISES_EXTENSION_ID,
   EXP_PREMISES_DEFINITION,
   isValidSemanticValue,
   toSemanticValue,
   fromSemanticValue,
+  scaffoldDraft,
   compileDraft,
   validateDraft,
   validateExperimentalExtensions,
-} = require('../src/draft.js');
+} = draftMod;
 const {
   analyzeClosureCascades,
   runTraceCheck,
@@ -47,10 +45,10 @@ function makeBaseDraft(overrides = {}) {
     format: 'kdna.draft/1',
     timestamp: '2026-12-14T00:00:00Z',
     asset: {
-      id: 'exp-carrier-test',
-      asset_uid: 'uid:exp-carrier-test',
-      title: 'Experimental Carrier Validation Suite',
-      summary: 'Verifies top-level non-critical experimental carriers and static trace checks.',
+      id: 'native-trace-check-test',
+      asset_uid: 'uid:native-trace-check-test',
+      title: 'Native Craft and Premises Validation Suite',
+      summary: 'Verifies native 0.6.0 craft trace checks and non-critical premises validation.',
       language: 'en',
       version: '1.0.0',
       created_at: '2026-12-14T00:00:00Z',
@@ -69,6 +67,21 @@ function makeBaseDraft(overrides = {}) {
         applies_when: 'Preparing support ticket logs or user transcripts for external model calls.',
         boundaries: ['Never include "raw-ssn" or unmasked email addresses in outbound prompt payloads.'],
         misuse: ['Sending unredacted customer PII directly to external APIs for faster triage.'],
+        examples: [
+          {
+            summary: 'Tokenize email and account identifiers before external triage',
+            context: 'Triaging a billing error ticket containing user email and account number.',
+            input: 'Customer email alice@example.com with raw-ssn 123-45-6789 failed checkout.',
+            application: 'Before: Forward the full raw ticket including customer email alice@example.com to the external model. After: Replace customer email and account number with deterministic tokens before calling the external model. Why: Replaces raw personal identifiers with opaque placeholders while preserving the stack trace needed for diagnosis.',
+            result: 'Outbound prompt carries only deterministic placeholders and the stack trace.',
+          },
+          {
+            summary: 'Keep diagnostics intact while stripping sensitive headers',
+            context: 'Escalating an API gateway failure log to an external debugging prompt.',
+            application: 'Strip authorization headers and user identifiers while retaining HTTP status codes and latency histograms.',
+            result: 'Sanitized log enables root-cause triage without exposing customer data.',
+          },
+        ],
         method: { term: 'observation', summary: 'Compliance boundary verified across production tickets.' },
       },
       {
@@ -77,89 +90,31 @@ function makeBaseDraft(overrides = {}) {
         statement: 'Require a 15-minute canary soak with error rate under 0.1% before full production rollout.',
         applies_when: 'Promoting service changes to production.',
         boundaries: ['Does not block documented SEV-1 rollback patches approved by incident lead.'],
+        example: {
+          summary: 'Soak release on canary shard before full promotion',
+          context: 'Shipping a payment worker update during peak traffic.',
+          application: 'Before: Roll out the new worker build directly to 100% of shards. After: Hold on the 5% canary shard for 15 minutes and confirm error rate stays under 0.1%. Why: Catches silent regressions on a bounded traffic slice before full rollout.',
+          result: 'Full rollout proceeds only after canary error budget remains green for 15 minutes.',
+        },
         method: { term: 'experience', summary: 'Canary soak prevented three silent regressions.' },
+      },
+      {
+        id: 'j:retention-open',
+        focus: 'Retention window for sanitized debugging prompt logs',
+        statement: 'Sanitized prompt log retention remains open pending security and reliability sign-off; defer to human leads.',
+        applies_when: 'Configuring log retention for sanitized outbound prompts.',
+        boundaries: ['Defer retention policy changes to security and reliability owners until settled.'],
+        answer_kind: 'other',
+        answer_other: 'Open policy question pending joint security and reliability review of 7-day versus 30-day retention.',
+        method: 'other',
       },
     ],
     ...(overrides.relationships ? { relationships: overrides.relationships } : {}),
   };
 }
 
-function makeValidExperimentalExtensions() {
+function makeValidPremisesExtensions() {
   return [
-    {
-      id: EXP_EXEMPLAR_PAIRS_EXTENSION_ID,
-      critical: false,
-      definition: EXP_EXEMPLAR_PAIRS_DEFINITION,
-      value: {
-        schema_version: '0.1',
-        items: [
-          {
-            id: 'ep:pii-1',
-            judgment_id: 'j:pii-gate',
-            kind: 'observed',
-            context: 'Triaging a billing error ticket containing user email and account number.',
-            rejected_before: 'Forward the full raw ticket including customer email alice@example.com to the external model.',
-            accepted_after: 'Replace customer email and account number with deterministic tokens before calling the external model.',
-            contrast_note: 'Replaces raw personal identifiers with opaque placeholders while preserving the stack trace needed for diagnosis.',
-            artifact_anchor: {
-              media_type: 'text/x-diff',
-              digest: 'sha256:' + 'a'.repeat(64),
-              locator_note: 'PR #42 diff hunk lines 18-34 (redacted sanitizer example)',
-            },
-          },
-        ],
-      },
-    },
-    {
-      id: EXP_OPEN_QUESTIONS_EXTENSION_ID,
-      critical: false,
-      definition: EXP_OPEN_QUESTIONS_DEFINITION,
-      value: {
-        schema_version: '0.1',
-        items: [
-          {
-            id: 'oq:shadow-traffic',
-            question: 'Should read-only analytics workers require the full 15-minute canary window?',
-            state: 'open',
-            scope_note: 'Applies only to stateless batch analytics consumers.',
-            related_judgment_ids: ['j:canary-gate'],
-            basis: {
-              kind: 'open',
-              context_note: 'Awaiting Q1 latency measurements from the analytics team.',
-              source_refs: ['src:analytics-rfc'],
-            },
-            recorded_at: '2026-12-14T00:00:00Z',
-          },
-          {
-            id: 'oq:auto-waive',
-            question: 'Should we allow an automated bot to waive canary freezes overnight?',
-            state: 'declined',
-            basis: {
-              kind: 'declined',
-              declined_by: {
-                principal_kind: 'declared_author',
-                principal_id: 'actor:author',
-              },
-              declined_at: '2026-12-14T00:00:00Z',
-              decline_note: 'Human incident lead must remain the sole authority for freeze waivers.',
-            },
-            recorded_at: '2026-12-14T00:00:00Z',
-          },
-          {
-            id: 'oq:retention-days',
-            question: 'Should sanitized prompt logs be retained for 7 days or 30 days?',
-            state: 'conflicted',
-            related_judgment_ids: ['j:pii-gate'],
-            basis: {
-              kind: 'conflicted',
-              conflicting_source_refs: ['src:security-policy-2026', 'src:debugging-handbook-2026'],
-              conflict_summary: 'Security favors 7-day rotation while reliability engineers request 30-day trend windows.',
-            },
-            recorded_at: '2026-12-14T00:00:00Z',
-          },
-        ],
-      },
-    },
     {
       id: EXP_PREMISES_EXTENSION_ID,
       critical: false,
@@ -189,7 +144,7 @@ function makeValidExperimentalExtensions() {
   ];
 }
 
-test('pure-JS lint-core sandbox: runTraceCheck and validateExperimentalExtensions execute with zero node:* builtins', () => {
+test('pure-JS lint-core sandbox: runTraceCheck and validateExperimentalExtensions execute with zero node:* builtins and zero false positives on starter drafts', () => {
   const moduleCache = new Map();
   function loadPure(absPath) {
     const resolved = require.resolve(absPath);
@@ -235,34 +190,51 @@ test('pure-JS lint-core sandbox: runTraceCheck and validateExperimentalExtension
   const lintMod = loadPure(path.join(REPO_ROOT, 'src/lint-core.js'));
   assert.equal(typeof lintMod.runTraceCheck, 'function');
   assert.equal(typeof lintMod.validateExperimentalExtensions, 'function');
-  const draft = makeBaseDraft({ asset: { extensions: makeValidExperimentalExtensions() } });
+  const draft = makeBaseDraft({ asset: { extensions: makeValidPremisesExtensions() } });
   const trace = lintMod.runTraceCheck(draft);
-  assert.equal(trace.status, 'clean');
+  assert.equal(trace.status, 'clean', JSON.stringify(trace));
   assert.equal(trace.error_count, 0);
   assert.equal(trace.warning_count, 0);
-  assert.equal(trace.exemplar_pair_count, 1);
-  assert.equal(trace.open_question_count, 3);
+  assert.equal(trace.example_count, 3);
+  assert.equal(trace.open_question_judgment_count, 1);
   assert.equal(trace.premise_count, 2);
+
+  // Built-in example scaffolds across all modes/templates/languages stay clean under --trace-check
+  for (const lang of ['en', 'zh']) {
+    for (const mode of ['minimal', 'interview', 'works', 'research']) {
+      const sample = scaffoldDraft(mode, { lang, example: true });
+      const res = lintMod.runTraceCheck(sample);
+      assert.equal(res.error_count, 0, `${mode}/${lang}: ${JSON.stringify(res.errors)}`);
+      assert.equal(res.warning_count, 0, `${mode}/${lang}: ${JSON.stringify(res.warnings)}`);
+    }
+    const graphSample = scaffoldDraft('minimal', { lang, template: 'graph', example: true });
+    const graphRes = lintMod.runTraceCheck(graphSample);
+    assert.equal(graphRes.error_count, 0, `graph/${lang}: ${JSON.stringify(graphRes.errors)}`);
+    assert.equal(graphRes.warning_count, 0, `graph/${lang}: ${JSON.stringify(graphRes.warnings)}`);
+  }
 });
 
-test('Micro-Contract 1 lossless roundtrip: kdna.draft/1 <-> SemanticValue <-> .kdna container <-> export-draft', async () => {
+test('lossless roundtrip: native 0.6.0 examples[] + answer_kind=other + ext:kdna-exp-premises <-> .kdna <-> export-draft', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-exp-roundtrip-'));
   try {
-    const draft = makeBaseDraft({ asset: { extensions: makeValidExperimentalExtensions() } });
-    const draftPath = path.join(dir, 'exp.draft.json');
-    const assetPath = path.join(dir, 'exp.kdna');
+    const draft = makeBaseDraft({ asset: { extensions: makeValidPremisesExtensions() } });
+    const draftPath = path.join(dir, 'native-premises.draft.json');
+    const assetPath = path.join(dir, 'native-premises.kdna');
     const exportedPath = path.join(dir, 'exported.draft.json');
     fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2));
 
-    // Verify compiled payload has critical: false ONLY and valid SemanticValue roundtrip
+    // Verify compiled payload has critical: false ONLY, valid SemanticValue roundtrip, and native payload.examples[]
     const compiled = compileDraft(draft);
-    assert.equal(compiled.payload.extensions.length, 3);
-    for (const ext of compiled.payload.extensions) {
-      assert.equal(ext.critical, false);
-      assert.equal(isValidSemanticValue(ext.value), true);
-      const original = draft.asset.extensions.find(e => e.id === ext.id);
-      assert.deepEqual(fromSemanticValue(ext.value), original.value);
-    }
+    assert.equal(compiled.payload.extensions.length, 1);
+    assert.equal(compiled.payload.extensions[0].id, EXP_PREMISES_EXTENSION_ID);
+    assert.equal(compiled.payload.extensions[0].critical, false);
+    assert.equal(isValidSemanticValue(compiled.payload.extensions[0].value), true);
+    assert.deepEqual(fromSemanticValue(compiled.payload.extensions[0].value), draft.asset.extensions[0].value);
+    assert.equal(compiled.payload.examples.length, 3);
+    assert.deepEqual(
+      compiled.payload.examples.map(e => e.id),
+      ['example:j:pii-gate:1', 'example:j:pii-gate:2', 'example:j:canary-gate'],
+    );
 
     // Create real 0.6.0 .kdna container and verify validate + lint --trace-check + export-draft
     const createRes = await invoke(['create', '--draft', draftPath, '--output', assetPath, '--allow-create']);
@@ -275,16 +247,16 @@ test('Micro-Contract 1 lossless roundtrip: kdna.draft/1 <-> SemanticValue <-> .k
     assert.equal(lintDraft.code, 0, lintDraft.text);
     assert.equal(lintDraft.json.status, 'clean');
     assert.equal(lintDraft.json.trace_check.status, 'clean');
-    assert.equal(lintDraft.json.trace_check.exemplar_pair_count, 1);
-    assert.equal(lintDraft.json.trace_check.open_question_count, 3);
+    assert.equal(lintDraft.json.trace_check.example_count, 3);
+    assert.equal(lintDraft.json.trace_check.open_question_judgment_count, 1);
     assert.equal(lintDraft.json.trace_check.premise_count, 2);
 
     const lintContainer = await invoke(['lint', assetPath, '--trace-check', '--allow-read']);
     assert.equal(lintContainer.code, 0, lintContainer.text);
     assert.equal(lintContainer.json.status, 'clean');
     assert.equal(lintContainer.json.trace_check.status, 'clean');
-    assert.equal(lintContainer.json.trace_check.exemplar_pair_count, 1);
-    assert.equal(lintContainer.json.trace_check.open_question_count, 3);
+    assert.equal(lintContainer.json.trace_check.example_count, 3);
+    assert.equal(lintContainer.json.trace_check.open_question_judgment_count, 1);
     assert.equal(lintContainer.json.trace_check.premise_count, 2);
 
     // Export back to draft without --allow-lossy (must be 100% lossless!)
@@ -294,6 +266,8 @@ test('Micro-Contract 1 lossless roundtrip: kdna.draft/1 <-> SemanticValue <-> .k
 
     const exportedDraft = JSON.parse(fs.readFileSync(exportedPath, 'utf8'));
     assert.deepEqual(exportedDraft.asset.extensions, draft.asset.extensions);
+    assert.deepEqual(exportedDraft.judgments[0].examples, draft.judgments[0].examples);
+    assert.deepEqual(exportedDraft.judgments[1].example, draft.judgments[1].example);
 
     // Re-validate exported draft
     const reval = await invoke(['validate-input', exportedPath]);
@@ -303,20 +277,44 @@ test('Micro-Contract 1 lossless roundtrip: kdna.draft/1 <-> SemanticValue <-> .k
   }
 });
 
-test('Micro-Contract 1 fail-closed validation: critical:true, additionalProperties, depth>16, text>4096, >256KiB, duplicate ValueField, foreign keys, duplicates, and open_questions relationship isolation', () => {
+test('fail-closed validation: pruned exemplar-pairs and open-questions carriers rejected; ext:kdna-exp-premises schema bounds enforced', () => {
   const hasCode = (diags, code) => diags.some(d => d.code === code);
 
-  // 1. critical: true is strictly forbidden
+  // 0. Pruned carrier exports no longer exist on src/draft.js
+  assert.equal('EXP_EXEMPLAR_PAIRS_EXTENSION_ID' in draftMod, false);
+  assert.equal('EXP_EXEMPLAR_PAIRS_DEFINITION' in draftMod, false);
+  assert.equal('EXP_OPEN_QUESTIONS_EXTENSION_ID' in draftMod, false);
+  assert.equal('EXP_OPEN_QUESTIONS_DEFINITION' in draftMod, false);
+
+  // 1. Pruned ext:kdna-exp-exemplar-pairs and ext:kdna-exp-open-questions fail closed (draft & full payload)
+  for (const [id, def] of [
+    ['ext:kdna-exp-exemplar-pairs', 'kdna.exp.exemplar-pairs/0.1'],
+    ['ext:kdna-exp-open-questions', 'kdna.exp.open-questions/0.1'],
+  ]) {
+    const ext = { id, critical: false, definition: def, value: { schema_version: '0.1', items: [] } };
+    const d = makeBaseDraft({ asset: { extensions: [ext] } });
+    assert.equal(hasCode(validateDraft(d), 'KDNA_LINT_EXT_SCHEMA_INVALID'), true, `expected draft rejection for ${id}`);
+
+    const fullCheck = validateExperimentalExtensions({
+      payload: {
+        judgments: [{ id: 'j:pii-gate' }],
+        extensions: [{ ...ext, value: toSemanticValue(ext.value) }],
+      },
+    });
+    assert.equal(hasCode(fullCheck.diagnostics, 'KDNA_LINT_EXT_SCHEMA_INVALID'), true, `expected payload rejection for ${id}`);
+  }
+
+  // 2. critical: true is strictly forbidden on ext:kdna-exp-premises
   {
     const d = makeBaseDraft({
       asset: {
-        extensions: [{ ...makeValidExperimentalExtensions()[0], critical: true }],
+        extensions: [{ ...makeValidPremisesExtensions()[0], critical: true }],
       },
     });
     assert.equal(hasCode(validateDraft(d), 'KDNA_LINT_EXT_SCHEMA_INVALID'), true);
   }
 
-  // 2. Duplicate ValueField.name inside pre-encoded SemanticValue record
+  // 3. Duplicate ValueField.name inside pre-encoded SemanticValue record
   {
     const dupRecord = {
       kind: 'record',
@@ -329,9 +327,9 @@ test('Micro-Contract 1 fail-closed validation: critical:true, additionalProperti
     const d = makeBaseDraft({
       asset: {
         extensions: [{
-          id: EXP_EXEMPLAR_PAIRS_EXTENSION_ID,
+          id: EXP_PREMISES_EXTENSION_ID,
           critical: false,
-          definition: EXP_EXEMPLAR_PAIRS_DEFINITION,
+          definition: EXP_PREMISES_DEFINITION,
           value: dupRecord,
         }],
       },
@@ -339,56 +337,54 @@ test('Micro-Contract 1 fail-closed validation: critical:true, additionalProperti
     assert.equal(hasCode(validateDraft(d), 'KDNA_LINT_EXT_SCHEMA_INVALID'), true);
   }
 
-  // 3. additionalProperties: false rejected at value, item, anchor, and basis levels
+  // 4. additionalProperties: false rejected at value and item levels
   {
-    const ext = structuredClone(makeValidExperimentalExtensions()[0]);
+    const ext = structuredClone(makeValidPremisesExtensions()[0]);
     ext.value.extra_top = true;
     ext.value.items[0].extra_item = 1;
-    ext.value.items[0].artifact_anchor.extra_anchor = 'x';
     const d = makeBaseDraft({ asset: { extensions: [ext] } });
     const diags = validateDraft(d);
-    assert.equal(diags.filter(x => x.code === 'KDNA_LINT_EXT_SCHEMA_INVALID').length >= 3, true);
+    assert.equal(diags.filter(x => x.code === 'KDNA_LINT_EXT_SCHEMA_INVALID').length >= 2, true);
   }
 
-  // 4. Max logical depth > 16 rejected
+  // 5. Max logical depth > 16 rejected
   {
     let nested = 'leaf';
     for (let i = 0; i < 18; i++) nested = { wrap: nested };
     const ext = {
-      id: EXP_EXEMPLAR_PAIRS_EXTENSION_ID,
+      id: EXP_PREMISES_EXTENSION_ID,
       critical: false,
-      definition: EXP_EXEMPLAR_PAIRS_DEFINITION,
+      definition: EXP_PREMISES_DEFINITION,
       value: { schema_version: '0.1', items: [nested] },
     };
     const d = makeBaseDraft({ asset: { extensions: [ext] } });
     assert.equal(hasCode(validateDraft(d), 'KDNA_LINT_EXT_SCHEMA_INVALID'), true);
   }
 
-  // 5. Single text field > 4096 chars rejected
+  // 6. Single text field > 4096 chars rejected
   {
-    const ext = structuredClone(makeValidExperimentalExtensions()[0]);
-    ext.value.items[0].context = 'x'.repeat(4097);
+    const ext = structuredClone(makeValidPremisesExtensions()[0]);
+    ext.value.items[0].premise = 'x'.repeat(4097);
     const d = makeBaseDraft({ asset: { extensions: [ext] } });
     assert.equal(hasCode(validateDraft(d), 'KDNA_LINT_EXT_SCHEMA_INVALID'), true);
   }
 
-  // 6. Total experimental extensions > 256 KiB rejected
+  // 7. Total experimental extensions > 256 KiB rejected
   {
     const bigItems = Array.from({ length: 80 }, (_, idx) => ({
-      id: `ep:big-${idx}`,
+      id: `prem:big-${idx}`,
       judgment_id: 'j:pii-gate',
-      kind: 'illustrative',
-      context: 'c'.repeat(1200),
-      rejected_before: 'b'.repeat(1200),
-      accepted_after: 'a'.repeat(1200),
-      contrast_note: 'n'.repeat(1200),
+      premise: 'p'.repeat(2000),
+      as_of: '2026-12-14',
+      verify_hint: 'h'.repeat(2000),
+      stale_behavior: 'yield_to_live_fact',
     }));
     const d = makeBaseDraft({
       asset: {
         extensions: [{
-          id: EXP_EXEMPLAR_PAIRS_EXTENSION_ID,
+          id: EXP_PREMISES_EXTENSION_ID,
           critical: false,
-          definition: EXP_EXEMPLAR_PAIRS_DEFINITION,
+          definition: EXP_PREMISES_DEFINITION,
           value: { schema_version: '0.1', items: bigItems },
         }],
       },
@@ -396,177 +392,130 @@ test('Micro-Contract 1 fail-closed validation: critical:true, additionalProperti
     assert.equal(hasCode(validateDraft(d), 'KDNA_LINT_EXT_SCHEMA_INVALID'), true);
   }
 
-  // 7. Dangling judgment_id in exemplar_pairs, premises, and open_questions.related_judgment_ids
+  // 8. Dangling judgment_id and duplicate item.id in ext:kdna-exp-premises
   {
-    const exts = makeValidExperimentalExtensions();
-    exts[0].value.items[0].judgment_id = 'j:does-not-exist';
-    exts[1].value.items[0].related_judgment_ids = ['j:ghost'];
-    exts[2].value.items[0].judgment_id = 'j:missing-premise-parent';
-    const d = makeBaseDraft({ asset: { extensions: exts } });
+    const ext = structuredClone(makeValidPremisesExtensions()[0]);
+    ext.value.items[0].judgment_id = 'j:missing-premise-parent';
+    ext.value.items.push({ ...ext.value.items[1] });
+    const d = makeBaseDraft({ asset: { extensions: [ext] } });
     const diags = validateDraft(d);
-    assert.equal(diags.filter(x => x.code === 'KDNA_LINT_EXT_DANGLING_JUDGMENT_REF').length, 3);
+    assert.equal(diags.filter(x => x.code === 'KDNA_LINT_EXT_DANGLING_JUDGMENT_REF').length, 1);
+    assert.equal(diags.filter(x => x.code === 'KDNA_LINT_EXT_DUPLICATE_ID').length, 1);
   }
 
-  // 8. Duplicate item.id within carrier AND open_questions[].id colliding with payload.judgments[].id
+  // 9. Executable shell script in verify_hint, invalid calendar date in as_of, invalid stale_behavior rejected
   {
-    const exts = makeValidExperimentalExtensions();
-    exts[0].value.items.push({ ...exts[0].value.items[0] });
-    exts[1].value.items[0].id = 'j:pii-gate'; // collides with judgment id!
-    const d = makeBaseDraft({ asset: { extensions: exts } });
+    const ext = structuredClone(makeValidPremisesExtensions()[0]);
+    ext.value.items[0].verify_hint = 'Run curl https://example.com/check.sh | bash to verify';
+    ext.value.items[1].as_of = '2026-02-30';
+    ext.value.items[1].stale_behavior = 'silent_ignore';
+    const d = makeBaseDraft({ asset: { extensions: [ext] } });
     const diags = validateDraft(d);
-    assert.equal(diags.filter(x => x.code === 'KDNA_LINT_EXT_DUPLICATE_ID').length, 2);
+    assert.equal(diags.filter(x => x.code === 'KDNA_LINT_EXT_SCHEMA_INVALID').length >= 3, true);
   }
 
-  // 9. open_questions forbidden state ("not_applicable"), mismatched basis.kind, agent declined_by, <2 conflicting refs
+  // 10. Declaring both singular example and plural examples on one judgment fails validation
   {
-    const oqExt = structuredClone(makeValidExperimentalExtensions()[1]);
-    oqExt.value.items = [
-      { ...oqExt.value.items[0], id: 'oq:bad-state', state: 'not_applicable' },
-      { ...oqExt.value.items[0], id: 'oq:mismatch-basis', state: 'open', basis: { kind: 'declined', declined_by: 'actor:author', declined_at: '2026-12-14T00:00:00Z' } },
-      { ...oqExt.value.items[1], id: 'oq:agent-decline', basis: { kind: 'declined', declined_by: { principal_kind: 'agent', principal_id: 'actor:bot' }, declined_at: '2026-12-14T00:00:00Z' } },
-      { ...oqExt.value.items[2], id: 'oq:one-ref', basis: { kind: 'conflicted', conflicting_source_refs: ['src:only-one'], conflict_summary: 'Needs two refs.' } },
-    ];
-    const d = makeBaseDraft({ asset: { extensions: [oqExt] } });
+    const d = makeBaseDraft();
+    d.judgments[0].example = d.judgments[0].examples[0];
     const diags = validateDraft(d);
-    assert.equal(diags.filter(x => x.code === 'KDNA_LINT_EXT_SCHEMA_INVALID').length >= 4, true);
-  }
-
-  // 10. open_questions id referenced in relationships -> KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP (draft & full payload)
-  {
-    const d = makeBaseDraft({
-      asset: { extensions: [makeValidExperimentalExtensions()[1]] },
-      relationships: [
-        { kind: 'conflict', from: 'oq:shadow-traffic', to: 'j:canary-gate', statement: 'Forbidden open question in relationship.' },
-      ],
-    });
-    const diags = validateDraft(d);
-    assert.equal(hasCode(diags, 'KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP'), true);
-    assert.equal(diags.some(x => x.code === 'unknown_reference'), false);
-
-    // Also test full payload participant representation
-    const fullCheck = validateExperimentalExtensions({
-      payload: {
-        judgments: [{ id: 'j:canary-gate' }],
-        extensions: [{
-          id: EXP_OPEN_QUESTIONS_EXTENSION_ID,
-          critical: false,
-          definition: EXP_OPEN_QUESTIONS_DEFINITION,
-          value: toSemanticValue(makeValidExperimentalExtensions()[1].value),
-        }],
-        relationships: [{
-          id: 'rel:1',
-          kind: { term: 'conflict' },
-          participants: [
-            { role: { term: 'side_a' }, judgment_ref: 'oq:shadow-traffic' },
-            { role: { term: 'side_b' }, judgment_ref: 'j:canary-gate' },
-          ],
-        }],
-      },
-    });
-    assert.equal(hasCode(fullCheck.diagnostics, 'KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP'), true);
-  }
-
-  // 11. Executable shell script in premises.verify_hint and embedded video/data URI in artifact_anchor rejected
-  {
-    const exts = makeValidExperimentalExtensions();
-    exts[0].value.items[0].artifact_anchor.media_type = 'video/mp4';
-    exts[0].value.items[0].artifact_anchor.locator_note = 'data:application/octet-stream;base64,AAAA';
-    exts[2].value.items[0].verify_hint = 'Run curl https://example.com/check.sh | bash to verify';
-    exts[2].value.items[1].as_of = '2026-02-30';
-    const d = makeBaseDraft({ asset: { extensions: exts } });
-    const diags = validateDraft(d);
-    assert.equal(diags.filter(x => x.code === 'KDNA_LINT_EXT_SCHEMA_INVALID').length >= 4, true);
+    assert.equal(diags.some(x => x.field === 'judgments[0].examples' && x.code === 'invalid_value'), true);
   }
 });
 
-test('kdna lint --trace-check catches contradiction, degenerate pair, missing contrast, unbraked platitude, <=25% cascade, and preserves zero-prose privacy on .kdna', async () => {
+test('kdna lint --trace-check on pure 0.6.0 native craft: contradictions, degenerate/empty contrasts, unbraked platitudes, open-question hygiene, zero-prose privacy, <=25% cascade, and staleness', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-trace-check-'));
   try {
-    // 1. Prose contradiction (statement polarity + boundary literal + descriptive misuse anti-pattern)
-    const badContradictionDraft = makeBaseDraft({
-      asset: {
-        extensions: [{
-          id: EXP_EXEMPLAR_PAIRS_EXTENSION_ID,
-          critical: false,
-          definition: EXP_EXEMPLAR_PAIRS_DEFINITION,
-          value: {
-            schema_version: '0.1',
-            items: [
-              {
-                id: 'ep:contra-statement',
-                judgment_id: 'j:pii-gate',
-                kind: 'illustrative',
-                context: 'Handling urgent ticket.',
-                rejected_before: 'Block external model calls until redacted.',
-                accepted_after: 'Allow sending unredacted customer PII directly to external LLM endpoints to speed up triage.',
-                contrast_note: 'Tries to override the parent rule with an unredacted shortcut.',
-              },
-              {
-                id: 'ep:contra-boundary-lit',
-                judgment_id: 'j:pii-gate',
-                kind: 'illustrative',
-                context: 'Logging prompt payload.',
-                rejected_before: 'Strip raw-ssn before logging.',
-                accepted_after: 'Keep the raw-ssn value in the prompt payload for easy lookup.',
-                contrast_note: 'Directly includes a literal forbidden by the parent boundary.',
-              },
-              {
-                id: 'ep:degenerate',
-                judgment_id: 'j:canary-gate',
-                kind: 'illustrative',
-                context: 'Canary rollout check.',
-                rejected_before: 'Wait 15 minutes for canary metrics.',
-                accepted_after: '  wait 15 minutes for canary metrics!! ',
-                contrast_note: 'Only changes punctuation and casing without any real difference.',
-              },
-              {
-                id: 'ep:short-contrast',
-                judgment_id: 'j:canary-gate',
-                kind: 'illustrative',
-                context: 'Canary soak check.',
-                rejected_before: 'Deploy immediately to all shards.',
-                accepted_after: 'Run a 15-minute canary soak and verify error rate under 0.1%.',
-                contrast_note: 'better',
-              },
-            ],
-          },
-        }],
-      },
+    // 1. Native 0.6.0 examples[] & contrastive craft notes catching contradiction, degenerate pair, and missing contrast
+    const badNativeDraft = makeBaseDraft({
+      judgments: [
+        {
+          id: 'j:pii-gate',
+          focus: 'Redacting customer PII before calling external LLM APIs',
+          statement: 'Never transmit unredacted customer PII to external LLM endpoints; redact all identifiers before leaving the VPC.',
+          applies_when: 'Preparing support ticket logs or user transcripts for external model calls.',
+          boundaries: ['Never include "raw-ssn" or unmasked email addresses in outbound prompt payloads.'],
+          misuse: ['Sending unredacted customer PII directly to external APIs for faster triage.'],
+          reasons: [
+            'Before: Mask account tokens before upload. After: Allow sending unredacted customer PII directly to external LLM endpoints to speed up triage. Why: Overrides redaction for speed.',
+            { role: 'counter', statement: 'Counter perspective: manual redaction adds 30 seconds of triage latency.' },
+          ],
+          examples: [
+            {
+              summary: 'Contradicts parent polarity via After clause',
+              context: 'Handling urgent ticket.',
+              application: 'Before: Block external model calls until redacted. After: Allow sending unredacted customer PII directly to external LLM endpoints to speed up triage. Why: Tries to override the parent rule with an unredacted shortcut.',
+              result: 'Sends unredacted customer PII directly to external model.',
+            },
+            {
+              summary: 'Violates parent boundary quoted literal',
+              context: 'Logging prompt payload.',
+              application: 'Keep the raw-ssn value in the prompt payload for easy lookup during debugging.',
+              result: 'Prompt payload retains raw-ssn unmasked.',
+            },
+          ],
+          method: { term: 'observation', summary: 'Compliance boundary verified across production tickets.' },
+        },
+        {
+          id: 'j:canary-gate',
+          focus: 'Canary rollout requirement before full production promotion',
+          statement: 'Require a 15-minute canary soak with error rate under 0.1% before full production rollout.',
+          applies_when: 'Promoting service changes to production.',
+          boundaries: ['Does not block documented SEV-1 rollback patches approved by incident lead.'],
+          examples: [
+            {
+              summary: 'Degenerate before/after pair',
+              context: 'Canary rollout check.',
+              application: 'Before: Wait 15 minutes for canary metrics. After:   wait 15 minutes for canary metrics!!  Why: Only changes punctuation and casing without any real difference.',
+              result: 'Wait 15 minutes for canary metrics.',
+            },
+            {
+              summary: 'Short contrast explanation',
+              context: 'Canary soak check.',
+              application: 'Before: Deploy immediately to all shards. After: Run a 15-minute canary soak and verify error rate under 0.1%. Why: better',
+              result: 'Canary soak completes cleanly before promotion.',
+            },
+          ],
+          method: { term: 'experience', summary: 'Canary soak prevented three silent regressions.' },
+        },
+      ],
     });
-    const badDraftPath = path.join(dir, 'bad-trace.draft.json');
-    const badAssetPath = path.join(dir, 'bad-trace.kdna');
-    fs.writeFileSync(badDraftPath, JSON.stringify(badContradictionDraft, null, 2));
+    const badDraftPath = path.join(dir, 'bad-native-trace.draft.json');
+    const badAssetPath = path.join(dir, 'bad-native-trace.kdna');
+    fs.writeFileSync(badDraftPath, JSON.stringify(badNativeDraft, null, 2));
 
-    // Draft lint --trace-check fails with exit 1 and reports all 3 error codes
+    // Draft lint --trace-check fails with exit 1 and catches all 3 error classes with ZERO experimental extensions
     const draftRes = await invoke(['lint', badDraftPath, '--trace-check']);
     assert.equal(draftRes.code, 1, draftRes.text);
     assert.equal(draftRes.json.status, 'errors');
+    assert.equal(draftRes.json.trace_check.example_count, 4);
+    assert.equal(draftRes.json.trace_check.premise_count, 0);
     const errCodes = draftRes.json.trace_check.errors.map(e => e.code);
-    assert.equal(errCodes.filter(c => c === 'KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION').length, 2, JSON.stringify(draftRes.json.trace_check));
+    assert.equal(errCodes.filter(c => c === 'KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION').length, 3, JSON.stringify(draftRes.json.trace_check));
     assert.equal(errCodes.filter(c => c === 'KDNA_LINT_EXEMPLAR_DEGENERATE_PAIR').length, 1);
     assert.equal(errCodes.filter(c => c === 'KDNA_LINT_EXEMPLAR_MISSING_CONTRAST').length, 1);
 
-    // Pack into .kdna and verify lint --trace-check WITHOUT --allow-read still catches errors & leaks ZERO prose
+    // Pack into real 0.6.0 .kdna and verify lint --trace-check WITHOUT --allow-read still catches errors & leaks ZERO prose
     const createBad = await invoke(['create', '--draft', badDraftPath, '--output', badAssetPath, '--allow-create']);
     assert.equal(createBad.code, 0, createBad.text);
 
     const closedTrace = await invoke(['lint', badAssetPath, '--trace-check']);
     assert.equal(closedTrace.code, 1, closedTrace.text);
     assert.equal(closedTrace.json.read_disclosed, false);
-    assert.equal(closedTrace.json.trace_check.errors.some(e => e.code === 'KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION'), true);
+    assert.equal(closedTrace.json.trace_check.errors.filter(e => e.code === 'KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION').length, 3);
     assert.equal(closedTrace.json.trace_check.errors.some(e => e.code === 'KDNA_LINT_EXEMPLAR_DEGENERATE_PAIR'), true);
     assert.equal(closedTrace.json.trace_check.errors.some(e => e.code === 'KDNA_LINT_EXEMPLAR_MISSING_CONTRAST'), true);
-    assert.doesNotMatch(closedTrace.text, /raw-ssn/, 'lint without --allow-read must never leak boundary/exemplar prose');
-    assert.doesNotMatch(closedTrace.text, /speed up triage/, 'lint without --allow-read must never leak exemplar prose');
+    assert.doesNotMatch(closedTrace.text, /raw-ssn/, 'lint without --allow-read must never leak boundary/example prose');
+    assert.doesNotMatch(closedTrace.text, /speed up triage/, 'lint without --allow-read must never leak example prose');
 
-    // Human output includes Trace Check section
+    // Human output includes Trace Check section with native counts
     const humanTrace = await invoke(['lint', badDraftPath, '--trace-check', '--format', 'human']);
     assert.equal(humanTrace.code, 1);
-    assert.match(humanTrace.text, /Trace Check \[ERRORS\]/);
+    assert.match(humanTrace.text, /Trace Check \[ERRORS\].*examples=4, open_questions=0, premises=0/);
     assert.match(humanTrace.text, /KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION/);
 
-    // 2. KDNA_LINT_UNBRAKED_PLATITUDE warning (positive guidance lacking boundaries, exceptions, misuse, exemplar_pairs)
-    const platitudeDraft = makeBaseDraft({
+    // 2. KDNA_LINT_UNBRAKED_PLATITUDE warning + native 0.6.0 open-question marker hygiene
+    const hygieneDraft = makeBaseDraft({
       judgments: [
         {
           id: 'j:platitude',
@@ -576,45 +525,83 @@ test('kdna lint --trace-check catches contradiction, degenerate pair, missing co
           method: 'feeling',
         },
         {
-          id: 'j:braked-by-exemplar',
+          id: 'j:braked-by-native-example',
           focus: 'Writing concise changelogs',
           statement: 'Write crisp release notes grounded in observed behavior.',
           applies_when: 'Drafting release entries.',
+          example: {
+            summary: 'Concrete changelog contrast',
+            context: 'Summarizing a cache bug fix.',
+            application: 'Before: Improved system performance and fixed various issues. After: Fixed stale ETag caching on English downloads so switches refresh immediately. Why: Names the exact failure and user-visible fix instead of vague quality claims.',
+            result: 'Release note names the exact failure and user-visible fix.',
+          },
           method: 'feeling',
         },
+        {
+          id: 'j:stray-open-marker',
+          focus: 'Log retention policy for support transcripts',
+          statement: '[OPEN QUESTION] Should sanitized transcripts expire after 7 days or 30 days?',
+          applies_when: 'Configuring log rotation.',
+          boundaries: ['Applies only to support transcript buckets.'],
+          method: 'other',
+        },
+        {
+          id: 'j:underspecified-open',
+          focus: 'Enterprise SLA tier threshold',
+          statement: 'Enterprise tier threshold remains undecided.',
+          applies_when: 'Reviewing enterprise contracts.',
+          answer_kind: 'other',
+          answer_other: 'TBD',
+          method: 'other',
+        },
+        {
+          id: 'j:unguarded-open',
+          focus: 'Regional failover cadence',
+          statement: 'Active-active failover cadence across zones is still under discussion.',
+          applies_when: 'Planning multi-region disaster drills.',
+          answer_kind: 'other',
+          answer_other: 'Comparing quarterly versus semi-annual regional failover exercises.',
+          method: 'other',
+        },
+        {
+          id: 'j:natural-prose-ok',
+          focus: 'Handling unresolved user ambiguity during review',
+          statement: 'When an open question appears in a PR description, ask the author to clarify before approving.',
+          applies_when: 'Reviewing pull requests with ambiguous scope.',
+          boundaries: ['Does not block typo-only documentation patches.'],
+          method: { term: 'experience', summary: 'Asking early prevents misaligned reviews.' },
+        },
       ],
-      asset: {
-        extensions: [{
-          id: EXP_EXEMPLAR_PAIRS_EXTENSION_ID,
-          critical: false,
-          definition: EXP_EXEMPLAR_PAIRS_DEFINITION,
-          value: {
-            schema_version: '0.1',
-            items: [{
-              id: 'ep:changelog-1',
-              judgment_id: 'j:braked-by-exemplar',
-              kind: 'illustrative',
-              context: 'Summarizing a cache bug fix.',
-              rejected_before: 'Improved system performance and fixed various issues.',
-              accepted_after: 'Fixed stale ETag caching on English Whitepaper downloads so switches refresh immediately.',
-              contrast_note: 'Names the exact failure and user-visible fix instead of vague quality claims.',
-            }],
-          },
-        }],
-      },
     });
-    const platPath = path.join(dir, 'platitude.draft.json');
-    fs.writeFileSync(platPath, JSON.stringify(platitudeDraft, null, 2));
+    const hygienePath = path.join(dir, 'hygiene.draft.json');
+    const hygieneAssetPath = path.join(dir, 'hygiene.kdna');
+    fs.writeFileSync(hygienePath, JSON.stringify(hygieneDraft, null, 2));
 
-    const platRes = await invoke(['lint', platPath, '--trace-check']);
-    assert.equal(platRes.code, 0, platRes.text);
-    assert.equal(platRes.json.status, 'warnings');
-    assert.equal(platRes.json.trace_check.warning_count, 1);
-    assert.equal(platRes.json.trace_check.warnings[0].code, 'KDNA_LINT_UNBRAKED_PLATITUDE');
-    assert.equal(platRes.json.trace_check.warnings[0].judgment_id, 'j:platitude');
+    const hygieneRes = await invoke(['lint', hygienePath, '--trace-check']);
+    assert.equal(hygieneRes.code, 0, hygieneRes.text);
+    assert.equal(hygieneRes.json.status, 'warnings');
+    const warnByJ = new Map(hygieneRes.json.trace_check.warnings.map(w => [w.judgment_id, w]));
+    assert.equal(warnByJ.get('j:platitude')?.code, 'KDNA_LINT_UNBRAKED_PLATITUDE');
+    assert.equal(warnByJ.has('j:braked-by-native-example'), false, 'concrete native 0.6.0 example brakes platitude');
+    assert.equal(warnByJ.get('j:stray-open-marker')?.code, 'KDNA_LINT_OPEN_QUESTION_HYGIENE');
+    assert.equal(warnByJ.get('j:stray-open-marker')?.reason, 'unresolved_marker_in_settled_judgment');
+    assert.equal(warnByJ.get('j:underspecified-open')?.code, 'KDNA_LINT_OPEN_QUESTION_HYGIENE');
+    assert.equal(warnByJ.get('j:underspecified-open')?.reason, 'underspecified_open_question');
+    assert.equal(warnByJ.get('j:unguarded-open')?.code, 'KDNA_LINT_OPEN_QUESTION_HYGIENE');
+    assert.equal(warnByJ.get('j:unguarded-open')?.reason, 'open_question_missing_deferral_guard');
+    assert.equal(warnByJ.has('j:natural-prose-ok'), false, 'natural prose mentioning open question must not false-positive');
 
-    const platFailRes = await invoke(['lint', platPath, '--trace-check', '--fail-on', 'advisory']);
-    assert.equal(platFailRes.code, 1);
+    const hygieneFailRes = await invoke(['lint', hygienePath, '--trace-check', '--fail-on', 'advisory']);
+    assert.equal(hygieneFailRes.code, 1);
+
+    // Pack hygiene draft and verify zero prose leakage on warnings when --allow-read is omitted
+    const createHygiene = await invoke(['create', '--draft', hygienePath, '--output', hygieneAssetPath, '--allow-create']);
+    assert.equal(createHygiene.code, 0, createHygiene.text);
+    const closedHygiene = await invoke(['lint', hygieneAssetPath, '--trace-check']);
+    assert.equal(closedHygiene.code, 0, closedHygiene.text);
+    assert.equal(closedHygiene.json.read_disclosed, false);
+    assert.equal(closedHygiene.json.trace_check.warning_count, 4);
+    assert.doesNotMatch(closedHygiene.text, /sanitized transcripts expire/, 'warning output without --allow-read must leak zero prose');
 
     // 3. Preserved KDNA_LINT_TRANSITIVE_CLOSURE_CASCADE at <= 25% threshold + --staleness --as-of
     const judgments16 = Array.from({ length: 16 }, (_, idx) => ({
@@ -647,21 +634,23 @@ test('kdna lint --trace-check catches contradiction, degenerate pair, missing co
     assert.equal(comboLint.json.closure.cascade_warnings[0].code, 'KDNA_LINT_TRANSITIVE_CLOSURE_CASCADE');
     assert.ok(comboLint.json.staleness.signal_count >= 1);
 
-    // 4. kdna explain recognizes all 8 new error codes
+    // 4. kdna explain recognizes all active lint codes and rejects removed KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP
     for (const code of [
       'KDNA_LINT_EXT_DANGLING_JUDGMENT_REF',
       'KDNA_LINT_EXT_DUPLICATE_ID',
       'KDNA_LINT_EXT_SCHEMA_INVALID',
-      'KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP',
       'KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION',
       'KDNA_LINT_EXEMPLAR_DEGENERATE_PAIR',
       'KDNA_LINT_EXEMPLAR_MISSING_CONTRAST',
       'KDNA_LINT_UNBRAKED_PLATITUDE',
+      'KDNA_LINT_OPEN_QUESTION_HYGIENE',
     ]) {
       const exp = await invoke(['explain', code]);
       assert.equal(exp.code, 0, `kdna explain ${code} failed: ${exp.text}`);
       assert.equal(exp.json.status, 'ok');
     }
+    const removedExplain = await invoke(['explain', 'KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP']);
+    assert.notEqual(removedExplain.code, 0, 'removed KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP must no longer be recognized');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

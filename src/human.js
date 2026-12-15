@@ -576,44 +576,44 @@ const ERROR_CODES = Object.freeze({
   KDNA_LINT_EXT_DUPLICATE_ID: {
     category: 'authoring',
     exit_code: 1,
-    summary: 'An experimental extension repeats an `item.id`, or an open-question `id` collides with a `payload.judgments[].id`.',
-    next: 'Assign unique item IDs within each extension carrier and keep open-question IDs disjoint from judgment IDs.',
+    summary: 'An experimental extension repeats an `item.id` within the same carrier.',
+    next: 'Assign unique item IDs within each experimental extension carrier.',
   },
   KDNA_LINT_EXT_SCHEMA_INVALID: {
     category: 'authoring',
     exit_code: 1,
-    summary: 'A top-level experimental extension violated closed schema rules (`critical: false`, `additionalProperties: false`, nesting depth <= 16, text <= 4096 chars, total <= 256 KiB, or passive hint/anchor bounds).',
+    summary: 'A top-level experimental extension violated closed schema rules (`critical: false`, `additionalProperties: false`, nesting depth <= 16, text <= 4096 chars, total <= 256 KiB, or passive `verify_hint` bounds) or declared an unsupported experimental carrier.',
     next: 'Inspect the reported field path and fix the extension shape before compiling or packing.',
-  },
-  KDNA_LINT_OPEN_QUESTION_IN_RELATIONSHIP: {
-    category: 'authoring',
-    exit_code: 1,
-    summary: 'An open-question ID appeared in `relationships[]`, violating mandatory closure isolation.',
-    next: 'Remove open-question IDs from `relationships[]`; use `related_judgment_ids` inside `ext:kdna-exp-open-questions` for non-graph reference only.',
   },
   KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION: {
     category: 'authoring',
     exit_code: 1,
-    summary: '`kdna lint --trace-check` detected an exemplar pair whose `accepted_after` contradicts its parent judgment statement, boundaries, or misuse warnings.',
-    next: 'Rewrite `accepted_after` (or update the parent judgment/boundaries) so the contrastive example aligns with the rule prose.',
+    summary: '`kdna lint --trace-check` detected a native 0.6.0 example or contrastive craft note whose accepted disposition contradicts its parent judgment statement, boundaries, or misuse warnings.',
+    next: 'Rewrite the example application/result (or update the parent judgment/boundaries) so the native 0.6.0 example aligns with the rule prose.',
   },
   KDNA_LINT_EXEMPLAR_DEGENERATE_PAIR: {
     category: 'authoring',
     exit_code: 1,
-    summary: '`kdna lint --trace-check` detected an exemplar pair whose `rejected_before` and `accepted_after` are identical or placeholders after normalization.',
-    next: 'Supply a genuine contrastive before/after pair showing the concrete rejected failure and accepted revision.',
+    summary: '`kdna lint --trace-check` detected a native 0.6.0 example or contrastive craft note with empty, placeholder, or identical before/after contrast after normalization.',
+    next: 'Supply a genuine native 0.6.0 contrastive example showing a distinct rejected failure and accepted revision.',
   },
   KDNA_LINT_EXEMPLAR_MISSING_CONTRAST: {
     category: 'authoring',
     exit_code: 1,
-    summary: '`kdna lint --trace-check` detected an exemplar pair with an empty, placeholder, or too-short (< 12 meaningful chars) `contrast_note`.',
-    next: 'Write a concrete `contrast_note` (>= 12 meaningful characters) explaining why `accepted_after` beats `rejected_before`.',
+    summary: '`kdna lint --trace-check` detected a native 0.6.0 example or contrastive craft note with an empty, placeholder, or too-short (< 12 meaningful chars) application or contrast explanation.',
+    next: 'Write a concrete explanation (>= 12 meaningful characters) in the native 0.6.0 example explaining why the accepted revision beats the rejected case.',
   },
   KDNA_LINT_UNBRAKED_PLATITUDE: {
     category: 'authoring',
     exit_code: 0,
-    summary: '`kdna lint --trace-check` flagged positive guidance lacking judgment-level boundaries, conditional exceptions, misuse warnings, and exemplar pairs.',
-    next: 'Add an explicit boundary, conditional exception, misuse warning, or contrastive exemplar pair so the judgment carries an operational brake.',
+    summary: '`kdna lint --trace-check` flagged positive guidance lacking judgment-level boundaries, conditional exceptions, misuse warnings, and native 0.6.0 examples.',
+    next: 'Add an explicit boundary, conditional exception, misuse warning, or concrete native 0.6.0 example so the judgment carries an operational brake.',
+  },
+  KDNA_LINT_OPEN_QUESTION_HYGIENE: {
+    category: 'authoring',
+    exit_code: 0,
+    summary: '`kdna lint --trace-check` detected a stray unresolved/open-question marker in a settled judgment or an underspecified/unguarded native 0.6.0 `answer_kind: "other"` open question.',
+    next: 'Resolve stray markers in settled judgments, or mark open items with `answer_kind: "other"` plus a concrete `answer_other` definition (>= 12 meaningful chars) and explicit deferral/boundary guard.',
   },
   KDNA_ACTIVATE_EXPECT_MISMATCH: {
     category: 'source',
@@ -3077,7 +3077,7 @@ function renderLint(report, options = {}) {
   }
   if (isObject(report.trace_check)) {
     const tc = report.trace_check;
-    lines.push(`  Trace Check [${String(tc.status || 'clean').toUpperCase()}]: ${tc.error_count ?? 0} error(s), ${tc.warning_count ?? 0} warning(s) (exemplar_pairs=${tc.exemplar_pair_count ?? 0}, open_questions=${tc.open_question_count ?? 0}, premises=${tc.premise_count ?? 0})`);
+    lines.push(`  Trace Check [${String(tc.status || 'clean').toUpperCase()}]: ${tc.error_count ?? 0} error(s), ${tc.warning_count ?? 0} warning(s) (examples=${tc.example_count ?? 0}, open_questions=${tc.open_question_judgment_count ?? 0}, premises=${tc.premise_count ?? 0})`);
     for (const tw of tc.warnings ?? []) {
       lines.push(wrap(`- [${tw.code}] ${tw.field ?? '/'}: ${tw.message ?? ''}`, '    ', WIDTH, wrapOpts));
     }

@@ -1001,6 +1001,9 @@ const PLACEHOLDER_TEXT_RE = /^(?:todo\b.*|tbd\b.*|n\/?a|none|placeholder|fixme\b
 const EXPLICIT_BRAKE_SIGNAL_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|forbid|forbidden|prohibit|prohibited|ban|banned|reject|rejected|refuse|refused|block|blocked|deny|denied|stop|halt|avoid|unless|except|instead\s+of|rather\s+than)\b|(?:绝不|不要|不得|不允许|不可|不准|禁止|严禁|拒绝|阻断|停用|停止|避免|除非|除了|宁可|而不是)/iu;
 const LOCAL_NEGATION_WINDOW_RE = /(?:\b(?:never|do\s+not|don't|must\s+not|avoid|forbid|prohibit|ban|without|not|remove|drop|strip|omit)\b|(?:禁止|严禁|不要|不得|不可|避免|去掉|移除|删除|杜绝|不写|不用|不加))\s*$/iu;
 const QUOTED_LITERAL_RE = /(?:"([^"\n]{3,80})"|'([^'\n]{3,80})'|`([^`\n]{3,80})`|「([^」\n]{2,80})」|『([^』\n]{2,80})』)/gu;
+const UNRESOLVED_MARKER_RE = /(?:^|[\s([（【])(?:\[(?:open[\s_-]*question|unresolved|undecided|tbd|todo)\b[^\]]*\]|【(?:开放问题|未决问题|开放待定|待定|待确认|待补充)[^】]*】)|(?:^|\n)\s*(?:open[\s_-]*question|unresolved|undecided|tbd|todo|开放问题|未决问题|开放待定|待定|待确认|待补充)\s*[:：\-]/iu;
+const OPEN_QUESTION_DEFERRAL_RE = /\b(?:ask|defer|escalate|confirm|human|owner|author|founder|pending|awaiting|review|revisit|pause|until\s+settled|do\s+not\s+assume|hold\s+for)\b|(?:请示|交由|交回|确认|人工|作者|创始人|暂不锁定|等待|复核|审定|不要擅自|尚未敲定)/iu;
+const CONTRAST_SEGMENT_RE = /(^|[\n\r.。;；!?！？|])\s*(?:(rejected(?:_before)?|before|bad|wrong|avoid|anti[- ]?example|don't|instead\s+of|改前|修改前|反例|错误示范|错误|误用|拒绝|不推荐|原稿)|(accepted(?:_after)?|after|good|right|prefer(?:red)?|revised|use|改后|修改后|正例|正确示范|正确|正解|采用|推荐|改稿|改为)|(contrast(?:_note)?|why|reason|rationale|explanation|对比说明|对比|原因|理由|为何|差异))\s*[:：]/giu;
 
 function normalizeForPairCompare(text) {
   return String(text || '')
@@ -1039,6 +1042,41 @@ function containsUnnegatedLiteral(haystack, literal) {
     pos = hayLower.indexOf(litLower, pos + litLower.length);
   }
   return false;
+}
+
+function parseContrastSegments(text) {
+  const raw = String(text || '');
+  if (!raw.trim()) return { has_contrast_markers: false, before: null, after: null, note: null, has_note_label: false };
+  CONTRAST_SEGMENT_RE.lastIndex = 0;
+  const markers = [];
+  let m;
+  while ((m = CONTRAST_SEGMENT_RE.exec(raw)) !== null) {
+    const kind = m[2] ? 'before' : (m[3] ? 'after' : 'note');
+    markers.push({
+      kind,
+      start: m.index + (m[1] ? m[1].length : 0),
+      contentStart: m.index + m[0].length,
+    });
+  }
+  if (markers.length === 0) {
+    return { has_contrast_markers: false, before: null, after: null, note: null, has_note_label: false };
+  }
+  const buckets = { before: [], after: [], note: [] };
+  let hasNoteLabel = false;
+  for (let i = 0; i < markers.length; i++) {
+    const cur = markers[i];
+    const nextStart = i + 1 < markers.length ? markers[i + 1].start : raw.length;
+    const chunk = raw.slice(cur.contentStart, nextStart).trim();
+    if (cur.kind === 'note') hasNoteLabel = true;
+    if (chunk) buckets[cur.kind].push(chunk);
+  }
+  return {
+    has_contrast_markers: markers.some(x => x.kind === 'before' || x.kind === 'after'),
+    before: buckets.before.length ? buckets.before.join(' ') : null,
+    after: buckets.after.length ? buckets.after.join(' ') : null,
+    note: buckets.note.length ? buckets.note.join(' ') : null,
+    has_note_label: hasNoteLabel,
+  };
 }
 
 function normalizeJudgmentForTrace(j, isDraft) {
@@ -1086,17 +1124,171 @@ function normalizeJudgmentForTrace(j, isDraft) {
     }
   }
 
+  const answerKind = typeof j.answer_kind === 'string' ? j.answer_kind : 'preference';
+  let answerOther = null;
+  if (answerKind === 'other') {
+    if (typeof j.answer_other === 'string') {
+      answerOther = { name: '', definition: j.answer_other.trim(), exclusion_reason: '' };
+    } else if (isObj(j.answer_other)) {
+      answerOther = {
+        name: typeof j.answer_other.name === 'string' ? j.answer_other.name.trim() : '',
+        definition: typeof j.answer_other.definition === 'string' ? j.answer_other.definition.trim() : '',
+        exclusion_reason: typeof j.answer_other.exclusion_reason === 'string' ? j.answer_other.exclusion_reason.trim() : '',
+      };
+    }
+  }
+
   return {
     id: typeof j.id === 'string' ? j.id : null,
     statement: String(statement || '').trim(),
     boundaries,
     exception_count: exceptionCount,
     misuse,
+    answer_kind: answerKind,
+    answer_other: answerOther,
   };
 }
 
-function detectExemplarProseContradiction(pair, parent) {
-  const accepted = String(pair.accepted_after || '').trim();
+function splitContextAndInput(rawContext) {
+  let contextText = typeof rawContext === 'string' ? rawContext : '';
+  let inputText = '';
+  for (const marker of ['\n输入：', '\nInput: ']) {
+    const pos = contextText.indexOf(marker);
+    if (pos > 0) {
+      inputText = contextText.slice(pos + marker.length).trim();
+      contextText = contextText.slice(0, pos).trim();
+      break;
+    }
+  }
+  return { context: contextText.trim(), input: inputText };
+}
+
+function extractNativeExamplesForTrace(input, isDraft) {
+  const out = [];
+  if (isDraft) {
+    const judgments = Array.isArray(input.judgments) ? input.judgments : [];
+    judgments.forEach((j, jIdx) => {
+      if (!isObj(j) || typeof j.id !== 'string') return;
+      if (isObj(j.example)) {
+        out.push({
+          id: `example:${j.id}`,
+          judgment_ids: [j.id],
+          field: `judgments[${jIdx}].example`,
+          summary: typeof j.example.summary === 'string' ? j.example.summary.trim() : '',
+          context: typeof j.example.context === 'string' ? j.example.context.trim() : '',
+          input: typeof j.example.input === 'string' ? j.example.input.trim() : '',
+          application: typeof j.example.application === 'string' ? j.example.application.trim() : '',
+          result: typeof j.example.result === 'string' ? j.example.result.trim() : '',
+        });
+      }
+      if (Array.isArray(j.examples)) {
+        j.examples.forEach((ex, exIdx) => {
+          if (!isObj(ex)) return;
+          const multi = j.examples.length > 1;
+          out.push({
+            id: multi ? `example:${j.id}:${exIdx + 1}` : `example:${j.id}`,
+            judgment_ids: [j.id],
+            field: `judgments[${jIdx}].examples[${exIdx}]`,
+            summary: typeof ex.summary === 'string' ? ex.summary.trim() : '',
+            context: typeof ex.context === 'string' ? ex.context.trim() : '',
+            input: typeof ex.input === 'string' ? ex.input.trim() : '',
+            application: typeof ex.application === 'string' ? ex.application.trim() : '',
+            result: typeof ex.result === 'string' ? ex.result.trim() : '',
+          });
+        });
+      }
+    });
+    return out;
+  }
+
+  const source = resolveIrOrPayload(input);
+  let rawExamples = [];
+  const irResultsByExample = new Map();
+  if (Array.isArray(source?.nodes)) {
+    rawExamples = source.nodes.filter(n => n?.role === 'example' && isObj(n.value)).map(n => n.value);
+    for (const n of source.nodes) {
+      if (n?.role === 'example_result' && isObj(n.value) && typeof n.owner?.id === 'string') {
+        if (!irResultsByExample.has(n.owner.id)) irResultsByExample.set(n.owner.id, []);
+        irResultsByExample.get(n.owner.id).push(n.value);
+      }
+    }
+  } else if (Array.isArray(source?.examples)) {
+    rawExamples = source.examples.filter(isObj);
+  }
+
+  rawExamples.forEach((ex, exIdx) => {
+    const adopted = Array.isArray(ex.adopted_judgments) ? ex.adopted_judgments : [];
+    const judgmentIds = adopted
+      .filter(a => a?.kind === 'local' && typeof a.judgment_id === 'string' && a.judgment_id.trim() !== '')
+      .map(a => a.judgment_id);
+    const { context, input: inputText } = splitContextAndInput(ex.context);
+    const resultsList = Array.isArray(ex.results) && ex.results.length > 0
+      ? ex.results
+      : (irResultsByExample.get(ex.id) ?? []);
+    const resultParts = [];
+    for (const r of resultsList) {
+      if (!isObj(r)) continue;
+      if (typeof r.statement === 'string' && r.statement.trim()) resultParts.push(r.statement.trim());
+      else if (r.value?.kind === 'text' && typeof r.value.value === 'string' && r.value.value.trim()) resultParts.push(r.value.value.trim());
+    }
+    out.push({
+      id: typeof ex.id === 'string' ? ex.id : `example:${exIdx}`,
+      judgment_ids: judgmentIds,
+      field: `/payload/examples/${exIdx}`,
+      summary: typeof ex.title === 'string' ? ex.title.trim() : '',
+      context,
+      input: inputText,
+      application: typeof ex.application === 'string' ? ex.application.trim() : '',
+      result: resultParts.join(' '),
+    });
+  });
+
+  return out;
+}
+
+function extractNativeCraftNotesForTrace(input, isDraft) {
+  const out = [];
+  if (isDraft) {
+    const judgments = Array.isArray(input.judgments) ? input.judgments : [];
+    judgments.forEach((j, jIdx) => {
+      if (!isObj(j) || typeof j.id !== 'string' || !Array.isArray(j.reasons)) return;
+      j.reasons.forEach((r, rIdx) => {
+        const text = typeof r === 'string' ? r.trim() : (isObj(r) && typeof r.statement === 'string' ? r.statement.trim() : '');
+        const role = isObj(r) && typeof r.role === 'string' ? r.role : 'support';
+        if (!text || role === 'counter' || role === 'qualification') return;
+        out.push({
+          id: `reason:${j.id}:${rIdx + 1}`,
+          judgment_id: j.id,
+          field: `judgments[${jIdx}].reasons[${rIdx}]`,
+          text,
+        });
+      });
+    });
+    return out;
+  }
+
+  const source = resolveIrOrPayload(input);
+  const rawReasons = Array.isArray(source?.nodes)
+    ? source.nodes.filter(n => n?.role === 'reason' && isObj(n.value)).map(n => n.value)
+    : (Array.isArray(source?.reasons) ? source.reasons.filter(isObj) : []);
+  rawReasons.forEach((r, rIdx) => {
+    const role = typeof r.role === 'string' ? r.role : 'support';
+    if (role === 'counter' || role === 'qualification') return;
+    const text = typeof r.statement === 'string' ? r.statement.trim() : '';
+    const jid = typeof r.judgment_ref === 'string' ? r.judgment_ref : null;
+    if (!text || !jid) return;
+    out.push({
+      id: typeof r.id === 'string' ? r.id : `reason:${rIdx}`,
+      judgment_id: jid,
+      field: `/payload/reasons/${rIdx}`,
+      text,
+    });
+  });
+  return out;
+}
+
+function detectExemplarProseContradiction(endorsedText, parent) {
+  const accepted = String(typeof endorsedText === 'string' ? endorsedText : (endorsedText?.accepted_after ?? '')).trim();
   if (!accepted || !parent) return null;
   const acceptedStance = classifyStance(accepted);
   const acceptedTokens = extractTopicTokens(accepted);
@@ -1171,7 +1363,7 @@ function detectExemplarProseContradiction(pair, parent) {
       }
     } else if (acceptedStance.polarity !== 'prohibit') {
       // Descriptive misuse anti-pattern ("Skipping canary checks...", "在文末贴空洞免责声明"):
-      // accepted_after endorsing the same anti-pattern without negation violates misuse.
+      // accepted text endorsing the same anti-pattern without negation violates misuse.
       if ((acceptedStance.polarity === 'allow' && shared.length >= 2) || (shared.length >= 2 && jaccard(mTokens, acceptedTokens) >= 0.45)) {
         return { reason: 'parent_misuse_antipattern_matched' };
       }
@@ -1205,16 +1397,153 @@ function runTraceCheck(input, options = {}) {
     .map(j => normalizeJudgmentForTrace(j, isDraft))
     .filter(j => j && j.id);
   const judgmentsById = new Map(normalizedJudgments.map(j => [j.id, j]));
-  const exemplarCountByJudgment = new Map();
+  const nativeExamples = extractNativeExamplesForTrace(input, isDraft);
+  const nativeCraftNotes = extractNativeCraftNotesForTrace(input, isDraft);
+  const validExampleCountByJudgment = new Map();
 
-  for (const pair of extCheck.exemplar_pairs) {
-    if (typeof pair.judgment_id === 'string') {
-      exemplarCountByJudgment.set(pair.judgment_id, (exemplarCountByJudgment.get(pair.judgment_id) ?? 0) + 1);
+  // 1. Check native 0.6.0 examples (judgments[].example / judgments[].examples[] / payload.examples[])
+  for (const ex of nativeExamples) {
+    const segs = parseContrastSegments(ex.application);
+    const primaryJid = ex.judgment_ids[0] ?? null;
+    let isDegenerate = false;
+
+    if (segs.has_contrast_markers) {
+      const rawBefore = (segs.before ?? ex.input ?? '').trim();
+      const rawAfter = (segs.after ?? ex.result ?? '').trim();
+      const normBefore = normalizeForPairCompare(rawBefore);
+      const normAfter = normalizeForPairCompare(rawAfter);
+      isDegenerate = !normBefore
+        || !normAfter
+        || normBefore === normAfter
+        || PLACEHOLDER_TEXT_RE.test(rawBefore)
+        || PLACEHOLDER_TEXT_RE.test(rawAfter)
+        || meaningfulCharCount(normBefore) < 3
+        || meaningfulCharCount(normAfter) < 3;
+      if (isDegenerate) {
+        errors.push({
+          code: 'KDNA_LINT_EXEMPLAR_DEGENERATE_PAIR',
+          severity: 'error',
+          example_id: ex.id,
+          judgment_id: primaryJid,
+          field: ex.field,
+          reason: 'degenerate_contrast_example',
+          message: `Native example "${ex.id}" for judgment "${primaryJid ?? '?'}" has identical, empty, or placeholder before/after contrast after normalization.`,
+        });
+      }
+
+      // Contrast explanation check: explicit Why/Contrast note must be >= 12 chars and non-placeholder;
+      // if no explicit note label was written, result must provide a concrete explanation distinct from raw after.
+      if (segs.has_note_label) {
+        const rawNote = (segs.note ?? '').trim();
+        const noteChars = meaningfulCharCount(rawNote);
+        if (!rawNote || PLACEHOLDER_TEXT_RE.test(rawNote) || noteChars < 12) {
+          errors.push({
+            code: 'KDNA_LINT_EXEMPLAR_MISSING_CONTRAST',
+            severity: 'error',
+            example_id: ex.id,
+            judgment_id: primaryJid,
+            field: `${ex.field}.application`,
+            reason: !rawNote ? 'empty_contrast_note' : (PLACEHOLDER_TEXT_RE.test(rawNote) ? 'placeholder_contrast_note' : 'short_contrast_note'),
+            meaningful_chars: noteChars,
+            min_meaningful_chars: 12,
+            message: `Native contrastive example "${ex.id}" explanation must be a concrete non-placeholder note with at least 12 meaningful characters (observed ${noteChars}).`,
+          });
+        }
+      } else {
+        const resText = ex.result.trim();
+        const resChars = meaningfulCharCount(resText);
+        const sameAsAfter = normalizeForPairCompare(resText) === normalizeForPairCompare(rawAfter);
+        if (!resText || PLACEHOLDER_TEXT_RE.test(resText) || resChars < 12 || sameAsAfter) {
+          errors.push({
+            code: 'KDNA_LINT_EXEMPLAR_MISSING_CONTRAST',
+            severity: 'error',
+            example_id: ex.id,
+            judgment_id: primaryJid,
+            field: `${ex.field}.result`,
+            reason: !resText ? 'empty_contrast_note' : (PLACEHOLDER_TEXT_RE.test(resText) ? 'placeholder_contrast_note' : 'short_contrast_note'),
+            meaningful_chars: sameAsAfter ? 0 : resChars,
+            min_meaningful_chars: 12,
+            message: `Native contrastive example "${ex.id}" lacks a concrete contrast explanation (>= 12 meaningful characters) explaining why the accepted revision beats the rejected case.`,
+          });
+        }
+      }
+    } else {
+      // Standard native 0.6.0 example without explicit Before:/After: labels
+      const normInput = normalizeForPairCompare(ex.input);
+      const normResult = normalizeForPairCompare(ex.result);
+      const normApp = normalizeForPairCompare(ex.application);
+      const inputEqualsResult = Boolean(normInput && normResult && normInput === normResult);
+      const emptyOrPlaceholder = !normApp
+        || !normResult
+        || PLACEHOLDER_TEXT_RE.test(ex.application)
+        || PLACEHOLDER_TEXT_RE.test(ex.result)
+        || meaningfulCharCount(normApp) < 3
+        || meaningfulCharCount(normResult) < 3;
+      isDegenerate = inputEqualsResult || emptyOrPlaceholder;
+      if (isDegenerate) {
+        errors.push({
+          code: 'KDNA_LINT_EXEMPLAR_DEGENERATE_PAIR',
+          severity: 'error',
+          example_id: ex.id,
+          judgment_id: primaryJid,
+          field: ex.field,
+          reason: inputEqualsResult ? 'degenerate_input_result_identical' : 'degenerate_placeholder_example',
+          message: `Native example "${ex.id}" for judgment "${primaryJid ?? '?'}" has empty, placeholder, or identical input/result after normalization.`,
+        });
+      }
+      const appChars = meaningfulCharCount(ex.application);
+      if (!isDegenerate && (PLACEHOLDER_TEXT_RE.test(ex.application) || appChars < 12)) {
+        errors.push({
+          code: 'KDNA_LINT_EXEMPLAR_MISSING_CONTRAST',
+          severity: 'error',
+          example_id: ex.id,
+          judgment_id: primaryJid,
+          field: `${ex.field}.application`,
+          reason: PLACEHOLDER_TEXT_RE.test(ex.application) ? 'placeholder_application_note' : 'short_application_note',
+          meaningful_chars: appChars,
+          min_meaningful_chars: 12,
+          message: `Native example "${ex.id}" application must be a concrete non-placeholder explanation with at least 12 meaningful characters (observed ${appChars}).`,
+        });
+      }
     }
 
-    // 1. Degenerate pair check
-    const rawBefore = typeof pair.rejected_before === 'string' ? pair.rejected_before.trim() : '';
-    const rawAfter = typeof pair.accepted_after === 'string' ? pair.accepted_after.trim() : '';
+    if (!isDegenerate) {
+      for (const jid of ex.judgment_ids) {
+        validExampleCountByJudgment.set(jid, (validExampleCountByJudgment.get(jid) ?? 0) + 1);
+      }
+      // Check endorsed/accepted prose against each adopted parent judgment's statement / boundaries / misuse
+      const endorsedTexts = segs.has_contrast_markers
+        ? [segs.after, ex.result].filter(t => typeof t === 'string' && t.trim() !== '')
+        : [ex.result, ex.application].filter(t => typeof t === 'string' && t.trim() !== '');
+      for (const jid of ex.judgment_ids) {
+        const parent = judgmentsById.get(jid);
+        if (!parent) continue;
+        let hit = null;
+        for (const text of endorsedTexts) {
+          hit = detectExemplarProseContradiction(text, parent);
+          if (hit) break;
+        }
+        if (hit) {
+          errors.push({
+            code: 'KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION',
+            severity: 'error',
+            example_id: ex.id,
+            judgment_id: parent.id,
+            field: `${ex.field}.result`,
+            reason: hit.reason,
+            message: `Native example "${ex.id}" contradicts parent judgment "${parent.id}" (${hit.reason}).`,
+          });
+        }
+      }
+    }
+  }
+
+  // 2. Check explicit Before/After contrastive wording inside native 0.6.0 craft notes (reasons[] excluding counter/qualification)
+  for (const note of nativeCraftNotes) {
+    const segs = parseContrastSegments(note.text);
+    if (!segs.has_contrast_markers) continue;
+    const rawBefore = (segs.before ?? '').trim();
+    const rawAfter = (segs.after ?? '').trim();
     const normBefore = normalizeForPairCompare(rawBefore);
     const normAfter = normalizeForPairCompare(rawAfter);
     const isDegenerate = !normBefore
@@ -1228,77 +1557,147 @@ function runTraceCheck(input, options = {}) {
       errors.push({
         code: 'KDNA_LINT_EXEMPLAR_DEGENERATE_PAIR',
         severity: 'error',
-        extension_id: pair._extension_id,
-        item_id: pair.id ?? null,
-        judgment_id: pair.judgment_id ?? null,
-        field: pair._field,
-        reason: 'degenerate_exemplar_pair',
-        message: `Exemplar pair "${pair.id ?? '?'}" for judgment "${pair.judgment_id ?? '?'}" has identical, empty, or placeholder rejected_before and accepted_after after normalization.`,
+        example_id: note.id,
+        judgment_id: note.judgment_id,
+        field: note.field,
+        reason: 'degenerate_contrast_note',
+        message: `Contrastive craft note "${note.id}" for judgment "${note.judgment_id}" has identical, empty, or placeholder before/after contrast after normalization.`,
       });
+      continue;
     }
-
-    // 2. Missing / placeholder / short contrast_note (< 12 meaningful chars)
-    const rawContrast = typeof pair.contrast_note === 'string' ? pair.contrast_note.trim() : '';
-    const contrastChars = meaningfulCharCount(rawContrast);
-    if (!rawContrast || PLACEHOLDER_TEXT_RE.test(rawContrast) || contrastChars < 12) {
-      errors.push({
-        code: 'KDNA_LINT_EXEMPLAR_MISSING_CONTRAST',
-        severity: 'error',
-        extension_id: pair._extension_id,
-        item_id: pair.id ?? null,
-        judgment_id: pair.judgment_id ?? null,
-        field: `${pair._field}.contrast_note`,
-        reason: !rawContrast ? 'empty_contrast_note' : (PLACEHOLDER_TEXT_RE.test(rawContrast) ? 'placeholder_contrast_note' : 'short_contrast_note'),
-        meaningful_chars: contrastChars,
-        min_meaningful_chars: 12,
-        message: `Exemplar pair "${pair.id ?? '?'}" contrast_note must be a concrete non-placeholder explanation with at least 12 meaningful characters (observed ${contrastChars}).`,
-      });
+    if (segs.has_note_label) {
+      const rawNote = (segs.note ?? '').trim();
+      const noteChars = meaningfulCharCount(rawNote);
+      if (!rawNote || PLACEHOLDER_TEXT_RE.test(rawNote) || noteChars < 12) {
+        errors.push({
+          code: 'KDNA_LINT_EXEMPLAR_MISSING_CONTRAST',
+          severity: 'error',
+          example_id: note.id,
+          judgment_id: note.judgment_id,
+          field: note.field,
+          reason: !rawNote ? 'empty_contrast_note' : (PLACEHOLDER_TEXT_RE.test(rawNote) ? 'placeholder_contrast_note' : 'short_contrast_note'),
+          meaningful_chars: noteChars,
+          min_meaningful_chars: 12,
+          message: `Contrastive craft note "${note.id}" explanation must contain at least 12 meaningful characters (observed ${noteChars}).`,
+        });
+      }
     }
-
-    // 3. Prose contradiction check against parent judgment statement / boundaries / misuse
-    const parent = typeof pair.judgment_id === 'string' ? judgmentsById.get(pair.judgment_id) : null;
-    if (parent && !isDegenerate) {
-      const contradiction = detectExemplarProseContradiction(pair, parent);
-      if (contradiction) {
+    validExampleCountByJudgment.set(note.judgment_id, (validExampleCountByJudgment.get(note.judgment_id) ?? 0) + 1);
+    const parent = judgmentsById.get(note.judgment_id);
+    if (parent) {
+      const hit = detectExemplarProseContradiction(rawAfter, parent);
+      if (hit) {
         errors.push({
           code: 'KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION',
           severity: 'error',
-          extension_id: pair._extension_id,
-          item_id: pair.id ?? null,
+          example_id: note.id,
           judgment_id: parent.id,
-          field: `${pair._field}.accepted_after`,
-          reason: contradiction.reason,
-          message: `Exemplar pair "${pair.id ?? '?'}" accepted_after contradicts parent judgment "${parent.id}" (${contradiction.reason}).`,
+          field: note.field,
+          reason: hit.reason,
+          message: `Contrastive craft note "${note.id}" contradicts parent judgment "${parent.id}" (${hit.reason}).`,
         });
       }
     }
   }
 
-  // 4. Unbraked platitude warning: positive guidance lacking boundaries, exceptions, misuse, and exemplar_pairs
+  // 3. Native 0.6.0 open-question marker hygiene & unbraked platitude warnings
+  let openQuestionJudgmentCount = 0;
   normalizedJudgments.forEach((j, idx) => {
+    const jField = isDraft ? `judgments[${idx}]` : `/payload/judgments/${idx}`;
+
+    if (j.answer_kind === 'other') {
+      openQuestionJudgmentCount += 1;
+      const defText = j.answer_other?.definition ?? '';
+      const defChars = meaningfulCharCount(defText);
+      if (!defText || PLACEHOLDER_TEXT_RE.test(defText) || defChars < 12) {
+        warnings.push({
+          code: 'KDNA_LINT_OPEN_QUESTION_HYGIENE',
+          severity: 'warning',
+          judgment_id: j.id,
+          field: `${jField}.answer_other`,
+          reason: 'underspecified_open_question',
+          meaningful_chars: defChars,
+          min_meaningful_chars: 12,
+          message: `Open/other judgment "${j.id}" has an empty, placeholder, or too-short answer_other definition (observed ${defChars} meaningful chars, minimum 12).`,
+        });
+      } else {
+        const combinedOpenText = [j.statement, defText].join(' ');
+        if (j.boundaries.length === 0 && !OPEN_QUESTION_DEFERRAL_RE.test(combinedOpenText)) {
+          warnings.push({
+            code: 'KDNA_LINT_OPEN_QUESTION_HYGIENE',
+            severity: 'warning',
+            judgment_id: j.id,
+            field: jField,
+            reason: 'open_question_missing_deferral_guard',
+            message: `Open/other judgment "${j.id}" lacks boundaries or an explicit deferral/escalation cue; state how agents should pause or defer while this question remains open.`,
+          });
+        }
+      }
+      return;
+    }
+
+    // Settled judgment carrying stray unresolved/open-question authoring markers
+    const settledFieldsToCheck = [
+      { field: `${jField}.statement`, text: j.statement },
+      ...j.boundaries.map((b, bIdx) => ({ field: `${jField}.boundaries[${bIdx}]`, text: b.statement })),
+    ];
+    for (const entry of settledFieldsToCheck) {
+      if (entry.text && (UNRESOLVED_MARKER_RE.test(entry.text) || PLACEHOLDER_TEXT_RE.test(entry.text))) {
+        warnings.push({
+          code: 'KDNA_LINT_OPEN_QUESTION_HYGIENE',
+          severity: 'warning',
+          judgment_id: j.id,
+          field: entry.field,
+          reason: 'unresolved_marker_in_settled_judgment',
+          message: `Settled judgment "${j.id}" contains an unresolved/open-question authoring marker; resolve the prose or explicitly mark answer_kind: "other" with answer_other.`,
+        });
+        break;
+      }
+    }
+
+    // 4. Unbraked platitude warning: positive guidance lacking boundaries, exceptions, misuse, and native 0.6.0 examples
     const hasBoundaries = j.boundaries.length > 0;
     const hasExceptions = j.exception_count > 0;
     const hasMisuse = j.misuse.length > 0;
-    const hasExemplars = (exemplarCountByJudgment.get(j.id) ?? 0) > 0;
-    if (hasBoundaries || hasExceptions || hasMisuse || hasExemplars) return;
+    const hasExamples = (validExampleCountByJudgment.get(j.id) ?? 0) > 0;
+    if (hasBoundaries || hasExceptions || hasMisuse || hasExamples) return;
     if (!j.statement) return;
     if (EXPLICIT_BRAKE_SIGNAL_RE.test(j.statement)) return;
     warnings.push({
       code: 'KDNA_LINT_UNBRAKED_PLATITUDE',
       severity: 'warning',
       judgment_id: j.id,
-      field: isDraft ? `judgments[${idx}]` : `/payload/judgments/${idx}`,
+      field: jField,
       reason: 'unbraked_positive_guidance',
-      message: `Judgment "${j.id}" states positive guidance without boundaries, conditional exceptions, misuse warnings, or exemplar_pairs; add a concrete limit or contrastive exemplar pair.`,
+      message: `Judgment "${j.id}" states positive guidance without boundaries, conditional exceptions, misuse warnings, or native 0.6.0 examples; add a concrete limit or contrastive example.`,
     });
   });
+
+  // Also flag stray unresolved markers inside native examples attached to settled judgments
+  for (const ex of nativeExamples) {
+    const primaryJid = ex.judgment_ids[0] ?? null;
+    const parent = primaryJid ? judgmentsById.get(primaryJid) : null;
+    if (parent && parent.answer_kind === 'other') continue;
+    const texts = [ex.result, ex.application].filter(Boolean);
+    if (texts.some(t => UNRESOLVED_MARKER_RE.test(t))) {
+      warnings.push({
+        code: 'KDNA_LINT_OPEN_QUESTION_HYGIENE',
+        severity: 'warning',
+        example_id: ex.id,
+        judgment_id: primaryJid,
+        field: ex.field,
+        reason: 'unresolved_marker_in_example',
+        message: `Native example "${ex.id}" for settled judgment "${primaryJid ?? '?'}" contains an unresolved/open-question authoring marker; resolve it before publishing.`,
+      });
+    }
+  }
 
   return {
     status: errors.length > 0 ? 'errors' : (warnings.length > 0 ? 'warnings' : 'clean'),
     error_count: errors.length,
     warning_count: warnings.length,
-    exemplar_pair_count: extCheck.exemplar_pairs.length,
-    open_question_count: extCheck.open_questions.length,
+    example_count: nativeExamples.length,
+    open_question_judgment_count: openQuestionJudgmentCount,
     premise_count: extCheck.premises.length,
     errors,
     warnings,
