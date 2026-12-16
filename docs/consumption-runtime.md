@@ -1,6 +1,6 @@
 # Native CLI Read guide
 
-This guide covers CLI `0.47.10` and its exact native Core `0.37.17` and Read
+This guide covers CLI `0.47.11` and its exact native Core `0.37.17` and Read
 `0.13.11` archives.
 Use the [binding](../public-contract-binding.json) and
 [installation instructions](../README.md#offline-verification--contract-boundaries)
@@ -8,6 +8,7 @@ together; a matching version string alone is insufficient.
 
 ```sh
 kdna read ./asset.kdna --mode catalog --allow-read
+kdna read ./asset.kdna --all
 kdna read ./asset.kdna --mode overview --budget 6000 --budget-strategy degrade --allow-read
 kdna read ./asset.kdna --mode exact_selection --asset-id asset:example \
   --asset-version 1.0.0 --judgment-id j:example --allow-read --compact
