@@ -102,6 +102,104 @@ const BINARY_FILE_EXTENSIONS = new Set([
   '.woff', '.woff2', '.ttf', '.otf',
 ]);
 
+const GIT_NOISE_EXACT_BASENAMES = new Set([
+  'package-lock.json',
+  'cargo.lock',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'npm-shrinkwrap.json',
+  'poetry.lock',
+  'uv.lock',
+]);
+
+const GIT_NOISE_DOC_EXTS = new Set(['', '.md', '.markdown', '.txt', '.rst', '.adoc', '.org', '.old', '.bak']);
+
+const CODE_FILE_EXTENSIONS = new Set([
+  '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.go', '.rs',
+  '.java', '.kt', '.swift', '.c', '.h', '.cc', '.cpp', '.rb', '.php', '.cs', '.sh', '.sql',
+]);
+
+const VERSION_MANIFEST_BASENAMES = new Set([
+  'package.json', 'cargo.toml', 'pyproject.toml', 'setup.cfg', 'composer.json',
+  'pubspec.yaml', 'version', 'version.txt', 'public-contract-binding.json',
+  'stable-release-profile.json', 'inventory.json', 'npm-file-allowlist.json',
+]);
+
+function isGitDiffNoiseFile(relPath) {
+  const norm = String(relPath || '').replace(/\\/g, '/').trim();
+  if (!norm) return false;
+  const base = path.posix.basename(norm).toLowerCase();
+  if (GIT_NOISE_EXACT_BASENAMES.has(base)) return true;
+  const ext = path.posix.extname(base);
+  if ((base === 'changelog' || base.startsWith('changelog.') || base.startsWith('changelog-') || base.startsWith('changelog_')) && !CODE_FILE_EXTENSIONS.has(ext)) {
+    return true;
+  }
+  if ((base === 'history' || base.startsWith('history.') || base.startsWith('history-') || base.startsWith('history_')) && GIT_NOISE_DOC_EXTS.has(ext)) {
+    return true;
+  }
+  return false;
+}
+
+function isReleaseBumpCommitSubject(subject) {
+  const s = String(subject || '').trim().toLowerCase();
+  if (!s) return false;
+  if (s === 'chore(release)' || s.startsWith('chore(release):') || s.startsWith('chore(release)!:') || s.startsWith('chore(release) ')) {
+    return true;
+  }
+  if (s.startsWith('release:') || s.startsWith('release!:')) {
+    return true;
+  }
+  if (s.startsWith('release(')) {
+    const close = s.indexOf(')');
+    if (close > 8 && close < 48 && (s[close + 1] === ':' || (s[close + 1] === '!' && s[close + 2] === ':'))) {
+      return true;
+    }
+  }
+  if (/^(?:bump\s+version|version\s+bump|release\s+v?\d+\.\d+\.\d+|v?\d+\.\d+\.\d+(?:-[0-9a-z.-]+)?)(?:\s|$|:)/.test(s)) {
+    return true;
+  }
+  return false;
+}
+
+function isVersionMetadataLine(line) {
+  const t = String(line || '').trim();
+  if (!t) return true;
+  if (/^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(t)) return true;
+  const colon = t.indexOf(':');
+  const eq = t.indexOf('=');
+  const sep = colon !== -1 && (eq === -1 || colon < eq) ? colon : eq;
+  if (sep <= 0 || sep > 64) return false;
+  const rawKey = t.slice(0, sep).trim().replace(/^["']|["']$/g, '').toLowerCase();
+  const rawVal = t.slice(sep + 1).trim().replace(/,$/, '').trim().replace(/^["']|["']$/g, '');
+  if (!rawVal) return false;
+  if (rawKey === 'version' || rawKey === 'app_version' || rawKey === 'asset_version' || rawKey === 'tag_name') {
+    return /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(rawVal);
+  }
+  if (rawKey === 'base_commit' || rawKey === 'sha256' || rawKey === 'commit' || rawKey === 'tar_sha256') {
+    return /^(?:sha256:)?[0-9a-f]{40,64}$/.test(rawVal);
+  }
+  if (rawKey === 'tracked_count' || rawKey === 'bytes') {
+    return /^\d+$/.test(rawVal);
+  }
+  if (/^[~^=<>]{0,2}v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(rawVal)) {
+    return true;
+  }
+  return false;
+}
+
+function isVersionOnlyDiffFile(pf) {
+  const norm = String(pf?.path || '').replace(/\\/g, '/').trim();
+  if (!norm) return false;
+  const base = path.posix.basename(norm).toLowerCase();
+  if (!VERSION_MANIFEST_BASENAMES.has(base)) return false;
+  const lines = [
+    ...String(pf?.removed || '').split(/\r?\n/),
+    ...String(pf?.added || '').split(/\r?\n/),
+  ].map(l => l.trim()).filter(Boolean);
+  if (lines.length === 0) return true;
+  return lines.every(isVersionMetadataLine);
+}
+
 // ---- Shared Pure-Text Primitives ---------------------------------------------------
 
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -396,16 +494,20 @@ function makeTraceRecord({
   return rec;
 }
 
-function parseUnifiedDiffFiles(diffText) {
+function parseUnifiedDiffFiles(diffText, { maxFileChars = Infinity, skipNoiseFiles = false, onSkippedNoise = null } = {}) {
   const files = [];
   let curPath = '';
   let isBinary = false;
+  let isNoise = false;
   let removed = [];
   let added = [];
   let hunks = [];
+  let fileChars = 0;
 
   const flush = () => {
-    if (curPath && !isBinary && (removed.length || added.length)) {
+    if (curPath && isNoise) {
+      if (typeof onSkippedNoise === 'function') onSkippedNoise(curPath);
+    } else if (curPath && !isBinary && (removed.length || added.length)) {
       files.push({
         path: curPath,
         hunks: [...hunks],
@@ -415,9 +517,11 @@ function parseUnifiedDiffFiles(diffText) {
     }
     curPath = '';
     isBinary = false;
+    isNoise = false;
     removed = [];
     added = [];
     hunks = [];
+    fileChars = 0;
   };
 
   for (const line of String(diffText || '').split(/\r?\n/)) {
@@ -429,6 +533,7 @@ function parseUnifiedDiffFiles(diffText) {
         if (splitIdx !== -1) curPath = line.slice(splitIdx + 3).trim();
       }
       isBinary = BINARY_FILE_EXTENSIONS.has(path.extname(curPath).toLowerCase());
+      isNoise = skipNoiseFiles && isGitDiffNoiseFile(curPath);
     } else if (line.startsWith('Binary files ') || line.startsWith('GIT binary patch')) {
       isBinary = true;
     } else if (line.startsWith('--- ') || line.startsWith('+++ ')) {
@@ -436,15 +541,24 @@ function parseUnifiedDiffFiles(diffText) {
       if (cand !== '/dev/null' && (line.startsWith('+++ ') || !curPath)) {
         curPath = cand;
         isBinary = isBinary || BINARY_FILE_EXTENSIONS.has(path.extname(curPath).toLowerCase());
+        isNoise = isNoise || (skipNoiseFiles && isGitDiffNoiseFile(curPath));
       }
-    } else if (isBinary) {
+    } else if (isBinary || isNoise) {
       continue;
     } else if (line.startsWith('@@ ')) {
       hunks.push(line.trim());
     } else if (line.startsWith('-') && !line.startsWith('--- ')) {
-      removed.push(line.slice(1));
+      if (fileChars < maxFileChars) {
+        const content = line.slice(1);
+        removed.push(content);
+        fileChars += content.length + 1;
+      }
     } else if (line.startsWith('+') && !line.startsWith('+++ ')) {
-      added.push(line.slice(1));
+      if (fileChars < maxFileChars) {
+        const content = line.slice(1);
+        added.push(content);
+        fileChars += content.length + 1;
+      }
     }
   }
   flush();
@@ -640,6 +754,7 @@ function extractGitDiffTraces(repoPath, {
   maxPatchChars = 8000,
   defaultRecordedAt = null,
   includeAdrs = true,
+  includeNoise = false,
 } = {}) {
   const root = path.resolve(String(repoPath || ''));
   let stat;
@@ -704,6 +819,7 @@ function extractGitDiffTraces(repoPath, {
   const fallbackTs = nowUtcIso(defaultRecordedAt);
   const traces = [];
   const rejected = [];
+  const skippedNoise = [];
 
   if (stdout) {
     for (const rawRec of stdout.split(recSep)) {
@@ -716,10 +832,30 @@ function extractGitDiffTraces(repoPath, {
       const subject = parts[3].trim();
       const body = parts[4].trim();
       const patchRaw = parts.slice(5).join(fieldSep);
+      if (!includeNoise && isReleaseBumpCommitSubject(subject)) {
+        skippedNoise.push({ locator: `git:${shortSha}`, reason: 'release_bump_commit_subject' });
+        continue;
+      }
       const rationale = body ? `${subject}\n${body}`.trim() : subject;
       const origin = PR_COMMIT_RE.test(rationale) ? 'git_pr' : 'git_commit';
-      const parsedFiles = parseUnifiedDiffFiles(patchRaw.slice(0, maxPatchChars));
-      for (const pf of parsedFiles) {
+      const parsedFiles = parseUnifiedDiffFiles(patchRaw, {
+        maxFileChars: maxPatchChars,
+        skipNoiseFiles: !includeNoise,
+        onSkippedNoise: (noisePath) => {
+          skippedNoise.push({ locator: `git:${shortSha} ${sanitizeLocator(noisePath, 'diff-file')}`, reason: 'noise_file' });
+        },
+      });
+      const substantiveFiles = includeNoise
+        ? parsedFiles
+        : parsedFiles.filter((pf) => {
+            if (isVersionOnlyDiffFile(pf)) {
+              skippedNoise.push({ locator: `git:${shortSha} ${sanitizeLocator(pf.path, 'diff-file')}`, reason: 'version_metadata_only' });
+              return false;
+            }
+            return true;
+          });
+      if (substantiveFiles.length === 0) continue;
+      for (const pf of substantiveFiles) {
         const relPath = sanitizeLocator(pf.path, 'diff-file');
         const before = pf.removed;
         const after = pf.added;
@@ -814,7 +950,7 @@ function extractGitDiffTraces(repoPath, {
     }
   }
 
-  return { ok: true, repo_name: repoName, traces, rejected_non_text: rejected };
+  return { ok: true, repo_name: repoName, traces, rejected_non_text: rejected, skipped_noise: skippedNoise };
 }
 
 function parsePrReviewComments(comments, { defaultRecordedAt = null } = {}) {
@@ -2676,6 +2812,9 @@ module.exports = {
   checkPureTextPayload,
   sanitizeLocator,
   parseUnifiedDiffFiles,
+  isGitDiffNoiseFile,
+  isReleaseBumpCommitSubject,
+  isVersionOnlyDiffFile,
   extractGitDiffTraces,
   parsePrReviewComments,
   parseDocumentRedlines,

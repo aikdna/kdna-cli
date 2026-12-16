@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.47.11
+
+- Retains exact companion packages `@aikdna/kdna-core@0.37.17` and `@aikdna/kdna-read@0.13.11` (Container `0.6.0`), preserving 100% backward compatibility on the `0.47.x` line (26-line slim default `--help`, 29 top-level commands, `--allow-*` silent aliases, TTY vs piped JSON defaults, and `--password-cmd` security).
+- Adds single-step `kdna read <asset.kdna> --all` composed directly over `@aikdna/kdna-read` (`catalog` -> soft cap `<= 25` judgments -> one catalog-ordered `exact_selection`), preserving `Reality > File` framing, boundaries, conditional exceptions, and conflict brakes across plaintext, password-protected, JSON, `--compact`, `--format human`, and interactive TTY outputs while failing closed with `KDNA_READ_ALL_LIMIT_EXCEEDED` above 25 judgments to guide two-step `catalog -> exact_selection`.
+- Pre-validates `kdna read` `--mode` whitelist (`catalog`, `overview`, `whole_asset`, `exact_selection`, `expand`), required companion flags (`--judgment-id` / `--section` / `--all` for `exact_selection`; `--expand-target` / `--session` for `expand`), and `--all` mutual exclusions before touching or parsing any `.kdna` file, returning `KDNA_ARGUMENT_INVALID` (exit `2`) with explicit valid mode guidance instead of misleading `READ_INPUT_INVALID`.
+- Fixes Windows Credential Manager (`--password-keychain` on `win32`) decoding for pure CJK / non-ASCII UTF-16LE blobs containing no `0x00` bytes by enforcing deterministic UTF-16LE/UTF-8 BOM handling, strict UTF-8 validation with strict UTF-16LE fallback, buffer wiping, and fail-closed invalid-blob rejection (both in the embedded PowerShell script and exported `decodeWin32CredManBlob` helper), and documents 3-OS keychain storage commands in `README.md`.
+- Filters `CHANGELOG*`, `HISTORY*`, lockfiles (`package-lock.json`, `Cargo.lock`, `pnpm-lock.yaml`, `yarn.lock`, `npm-shrinkwrap.json`, `poetry.lock`, `uv.lock`), and pure release/version-bump commits (`chore(release)`, `release:`, and version-metadata-only diffs) by default in `kdna extract-trace` Git ingestion so release logs and lockfiles never dilute real code diffs or generate spurious contradictions.
+
 ## 0.47.10
 
 - Retains exact companion packages `@aikdna/kdna-core@0.37.17` and `@aikdna/kdna-read@0.13.11` (Container `0.6.0`), staying 100% backward-compatible on the `0.47.x` line with all 29 top-level commands callable.

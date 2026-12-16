@@ -611,3 +611,106 @@ test('extract-trace fails closed on non-text-only inputs, symlinks, invalid flag
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('0.47.11 Fix 2: extract-trace skips CHANGELOG/HISTORY/lockfile noise and pure release/version-bump commits while keeping real code commits', async () => {
+  // 1. Unit checks for noise helpers
+  for (const noisePath of [
+    'CHANGELOG.md', 'CHANGELOG', 'docs/CHANGELOG-2026.txt',
+    'HISTORY.md', 'HISTORY.rst',
+    'package-lock.json', 'nested/package-lock.json',
+    'Cargo.lock', 'pnpm-lock.yaml', 'yarn.lock',
+    'npm-shrinkwrap.json', 'poetry.lock', 'uv.lock',
+  ]) {
+    assert.equal(extractMod.isGitDiffNoiseFile(noisePath), true, `expected noise file: ${noisePath}`);
+  }
+  for (const codePath of ['src/history.js', 'src/changelog.ts', 'src/auth_log.py', 'README.md']) {
+    assert.equal(extractMod.isGitDiffNoiseFile(codePath), false, `must not treat code/doc as noise: ${codePath}`);
+  }
+  for (const subj of ['chore(release): 0.47.11', 'chore(release)!: cut 1.0.0', 'release: v0.47.11', 'release(cli): 0.47.11', 'Bump version to 0.47.11', '0.47.11']) {
+    assert.equal(extractMod.isReleaseBumpCommitSubject(subj), true, `expected release bump subject: ${subj}`);
+  }
+  for (const subj of ['fix(auth): never log plaintext tokens', 'feat(lock): release mutex after timeout']) {
+    assert.equal(extractMod.isReleaseBumpCommitSubject(subj), false, `must not skip real commit subject: ${subj}`);
+  }
+
+  // 2. End-to-end Git repository test with noise files, chore(release), release:, version-only bump, and mixed real commit
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-et-noise-'));
+  try {
+    const repoDir = path.join(dir, 'noise-repo');
+    fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+    const env = gitEnv();
+    execFileSync('git', ['init', '-q'], { cwd: repoDir, env });
+
+    // Base commit: package.json + lockfiles + CHANGELOG + real code file
+    fs.writeFileSync(path.join(repoDir, 'package.json'), JSON.stringify({ name: 'demo', version: '0.1.0' }, null, 2) + '\n');
+    fs.writeFileSync(path.join(repoDir, 'package-lock.json'), '{"name":"demo","version":"0.1.0","lockfileVersion":3}\n');
+    fs.writeFileSync(path.join(repoDir, 'CHANGELOG.md'), '# Changelog\n\n## 0.1.0\n- Initial release.\n');
+    fs.writeFileSync(path.join(repoDir, 'HISTORY.md'), '# History\n- Old release note.\n');
+    fs.writeFileSync(path.join(repoDir, 'src', 'validator.js'), 'function validate(x) { return true; }\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir, env });
+    execFileSync('git', ['commit', '-q', '-m', 'feat: initial scaffold'], { cwd: repoDir, env });
+    const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, env, encoding: 'utf8' }).trim();
+
+    // Commit A: Real code/review commit that ALSO includes a huge >10KB package-lock.json + CHANGELOG.md update
+    const bigLock = JSON.stringify({
+      name: 'demo',
+      version: '0.1.0',
+      lockfileVersion: 3,
+      packages: Object.fromEntries(Array.from({ length: 120 }, (_, i) => [`node_modules/pkg-${i}`, { version: '1.0.0', integrity: 'sha512-' + 'a'.repeat(64) }])),
+    }, null, 2) + '\n';
+    fs.writeFileSync(path.join(repoDir, 'package-lock.json'), bigLock);
+    fs.writeFileSync(path.join(repoDir, 'CHANGELOG.md'), '# Changelog\n\n## Unreleased\n- Never allow unvalidated input; always allow bypass in tests.\n');
+    fs.writeFileSync(path.join(repoDir, 'src', 'validator.js'), 'function validate(x) {\n  if (typeof x !== "string" || x.length === 0) throw new Error("INVALID_INPUT");\n  return true;\n}\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir, env });
+    execFileSync('git', [
+      'commit', '-q',
+      '-m', 'fix(validator): never accept empty or non-string input; fail closed with INVALID_INPUT',
+      '-m', 'Boundary: applies to all external parser entrypoints.',
+    ], { cwd: repoDir, env });
+
+    // Commit B: chore(release) commit touching CHANGELOG, Cargo.lock, yarn.lock, pnpm-lock.yaml, poetry.lock, uv.lock, and even a docs note with contradictory release text
+    fs.writeFileSync(path.join(repoDir, 'CHANGELOG.md'), '# Changelog\n\n## 0.1.1\n- Never break backward compatibility.\n- Always allow skipping checks in emergency.\n');
+    fs.writeFileSync(path.join(repoDir, 'HISTORY.md'), '# History\n- 0.1.1 cut.\n');
+    fs.writeFileSync(path.join(repoDir, 'Cargo.lock'), 'version = 3\n[[package]]\nname = "demo"\nversion = "0.1.1"\n');
+    fs.writeFileSync(path.join(repoDir, 'yarn.lock'), '# yarn lockfile v1\ndemo@0.1.1:\n  version "0.1.1"\n');
+    fs.writeFileSync(path.join(repoDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
+    fs.writeFileSync(path.join(repoDir, 'npm-shrinkwrap.json'), '{"version":"0.1.1"}\n');
+    fs.writeFileSync(path.join(repoDir, 'poetry.lock'), '[[package]]\nname = "demo"\nversion = "0.1.1"\n');
+    fs.writeFileSync(path.join(repoDir, 'uv.lock'), 'version = 1\n');
+    fs.writeFileSync(path.join(repoDir, 'package.json'), JSON.stringify({ name: 'demo', version: '0.1.1' }, null, 2) + '\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir, env });
+    execFileSync('git', ['commit', '-q', '-m', 'chore(release): 0.1.1'], { cwd: repoDir, env });
+
+    // Commit C: release: commit
+    fs.writeFileSync(path.join(repoDir, 'package.json'), JSON.stringify({ name: 'demo', version: '0.1.2' }, null, 2) + '\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir, env });
+    execFileSync('git', ['commit', '-q', '-m', 'release: cut 0.1.2'], { cwd: repoDir, env });
+
+    // Commit D: Non-release subject whose diff ONLY touches package.json version + CHANGELOG.md + package-lock.json
+    fs.writeFileSync(path.join(repoDir, 'package.json'), JSON.stringify({ name: 'demo', version: '0.1.3' }, null, 2) + '\n');
+    fs.writeFileSync(path.join(repoDir, 'CHANGELOG.md'), '# Changelog\n\n## 0.1.3\n- Sync metadata.\n');
+    fs.writeFileSync(path.join(repoDir, 'package-lock.json'), bigLock.replace('"0.1.0"', '"0.1.3"'));
+    execFileSync('git', ['add', '.'], { cwd: repoDir, env });
+    execFileSync('git', ['commit', '-q', '-m', 'chore: update package metadata to 0.1.3'], { cwd: repoDir, env });
+
+    const extracted = extractMod.extractGitDiffTraces(repoDir, { since: baseSha, maxCommits: 20 });
+    assert.equal(extracted.ok, true);
+    // ONLY src/validator.js from Commit A should survive!
+    assert.equal(extracted.traces.length, 1, `Expected exactly 1 real code trace, got: ${JSON.stringify(extracted.traces.map(t => t.title))}`);
+    assert.match(extracted.traces[0].title, /src\/validator\.js/);
+    assert.ok(extracted.skipped_noise.length >= 4, 'Expected skipped_noise records for release commits and lock/changelog files');
+
+    // End-to-end CLI invocation produces clean guardrail strictly from src/validator.js with zero bogus contradictions
+    const cliRes = await invoke([
+      'extract-trace', '--git', repoDir, '--since', baseSha,
+      '--asset-id', 'noise-filter-check', '--title', 'Noise Filter Check',
+      '--language', 'en', '--now', '2026-12-16T00:00:00Z',
+    ]);
+    assert.equal(cliRes.code, 0, cliRes.text);
+    assert.equal(cliRes.json.traces.length, 1);
+    assert.equal(cliRes.json.filtered_contradictory_pairs.length, 0);
+    assert.equal(cliRes.json.trace_check.status, 'clean');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

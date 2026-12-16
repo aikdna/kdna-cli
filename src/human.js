@@ -219,6 +219,12 @@ const ERROR_CODES = Object.freeze({
     summary: 'The asset does not declare kdna.reading-sections/1 reading sections.',
     next: 'Select judgments with --judgment-id instead, or declare sections[] in the authoring draft.',
   },
+  KDNA_READ_ALL_LIMIT_EXCEEDED: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'The asset contains more than 25 judgments, exceeding the single-step `kdna read --all` soft cap.',
+    next: 'Use two-step reading: run `kdna read <file> --mode catalog` first, then select only the relevant judgments with `--mode exact_selection --judgment-id <id1,id2>`.',
+  },
   KDNA_READ_PERMISSION_REQUIRED: {
     category: 'permission',
     exit_code: 1,

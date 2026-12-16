@@ -9,6 +9,8 @@ const { spawnSync } = require('node:child_process');
 
 const { run } = require('../src/public-cli.js');
 const {
+  WIN32_CREDMAN_SCRIPT,
+  decodeWin32CredManBlob,
   parseKeychainSpec,
   parsePasswordCommand,
   resolvePasswordKeychain,
@@ -644,4 +646,78 @@ test('Stage 2 (e-2): --password-cmd & --password-keychain negative security chec
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('0.47.11 Fix 1: Windows CredMan decoder handles pure CJK UTF-16LE (no NULs), UTF-16LE/UTF-8 BOMs, ASCII UTF-8/UTF-16LE, and fails closed on invalid blobs', () => {
+  const decodeStr = (buf) => Buffer.from(decodeWin32CredManBlob(buf)).toString('utf8');
+
+  // 1. ASCII UTF-8 and UTF-8 CJK
+  assert.equal(decodeStr(Buffer.from('ascii-secret-123', 'utf8')), 'ascii-secret-123');
+  assert.equal(decodeStr(Buffer.from('中文密码', 'utf8')), '中文密码');
+
+  // 2. ASCII UTF-16LE (contains 0x00 high bytes)
+  const asciiUtf16 = Buffer.from('win-ascii-pass!', 'utf16le');
+  assert.ok(asciiUtf16.includes(0x00));
+  assert.equal(decodeStr(asciiUtf16), 'win-ascii-pass!');
+
+  // 3. Pure CJK/Chinese/Japanese UTF-16LE with ZERO 0x00 bytes (previously corrupted by $hasNull check!)
+  for (const secret of ['中文密码', '密码测试', '日本語鍵']) {
+    const rawUtf16 = Buffer.from(secret, 'utf16le');
+    assert.equal(rawUtf16.includes(0x00), false, `fixture "${secret}" must have zero 0x00 bytes in UTF-16LE`);
+    assert.equal(decodeStr(rawUtf16), secret, `failed to decode pure-CJK UTF-16LE "${secret}"`);
+  }
+
+  // 4. Ambiguous single-char "中" (U+4E2D = 0x2D 0x4E = ASCII "-N"):
+  //    without BOM strict UTF-8 wins ("-N"), with UTF-16LE BOM (FF FE) decodes to "中"
+  const zhongRaw = Buffer.from('中', 'utf16le');
+  assert.deepEqual([...zhongRaw], [0x2d, 0x4e]);
+  assert.equal(decodeStr(zhongRaw), '-N');
+  assert.equal(decodeStr(Buffer.concat([Buffer.from([0xff, 0xfe]), zhongRaw])), '中');
+
+  // 5. Explicit UTF-16LE BOM (FF FE) and UTF-8 BOM (EF BB BF)
+  assert.equal(decodeStr(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('中文密码', 'utf16le')])), '中文密码');
+  assert.equal(decodeStr(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('bom-ascii', 'utf16le')])), 'bom-ascii');
+  assert.equal(decodeStr(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('中文密码', 'utf8')])), '中文密码');
+  assert.equal(decodeStr(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('bom-utf8', 'utf8')])), 'bom-utf8');
+
+  // 6. Fail-closed invalid blobs (empty, BOM-only, odd-length invalid bytes, lone surrogates, embedded NUL)
+  const invalidBlobs = [
+    Buffer.alloc(0),
+    Buffer.from([0xff, 0xfe]),
+    Buffer.from([0xef, 0xbb, 0xbf]),
+    Buffer.from([0xff, 0xfe, 0x61]),
+    Buffer.from([0xef, 0xbb, 0xbf, 0xff, 0xfe]),
+    Buffer.from([0xef, 0xbb, 0xbf, 0x61, 0x00, 0x62]),
+    Buffer.from([0xff, 0x80, 0x81]),
+    Buffer.from([0x61, 0x00, 0x62]),
+    Buffer.from([0x61, 0x00, 0x00, 0x00, 0x62, 0x00]),
+    Buffer.from([0x01, 0xd8]),
+    Buffer.from([0x00, 0xd8]),
+  ];
+  for (const bad of invalidBlobs) {
+    assert.throws(
+      () => decodeWin32CredManBlob(bad),
+      (err) => err && err.code === 'KDNA_PASSWORD_INVALID',
+      `expected KDNA_PASSWORD_INVALID for ${bad.toString('hex')}`,
+    );
+  }
+
+  // 7. Embedded PowerShell script carries strict UTF-8/UTF-16LE decoding, BOM checks, and buffer wiping,
+  //    and exit status 45 maps cleanly to KDNA_PASSWORD_INVALID on win32
+  assert.ok(WIN32_CREDMAN_SCRIPT.includes('UTF8Encoding($false, $true)'));
+  assert.ok(WIN32_CREDMAN_SCRIPT.includes('UnicodeEncoding($false, $false, $true)'));
+  assert.ok(WIN32_CREDMAN_SCRIPT.includes('0xFF') && WIN32_CREDMAN_SCRIPT.includes('0xFE'));
+  assert.ok(WIN32_CREDMAN_SCRIPT.includes('0xEF') && WIN32_CREDMAN_SCRIPT.includes('0xBB') && WIN32_CREDMAN_SCRIPT.includes('0xBF'));
+  assert.ok(WIN32_CREDMAN_SCRIPT.includes('[Array]::Clear($b, 0, $b.Length)'));
+  assert.throws(
+    () => resolvePasswordKeychain('kdna:corrupt-blob', {
+      platform: 'win32',
+      execFileSync() {
+        const e = new Error('powershell exit 45');
+        e.status = 45;
+        throw e;
+      },
+    }),
+    (err) => err && err.code === 'KDNA_PASSWORD_INVALID',
+  );
 });

@@ -138,6 +138,8 @@ const commands = new Set([
   'inspect', 'validate', 'read', 'doctor', 'explain', 'plan', 'load',
 ]);
 const RAW_PROJECTED_CEILING = 32_000_000;
+const READ_MODES = Object.freeze(['catalog', 'overview', 'whole_asset', 'exact_selection', 'expand']);
+const READ_ALL_MAX_JUDGMENTS = 25;
 const independentStates = () => ({ writer: 'not_evaluated', confirmation: 'not_evaluated', read_permission: 'not_evaluated', action_authorization: 'not_evaluated' });
 const COMMAND_HELP = {
   help: [
@@ -306,7 +308,7 @@ const COMMAND_HELP = {
   read: [
     'kdna read <asset.kdna> [--mode catalog|overview|whole_asset|exact_selection] [--budget <bytes>]',
     '  [--budget-strategy strict|degrade] [--max-inline-brake-hops <int>] [--expand-target <kind>:<id>] [--artifact-digest <sha256:...>]',
-    '  [--asset-id <id> --asset-version <version>] [--judgment-id <id[,id...]>] [--section <id>]',
+    '  [--asset-id <id> --asset-version <version>] [--judgment-id <id[,id...]>] [--section <id>] [--all]',
     '  [--view body|full|raw] [--view-accept <model-view-contract>] [--compact] [--format json|human] [--json] [--no-wrap]',
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  [--slot-index <0-15>] Selects the password slot (default 0), including in a session.',
@@ -321,6 +323,8 @@ const COMMAND_HELP = {
     '  --judgment-id may repeat or carry a comma-separated list: with exact_selection and no --session the',
     '  asset id/version default to the admitted asset (also for a single id) and several ids are sent as one',
     '  catalog-ordered selection. --section <id> selects all judgments in a kdna.reading-sections/1 section.',
+    '  --all reads every judgment in catalog order in one step when the asset has <= 25 judgments (larger',
+    '  assets fail closed with KDNA_READ_ALL_LIMIT_EXCEEDED; use catalog then exact_selection instead).',
     '  --compact (body view JSON only; conflicts with --format human) delegates to @aikdna/kdna-read/compact-view',
     '  (kdna.read.compact/1.2.0), emitting deterministic loaded_judgment_ids and preserving mandatory safety closure.',
     '  --budget counts the complete final JCS read envelope (metadata, receipt, content and',
@@ -345,7 +349,7 @@ const COMMAND_HELP = {
     '  or one session request with multiple judgment_ids, when the task needs the bodies.',
     '  --view full shows what is inline and deferred.',
     'kdna read --assets <a.kdna,b.kdna> [--mode catalog|overview|exact_selection | --session]',
-    '  [--artifact-digest <sha256:...>] [--judgment-id <id[,id...]>] [--section <id>] [--expand-target <kind>:<id>]',
+    '  [--artifact-digest <sha256:...>] [--judgment-id <id[,id...]>] [--section <id>] [--all] [--expand-target <kind>:<id>]',
     '  [--budget-strategy strict|degrade] [--format json|human] [--compact]',
     '  Reads multiple explicitly listed .kdna files in a single process (no directory scanning); pass',
     '  --artifact-digest <sha256:...> to disambiguate bilingual/coexisting editions for one-shot selection or expansion.',
@@ -581,7 +585,7 @@ function parse(argv, stdoutIsTTY = false) {
     '--report-only', '--force', '--strict',
     '--auto-lineage', '--in-place',
     '--global', '--no-gitattributes', '--dry-run', '--git-external-diff',
-    '--json', '--session',
+    '--json', '--session', '--all',
     '--system', '--compact', '--example', '--verbose', '--metadata',
     '--closure', '--no-closure', '--staleness', '--trace-check',
     '--no-wrap', '--no-checksums', '--list',
@@ -741,7 +745,7 @@ function parse(argv, stdoutIsTTY = false) {
     : command === 'source-open' ? ['--expected-a', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'source-pack' ? ['--expected-a', '--edits', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'convert' ? ['--expected-a', '--output', '--allow-source', '--json']
-    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--artifact-digest', '--budget', '--budget-strategy', '--max-inline-brake-hops', '--expand-target', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', '--slot-index', ...sharedPw]
+    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--all', '--assets', '--artifact-digest', '--budget', '--budget-strategy', '--max-inline-brake-hops', '--expand-target', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', '--slot-index', ...sharedPw]
     : command === 'validate' ? ['--json', '--system', '--format', '--no-wrap', '--slot-index', ...sharedPw]
     : command === 'doctor' ? ['--json', '--format', '--no-wrap']
     : command === 'explain' ? ['--list', '--json', '--format', '--no-wrap']
@@ -995,6 +999,33 @@ function parse(argv, stdoutIsTTY = false) {
     }
     options._hardFloors = hardFloors;
   }
+  if (command === 'read' && !options['--session']) {
+    if (options['--mode'] !== undefined && !READ_MODES.includes(options['--mode'])) {
+      return badArg(
+        '--mode',
+        options['--mode'],
+        'invalid_read_mode',
+        `Allowed --mode values for \`kdna read\`: ${READ_MODES.join(', ')}. Use --all for a single-step full read (<= ${READ_ALL_MAX_JUDGMENTS} judgments).`,
+      );
+    }
+    if (options['--all'] === true) {
+      if (options['--judgment-id'] !== undefined) {
+        return badArg('--all', undefined, 'all_conflicts_with_judgment_id', `Use either \`--all\` (all judgments, <= ${READ_ALL_MAX_JUDGMENTS}) or \`--judgment-id <id[,id...]>\`, not both.`);
+      }
+      if (options['--section'] !== undefined) {
+        return badArg('--all', undefined, 'all_conflicts_with_section', 'Use either `--all` or `--section <id>`, not both.');
+      }
+      if (options['--expand-target'] !== undefined) {
+        return badArg('--all', undefined, 'all_conflicts_with_expand_target', 'Use either `--all` or `--expand-target <kind>:<id>`, not both.');
+      }
+      if (options['--mode'] !== undefined && options['--mode'] !== 'exact_selection') {
+        return badArg('--all', options['--mode'], 'all_conflicts_with_mode', 'Omit --mode (or pass --mode exact_selection) when using --all.');
+      }
+      if (options['--assets'] !== undefined && options['--artifact-digest'] === undefined) {
+        return badArg('--all', undefined, 'all_requires_artifact_digest_with_assets', 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or run `kdna read <file.kdna> --all`.');
+      }
+    }
+  }
   if (options['--expand-target'] !== undefined) {
     if (!parseExpandTargetSpec(options['--expand-target'])) {
       return badArg('--expand-target', options['--expand-target'], 'invalid_expand_target', 'Pass `--expand-target <kind>:<id>` (e.g. `example:example:j:01` or `revision:rev-1`).');
@@ -1081,9 +1112,55 @@ function parse(argv, stdoutIsTTY = false) {
     if (options['--password-prompt'] === true) {
       return conflict(['--session', '--password-prompt'], 'session_owns_stdin', 'Use --password-env, --password-keychain, --password-cmd, --password-file, or --password-fd with --session.');
     }
+    if (options['--all'] === true) {
+      return badArg('--all', undefined, 'flag_not_allowed_with_session', '--all cannot be combined with --session; send per-request fields on stdin instead.');
+    }
     const disallowedInSession = Object.keys(options).find(k => !['--view', '--view-accept', '--format', '--assets', '--budget-strategy', '--max-inline-brake-hops', '--password-fd', '--password-file', '--password-env', '--password-keychain', '--password-cmd', '--slot-index'].includes(k) && valued.has(k));
     if (disallowedInSession) {
       return badArg(disallowedInSession, options[disallowedInSession], 'flag_not_allowed_with_session', `${disallowedInSession} cannot be combined with --session; send per-request fields on stdin instead.`);
+    }
+  } else if (command === 'read') {
+    if (options['--budget'] !== undefined) {
+      if (!/^(0|[1-9][0-9]*)$/.test(options['--budget']) || !Number.isSafeInteger(Number(options['--budget']))) {
+        return badArg('--budget', options['--budget'], 'invalid_budget', '--budget must be a non-negative integer byte count.');
+      }
+    }
+    const hasExpandTarget = options['--expand-target'] !== undefined;
+    const hasSection = options['--section'] !== undefined;
+    const hasAll = options['--all'] === true;
+    const effectiveMode = options['--mode'] ?? (hasExpandTarget ? 'expand' : ((hasSection || hasAll) ? 'exact_selection' : 'catalog'));
+    if (['whole_asset', 'catalog', 'overview'].includes(effectiveMode)) {
+      const badSelFlag = ['--asset-id', '--asset-version', '--judgment-id'].find(k => options[k] !== undefined);
+      if (badSelFlag) {
+        return badArg(badSelFlag, options[badSelFlag], 'selection_flag_not_allowed_for_mode', `${badSelFlag} only applies to --mode exact_selection.`);
+      }
+    }
+    if (effectiveMode === 'exact_selection') {
+      if (options['--judgment-id'] === undefined && !hasSection && !hasAll) {
+        return badArg(
+          '--judgment-id',
+          undefined,
+          'exact_selection_requires_judgment_id',
+          `--mode exact_selection requires --judgment-id <id[,id...]>, --section <id>, or --all (<= ${READ_ALL_MAX_JUDGMENTS} judgments). Valid --mode values: ${READ_MODES.join(', ')}.`,
+        );
+      }
+      if (options['--judgment-id'] !== undefined) {
+        const jids = options['--judgment-id'].split(',');
+        if (jids.some(id => id === '')) {
+          return badArg('--judgment-id', options['--judgment-id'], 'empty_judgment_id', 'Provide one or more non-empty judgment IDs from `kdna read <file> --mode catalog`.');
+        }
+        if (new Set(jids).size !== jids.length) {
+          return badArg('--judgment-id', options['--judgment-id'], 'duplicate_judgment_id', 'List each judgment ID at most once.');
+        }
+      }
+    }
+    if (effectiveMode === 'expand' && !hasExpandTarget) {
+      return badArg(
+        '--mode',
+        'expand',
+        'expand_requires_target_or_session',
+        `--mode expand requires --expand-target <kind>:<id> for one-shot reads, or --session for handle-based expansion. Valid --mode values: ${READ_MODES.join(', ')}.`,
+      );
     }
   }
   return { command, file, second, options };
@@ -4757,6 +4834,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       // The password-protected route: Core decrypted and admitted the payload at
       // load time; this request is bound to that one operation.
       result = await readProtected(retainedProtected, { mode: request.mode, budget_bytes: request.budget_bytes, selection: request.selection, handle: request.handle });
+      singleDeliveredRaw = result;
       if (!silent) await present(projected(result), result, retainedView, activePresentOpts);
       delivered = true;
     } else {
@@ -4948,8 +5026,11 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return code;
   }
   const expandTargetSpec = options['--expand-target'] !== undefined ? parseExpandTargetSpec(options['--expand-target']) : null;
-  const mode = options['--mode'] ?? (expandTargetSpec ? 'expand' : (options['--section'] !== undefined ? 'exact_selection' : 'catalog'));
-  const budgetText = options['--budget'] ?? (mode === 'whole_asset' ? '4000000' : '1000000');
+  const mode = options['--mode'] ?? (expandTargetSpec ? 'expand' : ((options['--section'] !== undefined || options['--all'] === true) ? 'exact_selection' : 'catalog'));
+  if (!READ_MODES.includes(mode)) {
+    return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--mode', value: mode, reason: 'invalid_read_mode', hint: `Allowed --mode values for \`kdna read\`: ${READ_MODES.join(', ')}.` }, { human: humanOutput, commandName: 'read', noWrap });
+  }
+  const budgetText = options['--budget'] ?? ((mode === 'whole_asset' || options['--all'] === true) ? '4000000' : '1000000');
   if (!/^(0|[1-9][0-9]*)$/.test(budgetText) || !Number.isSafeInteger(Number(budgetText))) {
     return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--budget', value: budgetText, reason: 'invalid_budget', hint: '--budget must be a non-negative integer byte count.' }, { human: humanOutput, commandName: 'read', noWrap });
   }
@@ -4965,7 +5046,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   if (expandTargetSpec) {
     return runSingleExpandTarget(expandTargetSpec, userBudget, { budgetStrategy: defaultBudgetStrategy, includeHandles: false });
   }
-  if (mode === 'expand') return unavailable('KDNA_READ_SESSION_REQUIRED', { flag: '--mode', value: 'expand', reason: 'expand_requires_session' }, { human: humanOutput, commandName: 'read', noWrap });
+  if (mode === 'expand') {
+    return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--mode', value: 'expand', reason: 'expand_requires_target_or_session', hint: `--mode expand requires --expand-target <kind>:<id> for one-shot reads, or --session for handle-based expansion. Valid --mode values: ${READ_MODES.join(', ')}.` }, { human: humanOutput, commandName: 'read', noWrap });
+  }
   const selectionFlags = ['--asset-id', '--asset-version', '--judgment-id'];
   const badSelFlag = ['whole_asset', 'catalog', 'overview'].includes(mode) ? selectionFlags.find(k => options[k] !== undefined) : null;
   if (badSelFlag) {
@@ -4973,6 +5056,69 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   }
   if (mode === 'overview') {
     return runSingleOverview(userBudget, { budgetStrategy: defaultBudgetStrategy, includeHandles: true });
+  }
+
+  // Single-step full read (`--all`): read catalog first via @aikdna/kdna-read, enforce
+  // the <= 25 judgment soft cap, then run one deterministic catalog-ordered exact_selection.
+  if (options['--all'] === true) {
+    const catalogCode = await read(
+      {
+        request_id: 'cli:' + randomUUID(),
+        tuple: binding.tuple,
+        budget_bytes: RAW_PROJECTED_CEILING,
+        mode: 'catalog',
+        selection: null,
+        handle: null,
+      },
+      { silent: true },
+    );
+    if (catalogCode !== 0) {
+      if (singleDeliveredRaw) {
+        await present(projected(singleDeliveredRaw), singleDeliveredRaw, retainedView, { compact: false, outputBudgetLimit: null });
+      }
+      return catalogCode;
+    }
+    const catalogEntries = Array.isArray(singleDeliveredRaw?.envelope?.content?.catalog)
+      ? singleDeliveredRaw.envelope.content.catalog
+      : (Array.isArray(retainedView?.ir?.catalog) ? retainedView.ir.catalog : []);
+    const allJudgmentIds = catalogEntries
+      .map(entry => entry?.judgment_id)
+      .filter(id => typeof id === 'string' && id.length > 0);
+    if (allJudgmentIds.length > READ_ALL_MAX_JUDGMENTS) {
+      await emitResult({
+        status: 'rejected',
+        code: 'KDNA_READ_ALL_LIMIT_EXCEEDED',
+        judgment_count: allJudgmentIds.length,
+        max_judgments: READ_ALL_MAX_JUDGMENTS,
+        asset: retainedView?.asset ?? null,
+        message: `Asset contains ${allJudgmentIds.length} judgments, exceeding the single-step --all ceiling of ${READ_ALL_MAX_JUDGMENTS}. Use two-step \`kdna read <file> --mode catalog\` then \`kdna read <file> --mode exact_selection --judgment-id <id1,id2>\`.`,
+        next: 'Run `kdna read <file> --mode catalog` to inspect judgment IDs, then read only the judgments relevant to your task with `--mode exact_selection --judgment-id <id1,id2>`.',
+        action_authorized: false,
+      }, renderReadHuman);
+      return 1;
+    }
+    if (allJudgmentIds.length === 0) {
+      return read({
+        request_id: 'cli:' + randomUUID(),
+        tuple: binding.tuple,
+        budget_bytes: effectiveRawBudget,
+        mode: 'catalog',
+        selection: null,
+        handle: null,
+      }, readBudgetOpts);
+    }
+    return read({
+      request_id: 'cli:' + randomUUID(),
+      tuple: binding.tuple,
+      budget_bytes: effectiveRawBudget,
+      mode: 'exact_selection',
+      selection: {
+        asset_id: options['--asset-id'] ?? retainedView.asset.asset_id,
+        asset_version: options['--asset-version'] ?? retainedView.asset.asset_version,
+        judgment_ids: allJudgmentIds,
+      },
+      handle: null,
+    }, readBudgetOpts);
   }
 
   // Stateless `--section <id>` resolves `kdna.reading-sections/1` into a catalog-ordered exact_selection.

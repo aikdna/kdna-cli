@@ -49,9 +49,47 @@ const WIN32_CREDMAN_SCRIPT = [
   '"@',
   '$b = [KdnaCredMan]::ReadGeneric($t)',
   'if ($null -eq $b -or $b.Length -eq 0) { exit 44 }',
-  '$hasNull = $false; for ($i = 0; $i -lt $b.Length; $i++) { if ($b[$i] -eq 0) { $hasNull = $true; break } }',
-  '$out = if ($hasNull -and ($b.Length % 2 -eq 0)) { [System.Text.Encoding]::UTF8.GetBytes([System.Text.Encoding]::Unicode.GetString($b)) } else { $b }',
-  '$s = [Console]::OpenStandardOutput(); $s.Write($out, 0, $out.Length); $s.Flush()',
+  '$utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)',
+  '$utf16Strict = New-Object System.Text.UnicodeEncoding($false, $false, $true)',
+  '$out = $null',
+  'try {',
+  '  if ($b.Length -ge 2 -and $b[0] -eq 0xFF -and $b[1] -eq 0xFE) {',
+  '    if ($b.Length -eq 2 -or ($b.Length % 2 -ne 0)) { exit 45 }',
+  '    $txt = $utf16Strict.GetString($b, 2, $b.Length - 2)',
+  '    $out = $utf8Strict.GetBytes($txt)',
+  '  } elseif ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) {',
+  '    if ($b.Length -eq 3) { exit 45 }',
+  '    $txt = $utf8Strict.GetString($b, 3, $b.Length - 3)',
+  '    $out = $utf8Strict.GetBytes($txt)',
+  '  } else {',
+  '    $hasNull = $false',
+  '    for ($i = 0; $i -lt $b.Length; $i++) { if ($b[$i] -eq 0) { $hasNull = $true; break } }',
+  '    if ($hasNull) {',
+  '      if ($b.Length % 2 -ne 0) { exit 45 }',
+  '      $txt = $utf16Strict.GetString($b)',
+  '      $out = $utf8Strict.GetBytes($txt)',
+  '    } else {',
+  '      $utf8Ok = $false',
+  '      try { [void]$utf8Strict.GetString($b); $utf8Ok = $true } catch { $utf8Ok = $false }',
+  '      if ($utf8Ok) {',
+  '        $out = $b',
+  '      } elseif ($b.Length % 2 -eq 0) {',
+  '        $txt = $utf16Strict.GetString($b)',
+  '        $out = $utf8Strict.GetBytes($txt)',
+  '      } else {',
+  '        exit 45',
+  '      }',
+  '    }',
+  '  }',
+  '  if ($null -eq $out -or $out.Length -eq 0) { exit 45 }',
+  '  for ($i = 0; $i -lt $out.Length; $i++) { if ($out[$i] -eq 0) { exit 45 } }',
+  '  $s = [Console]::OpenStandardOutput(); $s.Write($out, 0, $out.Length); $s.Flush()',
+  '} catch {',
+  '  exit 45',
+  '} finally {',
+  '  if ($null -ne $out -and -not [object]::ReferenceEquals($out, $b)) { [Array]::Clear($out, 0, $out.Length) }',
+  '  [Array]::Clear($b, 0, $b.Length)',
+  '}',
 ].join('\n');
 
 const WIN32_CREDMAN_ENCODED = Buffer.from(WIN32_CREDMAN_SCRIPT, 'utf16le').toString('base64');
@@ -73,6 +111,81 @@ function scrubChildError(err) {
   zeroBytes(err.stderr);
   if (Array.isArray(err.output)) {
     for (const part of err.output) zeroBytes(part);
+  }
+}
+
+function decodeWin32CredManBlob(raw) {
+  if (!(raw instanceof Uint8Array) || raw.length === 0) {
+    throw makeCodeError('KDNA_PASSWORD_INVALID', 'empty_secret');
+  }
+  const len = raw.length;
+  const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  const utf16leDecoder = new TextDecoder('utf-16le', { fatal: true, ignoreBOM: true });
+  const hasNul = (bytes) => {
+    for (let i = 0; i < bytes.length; i++) {
+      if (bytes[i] === 0x00) return true;
+    }
+    return false;
+  };
+  const decodeUtf16Le = (slice) => {
+    if (slice.length === 0) {
+      throw makeCodeError('KDNA_PASSWORD_INVALID', 'empty_secret');
+    }
+    if (slice.length % 2 !== 0) {
+      throw makeCodeError('KDNA_PASSWORD_INVALID', 'invalid_utf16le_length');
+    }
+    let text;
+    try {
+      text = utf16leDecoder.decode(slice);
+    } catch {
+      throw makeCodeError('KDNA_PASSWORD_INVALID', 'invalid_utf16le_blob');
+    }
+    const encoded = new Uint8Array(Buffer.from(text, 'utf8'));
+    if (encoded.length === 0) {
+      zeroBytes(encoded);
+      throw makeCodeError('KDNA_PASSWORD_INVALID', 'empty_secret');
+    }
+    if (hasNul(encoded)) {
+      zeroBytes(encoded);
+      throw makeCodeError('KDNA_PASSWORD_INVALID', 'secret_contains_nul');
+    }
+    return encoded;
+  };
+
+  // 1. Explicit UTF-16LE BOM (FF FE) -> strict UTF-16LE
+  if (len >= 2 && raw[0] === 0xff && raw[1] === 0xfe) {
+    return decodeUtf16Le(raw.subarray(2));
+  }
+  // 2. Explicit UTF-8 BOM (EF BB BF) -> strict UTF-8
+  if (len >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf) {
+    const body = raw.subarray(3);
+    if (body.length === 0) {
+      throw makeCodeError('KDNA_PASSWORD_INVALID', 'empty_secret');
+    }
+    try {
+      utf8Decoder.decode(body);
+    } catch {
+      throw makeCodeError('KDNA_PASSWORD_INVALID', 'invalid_utf8_blob');
+    }
+    if (hasNul(body)) {
+      throw makeCodeError('KDNA_PASSWORD_INVALID', 'secret_contains_nul');
+    }
+    return new Uint8Array(body);
+  }
+  // 3. Contains 0x00 NUL byte -> UTF-16LE if even length, else fail closed
+  if (hasNul(raw)) {
+    return decodeUtf16Le(raw);
+  }
+  // 4. No BOM and no 0x00: try strict UTF-8 first; on failure with even byte
+  //    length, decode strict UTF-16LE (handles pure CJK/UTF-16LE blobs without NULs).
+  try {
+    utf8Decoder.decode(raw);
+    return new Uint8Array(raw);
+  } catch {
+    if (len % 2 === 0) {
+      return decodeUtf16Le(raw);
+    }
+    throw makeCodeError('KDNA_PASSWORD_INVALID', 'invalid_credman_blob');
   }
 }
 
@@ -246,6 +359,9 @@ function resolvePasswordKeychain(spec, {
     if (err && (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || err.code === 'ENOBUFS')) {
       throw makeCodeError('KDNA_PASSWORD_INVALID', 'secret_too_long');
     }
+    if (platform === 'win32' && err && err.status === 45) {
+      throw makeCodeError('KDNA_PASSWORD_INVALID', 'invalid_credman_blob');
+    }
     throw makeCodeError('KDNA_PASSWORD_KEYCHAIN_NOT_FOUND', 'keychain_lookup_failed');
   }
   return sanitizeSecretBuffer(raw);
@@ -285,6 +401,8 @@ module.exports = {
   MAX_PASSWORD_BYTES,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_KEYCHAIN_SERVICE,
+  WIN32_CREDMAN_SCRIPT,
+  decodeWin32CredManBlob,
   sanitizeSecretBuffer,
   parseKeychainSpec,
   parsePasswordCommand,
