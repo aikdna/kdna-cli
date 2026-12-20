@@ -5184,37 +5184,74 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       return selCode || 1;
     }
     const selProjected = projected(singleDeliveredRaw);
+    const useCompactAll = options['--compact'] === true;
+    const isProjectableBodyAll = view === 'body' && selProjected?.view === 'body' && ['ready', 'catalog_only'].includes(selProjected.status);
     let projectedBytes = 0;
-    let basis = 'compact_projected';
+    let basis = view;
     if (humanOutput) {
-      const renderCtx = buildReadRenderContext(singleDeliveredRaw, retainedView);
-      const renderedHuman = renderReadHuman(selProjected, { noWrap, context: renderCtx }) + '\n';
-      projectedBytes = Buffer.byteLength(renderedHuman, 'utf8');
-      basis = 'human';
-    } else {
-      let bodyForMeasure = view === 'body' ? selProjected : null;
-      if (!bodyForMeasure && modelView) {
+      let humanSource = selProjected;
+      if (defaultMaxInlineBrakeHops !== undefined && isProjectableBodyAll && compactView) {
         try {
-          bodyForMeasure = modelView.projectModelView(singleDeliveredRaw, { view: 'body', mode: singleDeliveredRaw?.envelope?.mode, accept: viewAccept });
+          humanSource = compactView.compactReadResult(selProjected, {
+            includeHandles: false,
+            maxInlineBrakeHops: defaultMaxInlineBrakeHops,
+            envelope: singleDeliveredRaw?.envelope,
+          });
         } catch {
-          bodyForMeasure = null;
+          humanSource = selProjected;
         }
       }
-      if (bodyForMeasure && bodyForMeasure.view === 'body' && compactView) {
-        const compForMeasure = withPrecedenceNotice(compactView.compactReadResult(bodyForMeasure, {
+      const renderCtx = buildReadRenderContext(singleDeliveredRaw, retainedView);
+      const renderedHuman = renderReadHuman(humanSource, { noWrap, context: renderCtx }) + '\n';
+      projectedBytes = Buffer.byteLength(renderedHuman, 'utf8');
+      basis = 'human';
+    } else if ((useCompactAll || defaultMaxInlineBrakeHops !== undefined) && isProjectableBodyAll) {
+      if (compactView) {
+        const compForMeasure = withPrecedenceNotice(compactView.compactReadResult(selProjected, {
           includeHandles: true,
           ...(defaultMaxInlineBrakeHops !== undefined ? { maxInlineBrakeHops: defaultMaxInlineBrakeHops } : {}),
           envelope: singleDeliveredRaw?.envelope,
         }));
         projectedBytes = Buffer.byteLength(JSON.stringify(compForMeasure) + '\n', 'utf8');
-        basis = 'compact_projected';
+        basis = 'compact';
       } else {
-        const fallbackObj = view === 'body' && selProjected?.view === 'body' ? withPrecedenceNotice(selProjected) : selProjected;
-        projectedBytes = Buffer.byteLength(JSON.stringify(fallbackObj) + '\n', 'utf8');
-        basis = 'projected_json';
+        const renderCtx = buildReadRenderContext(singleDeliveredRaw, retainedView);
+        let fallbackCompact = selProjected;
+        try { fallbackCompact = compactReadResult(selProjected, { context: renderCtx }); } catch { fallbackCompact = selProjected; }
+        projectedBytes = Buffer.byteLength(JSON.stringify(withPrecedenceNotice(fallbackCompact)) + '\n', 'utf8');
+        basis = 'compact';
       }
+    } else if (isProjectableBodyAll) {
+      let bodySerialized = JSON.stringify(withPrecedenceNotice(selProjected)) + '\n';
+      basis = 'body';
+      if (
+        defaultBudgetStrategy === 'degrade'
+        && readBudgetOpts.outputBudgetLimit !== null
+        && readBudgetOpts.outputBudgetLimit !== undefined
+        && compactView
+        && Buffer.byteLength(bodySerialized, 'utf8') > readBudgetOpts.outputBudgetLimit
+      ) {
+        const innerLim = Math.max(0, readBudgetOpts.outputBudgetLimit - PRECEDENCE_NOTICE_FIELD_BYTES);
+        try {
+          const degObj = withPrecedenceNotice(compactView.compactReadResult(selProjected, {
+            maxBytes: innerLim,
+            budgetStrategy: 'degrade',
+            includeHandles: true,
+            envelope: singleDeliveredRaw?.envelope,
+          }));
+          bodySerialized = JSON.stringify(degObj) + '\n';
+          basis = 'compact';
+        } catch {
+          basis = 'body';
+        }
+      }
+      projectedBytes = Buffer.byteLength(bodySerialized, 'utf8');
+    } else {
+      projectedBytes = Buffer.byteLength(JSON.stringify(selProjected) + '\n', 'utf8');
+      basis = view;
     }
     if (projectedBytes > maxAllBytes) {
+      const compactTip = (!humanOutput && !useCompactAll && view === 'body') ? ' Try `--compact`, or use' : ' Use';
       await emitResult({
         status: 'rejected',
         code: 'KDNA_READ_ALL_TOO_LARGE',
@@ -5223,8 +5260,8 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         basis,
         judgment_count: allJudgmentIds.length,
         asset: retainedView?.asset ?? null,
-        message: `Projected --all output is ${projectedBytes} bytes (${allJudgmentIds.length} judgments), exceeding the single-step --all ceiling of ${maxAllBytes} bytes. Use two-step \`kdna read <file> --mode catalog\` then \`kdna read <file> --mode exact_selection --judgment-id <id1,id2>\`, or pass \`--max-all-bytes ${projectedBytes}\` if you intentionally want a larger single-step read.`,
-        next: `Run \`kdna read <file> --mode catalog\` to inspect judgment IDs, then read only the judgments relevant to your task with \`--mode exact_selection --judgment-id <id1,id2>\` (or pass \`--max-all-bytes ${projectedBytes}\` to override).`,
+        message: `Projected --all output (${basis}) is ${projectedBytes} bytes (${allJudgmentIds.length} judgments), exceeding the single-step --all ceiling of ${maxAllBytes} bytes.${compactTip} two-step \`kdna read <file> --mode catalog\` then \`kdna read <file> --mode exact_selection --judgment-id <id1,id2>\`, or pass \`--max-all-bytes ${projectedBytes}\` if you intentionally want a larger single-step read.`,
+        next: `Run \`kdna read <file> --mode catalog\` to inspect judgment IDs, then read only the judgments relevant to your task with \`--mode exact_selection --judgment-id <id1,id2>\`${(!humanOutput && !useCompactAll && view === 'body') ? ', pass `--compact` for lean JSON,' : ''} (or pass \`--max-all-bytes ${projectedBytes}\` to override).`,
         action_authorized: false,
       }, renderReadHuman);
       return 1;

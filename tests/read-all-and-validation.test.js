@@ -154,6 +154,16 @@ test('0.47.11 Fix 3: kdna read pre-validates --mode whitelist and required compa
 test('0.47.11 Feature 4: kdna read --all reads <= 25 judgments in one step (preserving Reality > File, boundaries, exceptions, conflict brakes, TTY/JSON/protected) and fails closed above 25', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-read-all-'));
   try {
+    // 0. Single-judgment compact starter fits under 32 KiB even in uncompacted JSON body mode
+    const singleDraft = path.join(dir, 'single.draft.json');
+    const singleAsset = path.join(dir, 'single.kdna');
+    assert.equal(runCli(['init', '--example', '--output', singleDraft]).status, 0);
+    assert.equal(runCli(['create', '--draft', singleDraft, '--output', singleAsset]).status, 0);
+    const singleAllRes = runCli(['read', singleAsset, '--all']);
+    assert.equal(singleAllRes.status, 0, singleAllRes.stdout + singleAllRes.stderr);
+    assert.ok(Buffer.byteLength(singleAllRes.stdout, 'utf8') <= 32768);
+    assert.equal(JSON.parse(singleAllRes.stdout).status, 'ready');
+
     // 1. Graph starter asset (3 judgments, boundaries, conditional exceptions, conflict brake)
     const graphDraft = path.join(dir, 'graph.draft.json');
     const graphAsset = path.join(dir, 'graph.kdna');
@@ -164,23 +174,32 @@ test('0.47.11 Feature 4: kdna read --all reads <= 25 judgments in one step (pres
     const expectedIds = catJson.content.catalog.map(c => c.judgment_id);
     assert.ok(expectedIds.length >= 2 && expectedIds.length <= 25);
 
-    // Piped JSON --all (and explicit --mode exact_selection --all)
-    const allJsonRes = runCli(['read', graphAsset, '--all']);
+    // Compact JSON --all fits well under 32 KiB without override
+    const allCompactRes = runCli(['read', graphAsset, '--all', '--compact']);
+    assert.equal(allCompactRes.status, 0, allCompactRes.stdout + allCompactRes.stderr);
+    assert.ok(Buffer.byteLength(allCompactRes.stdout, 'utf8') <= 32768);
+    const allCompact = JSON.parse(allCompactRes.stdout);
+    assert.deepEqual(allCompact.judgments.map(j => j.id), expectedIds);
+    assert.ok(Array.isArray(allCompact.relationships) && allCompact.relationships.some(r => (r.kind?.term ?? r.kind) === 'conflict'), 'conflict brake must be preserved');
+
+    // Uncompacted piped JSON body (~65 KB) & --view full/raw fail closed under default 32 KiB guard (zero bypass!)
+    // and succeed when caller passes explicit --max-all-bytes override
+    const allUncompactedBlocked = runCli(['read', graphAsset, '--all']);
+    assert.equal(allUncompactedBlocked.status, 1, allUncompactedBlocked.stdout);
+    const blockedBodyJson = JSON.parse(allUncompactedBlocked.stdout);
+    assert.equal(blockedBodyJson.code, 'KDNA_READ_ALL_TOO_LARGE');
+    assert.equal(blockedBodyJson.basis, 'body');
+    assert.ok(blockedBodyJson.projected_bytes > 32768);
+
+    const allJsonRes = runCli(['read', graphAsset, '--all', '--max-all-bytes', String(blockedBodyJson.projected_bytes)]);
     assert.equal(allJsonRes.status, 0, allJsonRes.stdout + allJsonRes.stderr);
     const allJson = JSON.parse(allJsonRes.stdout);
     assert.equal(allJson.status, 'ready');
     assert.deepEqual(allJson.content.selected.judgment_ids, expectedIds);
 
-    const allExplicitModeRes = runCli(['read', graphAsset, '--mode', 'exact_selection', '--all']);
+    const allExplicitModeRes = runCli(['read', graphAsset, '--mode', 'exact_selection', '--all', '--compact']);
     assert.equal(allExplicitModeRes.status, 0, allExplicitModeRes.stdout + allExplicitModeRes.stderr);
-    assert.deepEqual(JSON.parse(allExplicitModeRes.stdout).content.selected.judgment_ids, expectedIds);
-
-    // Compact JSON --all
-    const allCompactRes = runCli(['read', graphAsset, '--all', '--compact']);
-    assert.equal(allCompactRes.status, 0, allCompactRes.stdout + allCompactRes.stderr);
-    const allCompact = JSON.parse(allCompactRes.stdout);
-    assert.deepEqual(allCompact.judgments.map(j => j.id), expectedIds);
-    assert.ok(Array.isArray(allCompact.relationships) && allCompact.relationships.some(r => (r.kind?.term ?? r.kind) === 'conflict'), 'conflict brake must be preserved');
+    assert.deepEqual(JSON.parse(allExplicitModeRes.stdout).judgments.map(j => j.id), expectedIds);
 
     // --format human AND interactive TTY --all preserve Reality > File, boundaries, exceptions, and conflict brakes
     const allHumanRes = runCli(['read', graphAsset, '--all', '--format', 'human']);
@@ -203,17 +222,20 @@ test('0.47.11 Feature 4: kdna read --all reads <= 25 judgments in one step (pres
     const lockedAsset = path.join(dir, 'graph-locked.kdna');
     const pwEnv = { ...process.env, KDNA_ALL_TEST_PW: 'kdna-read-all-secret-passphrase' };
     assert.equal(runCli(['protect', graphAsset, '--output', lockedAsset, '--password-env', 'KDNA_ALL_TEST_PW'], { env: pwEnv }).status, 0);
-    const lockedAll = runCli(['read', lockedAsset, '--all', '--password-env', 'KDNA_ALL_TEST_PW'], { env: pwEnv });
+    const lockedAll = runCli(['read', lockedAsset, '--all', '--compact', '--password-env', 'KDNA_ALL_TEST_PW'], { env: pwEnv });
     assert.equal(lockedAll.status, 0, lockedAll.stdout + lockedAll.stderr);
-    assert.deepEqual(JSON.parse(lockedAll.stdout).content.selected.judgment_ids, expectedIds);
+    assert.deepEqual(JSON.parse(lockedAll.stdout).judgments.map(j => j.id), expectedIds);
 
-    // 2. Exact soft-cap boundary: 25 judgments succeeds cleanly
+    // 2. Exact soft-cap boundary: 25 judgments succeeds cleanly in compact & human modes (both <= 32 KiB)
     const asset25 = createAssetFromDraft(dir, 'cap-25', buildMultiJudgmentDraft(25));
-    const res25 = runCli(['read', asset25, '--all']);
-    assert.equal(res25.status, 0, res25.stdout + res25.stderr);
-    const parsed25 = JSON.parse(res25.stdout);
-    assert.equal(parsed25.status, 'ready');
-    assert.equal(parsed25.content.selected.judgment_ids.length, 25);
+    const res25Compact = runCli(['read', asset25, '--all', '--compact']);
+    assert.equal(res25Compact.status, 0, res25Compact.stdout + res25Compact.stderr);
+    assert.ok(Buffer.byteLength(res25Compact.stdout, 'utf8') <= 32768);
+    assert.equal(JSON.parse(res25Compact.stdout).judgments.length, 25);
+
+    const res25Human = runCli(['read', asset25, '--all', '--format', 'human']);
+    assert.equal(res25Human.status, 0, res25Human.stdout + res25Human.stderr);
+    assert.ok(Buffer.byteLength(res25Human.stdout, 'utf8') <= 32768);
 
     // 3. Above soft cap: 26 judgments fails closed with KDNA_READ_ALL_LIMIT_EXCEEDED (JSON & human)
     const asset26 = createAssetFromDraft(dir, 'cap-26', buildMultiJudgmentDraft(26));
@@ -333,7 +355,32 @@ test('byte-bounded kdna read --all rejects >32 KiB exemplars with KDNA_READ_ALL_
     assert.equal(denseCompact.status, 1, denseCompact.stdout);
     const parsedDenseCompact = JSON.parse(denseCompact.stdout);
     assert.equal(parsedDenseCompact.code, 'KDNA_READ_ALL_TOO_LARGE');
-    assert.equal(parsedDenseCompact.projected_bytes, parsedDenseJson.projected_bytes);
+    assert.equal(parsedDenseCompact.basis, 'compact');
+    assert.ok(parsedDenseCompact.projected_bytes > 32768);
+    assert.ok(parsedDenseJson.projected_bytes > parsedDenseCompact.projected_bytes, 'uncompacted body bytes must measure actual emitted body payload, not compact size');
+
+    // Verify ZERO bypass on --view full and --view raw when compact fits under 32 KiB but uncompacted body/full/raw exceed 32 KiB!
+    const sixAsset = createAssetFromDraft(dir, 'six-view-bypass', buildMultiJudgmentDraft(6, { assetId: 'six-view-bypass' }));
+    const sixCompact = runCli(['read', sixAsset, '--all', '--compact']);
+    assert.equal(sixCompact.status, 0, sixCompact.stdout + sixCompact.stderr);
+    assert.ok(Buffer.byteLength(sixCompact.stdout, 'utf8') <= 32768);
+
+    for (const [label, extraArgs, expectedBasis] of [
+      ['piped body', [], 'body'],
+      ['--view full', ['--view', 'full'], 'full'],
+      ['--view raw', ['--view', 'raw'], 'raw'],
+    ]) {
+      const blocked = runCli(['read', sixAsset, '--all', ...extraArgs]);
+      assert.equal(blocked.status, 1, `expected KDNA_READ_ALL_TOO_LARGE for ${label}: ${blocked.stdout.slice(0, 200)}`);
+      const parsedBlocked = JSON.parse(blocked.stdout);
+      assert.equal(parsedBlocked.code, 'KDNA_READ_ALL_TOO_LARGE', `${label} must fail closed`);
+      assert.equal(parsedBlocked.basis, expectedBasis);
+      assert.ok(parsedBlocked.projected_bytes > 32768, `${label} projected_bytes must reflect actual >32 KiB output`);
+      // Passing exact --max-all-bytes override succeeds cleanly and matches measured byte size
+      const allowed = runCli(['read', sixAsset, '--all', ...extraArgs, '--max-all-bytes', String(parsedBlocked.projected_bytes)]);
+      assert.equal(allowed.status, 0, `override should pass for ${label}: ${allowed.stdout.slice(0, 200)}`);
+      assert.ok(Buffer.byteLength(allowed.stdout, 'utf8') <= parsedBlocked.projected_bytes + 128);
+    }
 
     const denseHuman = runCli(['read', denseAsset, '--all', '--format', 'human']);
     assert.equal(denseHuman.status, 1, denseHuman.stdout);

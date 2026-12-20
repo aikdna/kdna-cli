@@ -3438,20 +3438,37 @@ function parseSessionJsonl(rawText, { sourceHint = 'session.jsonl', defaultRecor
   const lines = String(rawText || '').split(/\r?\n/);
   const parsedRows = [];
   let nonEmptyLines = 0;
+  let malformedLines = 0;
+  let nonJsonLines = 0;
   for (let i = 0; i < lines.length; i += 1) {
     const trimmed = lines[i].trim();
     if (!trimmed) continue;
     nonEmptyLines += 1;
-    if (!trimmed.startsWith('{')) return null;
+    if (!trimmed.startsWith('{')) {
+      nonJsonLines += 1;
+      continue;
+    }
     try {
       const obj = JSON.parse(trimmed);
-      if (!isObj(obj)) return null;
+      if (!isObj(obj)) {
+        malformedLines += 1;
+        continue;
+      }
       parsedRows.push({ lineNo: i + 1, obj });
     } catch {
-      return null;
+      malformedLines += 1;
     }
   }
-  if (nonEmptyLines === 0 || parsedRows.length !== nonEmptyLines) return null;
+  if (nonEmptyLines === 0) return null;
+  const lowerHint = String(sourceHint || '').toLowerCase();
+  const isJsonlHint = lowerHint.endsWith('.jsonl') || lowerHint.endsWith('.ndjson');
+  if (parsedRows.length === 0) {
+    if (isJsonlHint && nonJsonLines === 0 && malformedLines > 0) {
+      return { ok: true, traces: [], open_questions: [], rejected_non_text: [] };
+    }
+    return null;
+  }
+  if (nonJsonLines > 0 && parsedRows.length < nonJsonLines) return null;
 
   // Detect whether this JSONL contains chat/session transcript events vs KDNA trace objects
   let detectedKind = null;
@@ -3552,7 +3569,8 @@ function parseSessionJsonl(rawText, { sourceHint = 'session.jsonl', defaultRecor
     });
   }
 
-  // Otherwise, treat multi-line JSONL of KDNA trace records as extra_traces
+  // Otherwise, treat multi-line JSONL of KDNA trace records as extra_traces (when all lines are JSON objects)
+  if (nonJsonLines > 0) return null;
   return { ok: true, extra_traces: parsedRows.map(r => r.obj) };
 }
 
