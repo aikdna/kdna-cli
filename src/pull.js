@@ -1558,15 +1558,24 @@ function normalizeHubLang(raw) {
   return HUB_LANG_RE.test(candidate) ? candidate : null;
 }
 
+function trimHyphens(str) {
+  let start = 0;
+  let end = str.length;
+  while (start < end && str.charCodeAt(start) === 45) start += 1;
+  while (end > start && str.charCodeAt(end - 1) === 45) end -= 1;
+  return str.slice(start, end);
+}
+
 function normalizeHubTag(raw) {
   if (typeof raw !== 'string') return null;
-  const lowered = raw.trim().toLowerCase()
-    .replace(/[\s_./]+/g, '-')
-    .replace(/[^a-z0-9-]+/g, '')
-    .replace(/-+/g, '-')
-    .replace(/^-+|-+$/g, '');
+  const lowered = trimHyphens(
+    raw.trim().toLowerCase()
+      .replace(/[\s_./]+/g, '-')
+      .replace(/[^a-z0-9-]+/g, '')
+      .replace(/-+/g, '-'),
+  );
   if (!lowered) return null;
-  const bounded = lowered.slice(0, 32).replace(/-+$/g, '');
+  const bounded = trimHyphens(lowered.slice(0, 32));
   return HUB_TAG_RE.test(bounded) ? bounded : null;
 }
 
@@ -1955,7 +1964,9 @@ function buildHubManifest({
     return fail('KDNA_HUB_MANIFEST_LINT_FAILED', 'invalid_closure_metrics', 'Unable to compute valid closure metrics for this container.');
   }
 
-  const rawCliVer = typeof cliVersion === 'string' ? cliVersion.trim().replace(/-.*$/, '') : '';
+  const trimmedCliVer = typeof cliVersion === 'string' ? cliVersion.trim() : '';
+  const cliVerDash = trimmedCliVer.indexOf('-');
+  const rawCliVer = cliVerDash >= 0 ? trimmedCliVer.slice(0, cliVerDash) : trimmedCliVer;
   if (!HUB_CLI_VER_RE.test(rawCliVer)) {
     return fail('KDNA_HUB_MANIFEST_INVALID', 'invalid_cli_version', `Invalid CLI version "${cliVersion ?? ''}".`);
   }
