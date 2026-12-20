@@ -1233,3 +1233,199 @@ test('kdna pull: DNS resolution blocks private/loopback/metadata/rebind IPs befo
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('kdna pull --allow-private-index: opt-in RFC-1918/ULA enterprise VPC across redirects while permanently blocking metadata & loopback', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-pull-priv-'));
+  try {
+    // 1. CLI and programmatic guard: --allow-private-index without --index-url MUST fail closed
+    const noIdxCli = await invoke(['pull', 'aikdna/code-review-system', '--allow-private-index']);
+    assert.equal(noIdxCli.code, 2, noIdxCli.text);
+    assert.equal(noIdxCli.json.code, 'KDNA_ARGUMENT_INVALID');
+    assert.equal(noIdxCli.json.diagnostic.reason, 'allow_private_index_requires_index_url');
+
+    const noIdxApi = await pullAsset({
+      targetSpec: 'aikdna/code-review-system',
+      allowPrivateIndex: true,
+      dirOption: dir,
+    });
+    assert.equal(noIdxApi.status, 'rejected');
+    assert.equal(noIdxApi.code, 'KDNA_ARGUMENT_INVALID');
+    assert.equal(noIdxApi.reason, 'allow_private_index_requires_index_url');
+
+    // 2. Transport URL & resolved IP matrix with allowPrivateIps: true vs false
+    for (const privUrl of [
+      'https://10.0.0.5/index.json',
+      'https://172.16.4.10/index.json',
+      'https://172.31.255.254/index.json',
+      'https://192.168.10.20/index.json',
+      'https://[fc00::1]/index.json',
+      'https://[fd12:3456:789a::1]/index.json',
+    ]) {
+      assert.equal(
+        validatePullTransportUrl(privUrl, { allowLocalTestSources: true, enforceDefaultHostAllowlist: false, allowPrivateIps: false }).ok,
+        false,
+        `default mode must block private URL ${privUrl}`,
+      );
+      assert.equal(
+        validatePullTransportUrl(privUrl, { allowLocalTestSources: true, enforceDefaultHostAllowlist: false, allowPrivateIps: true }).ok,
+        true,
+        `--allow-private-index must permit private HTTPS URL ${privUrl}`,
+      );
+      // Even if allowPrivateIps: true is passed with enforceDefaultHostAllowlist: true, default hub mode MUST still block
+      assert.equal(
+        validatePullTransportUrl(privUrl, { allowLocalTestSources: false, enforceDefaultHostAllowlist: true, allowPrivateIps: true }).ok,
+        false,
+        `default hub mode must never permit private URL ${privUrl}`,
+      );
+    }
+
+    // Plaintext HTTP to RFC-1918 remains permanently blocked even with allowPrivateIps: true
+    assert.equal(
+      validatePullTransportUrl('http://10.0.0.5/index.json', { allowLocalTestSources: true, enforceDefaultHostAllowlist: false, allowPrivateIps: true }).ok,
+      false,
+    );
+
+    // Permanently blocked URLs & resolved IPs (cloud metadata, AWS IPv6 IMDS fd00:ec2::254, link-local, CGNAT, loopback, CN host, embedded IPv4)
+    for (const alwaysBlockedUrl of [
+      'https://169.254.169.254/latest/meta-data',
+      'https://169.254.0.1/a.kdna',
+      'https://100.100.100.200/latest/meta-data',
+      'https://[fd00:ec2::254]/latest/meta-data',
+      'https://[fd00:ec2::253]/dns',
+      'https://[fe80::1]/a.kdna',
+      'https://127.0.0.1/a.kdna',
+      'https://localhost/a.kdna',
+      'https://[::1]/a.kdna',
+      'https://0.0.0.0/a.kdna',
+      'https://[::]/a.kdna',
+      'https://metadata.google.internal/computeMetadata/v1/',
+      'https://dl.aikdna.cn/a.kdna',
+      'https://[::ffff:169.254.169.254]/a.kdna',
+      'https://[::ffff:127.0.0.1]/a.kdna',
+      'https://[64:ff9b::169.254.169.254]/a.kdna',
+      'https://[2002:a9fe:a9fe::1]/a.kdna',
+      'https://167772161/a.kdna',
+    ]) {
+      assert.equal(
+        validatePullTransportUrl(alwaysBlockedUrl, { allowLocalTestSources: true, enforceDefaultHostAllowlist: false, allowPrivateIps: true }).ok,
+        false,
+        `must permanently block ${alwaysBlockedUrl} even with --allow-private-index`,
+      );
+    }
+
+    for (const alwaysBlockedIp of [
+      '169.254.169.254', '169.254.1.1', '100.100.100.200', '127.0.0.1', '0.0.0.0',
+      '::1', '::', 'fd00:ec2::254', 'fe80::1', '::ffff:169.254.169.254', '::ffff:127.0.0.1',
+      '64:ff9b::169.254.169.254', '2002:7f00:0001::1',
+    ]) {
+      assert.equal(
+        classifyResolvedIpAddress(alwaysBlockedIp, { allowPrivateIps: true }).blocked,
+        true,
+        `resolved IP ${alwaysBlockedIp} must remain permanently blocked`,
+      );
+    }
+    for (const allowedPrivIp of ['10.10.0.1', '172.16.8.2', '192.168.1.9', 'fc00::1', 'fd12:3456::9']) {
+      assert.equal(classifyResolvedIpAddress(allowedPrivIp, { allowPrivateIps: false }).blocked, true);
+      assert.equal(classifyResolvedIpAddress(allowedPrivIp, { allowPrivateIps: true }).blocked, false);
+    }
+
+    // 3. End-to-end VPC pull across RFC-1918 + ULA redirect hops with DNS pinning
+    const draftPath = path.join(dir, 'vpc-work.draft.json');
+    const sourceKdna = path.join(dir, 'vpc-work.kdna');
+    fs.writeFileSync(draftPath, JSON.stringify(makeRichDraft({ slug: 'vpc-work', version: '1.0.2' }), null, 2));
+    assert.equal((await invoke(['create', '--draft', draftPath, '--output', sourceKdna, '--allow-create'])).code, 0);
+    const validBytes = fs.readFileSync(sourceKdna);
+    const validSha = sha256Hex(validBytes);
+
+    const makeVpcIndex = (artifactUrl) => JSON.stringify({
+      schema: 'kdna.hub.index/1',
+      assets: [{
+        owner: 'corp',
+        slug: 'vpc-work',
+        asset_id: 'asset:vpc-work',
+        version: '1.0.2',
+        editions: [{
+          lang: 'en',
+          filename: 'vpc-work-1.0.2.kdna',
+          url: artifactUrl,
+          sha256: validSha,
+          size_bytes: validBytes.length,
+        }],
+      }],
+    });
+
+    const outVpc = path.join(dir, 'vpc-out');
+    fs.mkdirSync(outVpc);
+    const { EventEmitter } = require('node:events');
+    const vpcPinnedCalls = [];
+    const vpcOk = await pullAsset({
+      targetSpec: 'corp/vpc-work',
+      indexUrl: 'https://hub.corp.internal/index.json',
+      allowPrivateIndex: true,
+      dirOption: outVpc,
+      dnsLookupImpl: async (host) => {
+        if (host === 'hub.corp.internal') return [{ address: '10.20.30.40', family: 4 }];
+        if (host === 'mirror.corp.internal') return [{ address: 'fd12:3456::1', family: 6 }];
+        if (host === 'cdn.corp.internal') return [{ address: '192.168.50.10', family: 4 }];
+        throw new Error(`unexpected host ${host}`);
+      },
+      httpsRequestImpl: (parsedUrl, reqOpts, onRes) => {
+        const req = new EventEmitter();
+        req.end = () => {
+          reqOpts.lookup(parsedUrl.hostname, { all: true }, (lookupErr, addrs) => {
+            if (lookupErr) return req.emit('error', lookupErr);
+            vpcPinnedCalls.push({ host: parsedUrl.hostname, addrs });
+            if (parsedUrl.hostname === 'hub.corp.internal') {
+              const res = Readable.from([]);
+              res.statusCode = 302;
+              res.headers = { location: 'https://mirror.corp.internal/index.json' };
+              onRes(res);
+              return;
+            }
+            const payload = parsedUrl.hostname === 'mirror.corp.internal'
+              ? Buffer.from(makeVpcIndex('https://cdn.corp.internal/vpc-work.kdna'))
+              : validBytes;
+            const res = Readable.from([payload]);
+            res.statusCode = 200;
+            res.headers = { 'content-length': String(payload.length) };
+            onRes(res);
+          });
+        };
+        return req;
+      },
+    });
+    assert.equal(vpcOk.status, 'pulled', JSON.stringify(vpcOk));
+    assert.equal(sha256Hex(path.join(outVpc, 'vpc-work-1.0.2.kdna')), validSha);
+    assert.deepEqual(vpcPinnedCalls, [
+      { host: 'hub.corp.internal', addrs: [{ address: '10.20.30.40', family: 4 }] },
+      { host: 'mirror.corp.internal', addrs: [{ address: 'fd12:3456::1', family: 6 }] },
+      { host: 'cdn.corp.internal', addrs: [{ address: '192.168.50.10', family: 4 }] },
+    ]);
+
+    // 4. Negative security check: even with allowPrivateIndex: true, redirect to AWS IPv6 IMDS (fd00:ec2::254) or IPv4 IMDS fails closed!
+    for (const evilTarget of ['https://[fd00:ec2::254]/latest/meta-data', 'https://169.254.169.254/latest/meta-data', 'https://127.0.0.1/secret']) {
+      const seen = [];
+      const blockedRedir = await pullAsset({
+        targetSpec: 'corp/vpc-work',
+        indexUrl: 'https://hub.corp.internal/index.json',
+        allowPrivateIndex: true,
+        dirOption: outVpc,
+        dnsLookupImpl: async () => [{ address: '10.20.30.40', family: 4 }],
+        fetchImpl: async (url) => {
+          seen.push(url);
+          return {
+            status: 302,
+            ok: false,
+            headers: { get: (k) => (k.toLowerCase() === 'location' ? evilTarget : null) },
+            body: { cancel: async () => {} },
+          };
+        },
+      });
+      assert.equal(blockedRedir.status, 'rejected', `must reject redirect to ${evilTarget}`);
+      assert.equal(blockedRedir.code, 'KDNA_PULL_INSECURE_TRANSPORT');
+      assert.deepEqual(seen, ['https://hub.corp.internal/index.json']);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

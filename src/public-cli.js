@@ -26,6 +26,7 @@ const {
   renderPullHuman, renderTestHuman, renderResolveHuman, renderGitSetupHuman,
   compactReadResult, buildReviewDocument,
   renderReviewHuman, ERROR_CODES, pluralJudgments, extractReadingSections, summarizeDeferredFromIndex,
+  REALITY_PRECEDENCE_HEADER,
 } = require('./human.js');
 const {
   readSourceEdits, CHECKSUMS_ENTRY, classifySourceContainer, containerHasEntry,
@@ -140,6 +141,26 @@ const commands = new Set([
 const RAW_PROJECTED_CEILING = 32_000_000;
 const READ_MODES = Object.freeze(['catalog', 'overview', 'whole_asset', 'exact_selection', 'expand']);
 const READ_ALL_MAX_JUDGMENTS = 25;
+const READ_ALL_MAX_BYTES = 32768;
+const PRECEDENCE_NOTICE_FIELD_BYTES = Buffer.byteLength(
+  `"precedence_notice":${JSON.stringify(REALITY_PRECEDENCE_HEADER)},`,
+  'utf8',
+);
+
+function withPrecedenceNotice(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
+  if (Object.hasOwn(obj, 'precedence_notice')) return obj;
+  return { precedence_notice: REALITY_PRECEDENCE_HEADER, ...obj };
+}
+
+function adjustBudgetErrForPrecedence(err) {
+  if (!err || typeof err !== 'object') return err;
+  return {
+    ...err,
+    ...(Number.isSafeInteger(err.requiredBytes) ? { requiredBytes: err.requiredBytes + PRECEDENCE_NOTICE_FIELD_BYTES } : {}),
+    ...(Number.isSafeInteger(err.floorBytes) ? { floorBytes: err.floorBytes + PRECEDENCE_NOTICE_FIELD_BYTES } : {}),
+  };
+}
 const independentStates = () => ({ writer: 'not_evaluated', confirmation: 'not_evaluated', read_permission: 'not_evaluated', action_authorization: 'not_evaluated' });
 const COMMAND_HELP = {
   help: [
@@ -308,7 +329,7 @@ const COMMAND_HELP = {
   read: [
     'kdna read <asset.kdna> [--mode catalog|overview|whole_asset|exact_selection] [--budget <bytes>]',
     '  [--budget-strategy strict|degrade] [--max-inline-brake-hops <int>] [--expand-target <kind>:<id>] [--artifact-digest <sha256:...>]',
-    '  [--asset-id <id> --asset-version <version>] [--judgment-id <id[,id...]>] [--section <id>] [--all]',
+    '  [--asset-id <id> --asset-version <version>] [--judgment-id <id[,id...]>] [--section <id>] [--all] [--max-all-bytes <bytes>]',
     '  [--view body|full|raw] [--view-accept <model-view-contract>] [--compact] [--format json|human] [--json] [--no-wrap]',
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  [--slot-index <0-15>] Selects the password slot (default 0), including in a session.',
@@ -323,8 +344,9 @@ const COMMAND_HELP = {
     '  --judgment-id may repeat or carry a comma-separated list: with exact_selection and no --session the',
     '  asset id/version default to the admitted asset (also for a single id) and several ids are sent as one',
     '  catalog-ordered selection. --section <id> selects all judgments in a kdna.reading-sections/1 section.',
-    '  --all reads every judgment in catalog order in one step when the asset has <= 25 judgments (larger',
-    '  assets fail closed with KDNA_READ_ALL_LIMIT_EXCEEDED; use catalog then exact_selection instead).',
+    '  --all reads every judgment in catalog order in one step when the asset has <= 25 judgments AND projected',
+    '  output fits within 32 KiB (32,768 bytes default; override with --max-all-bytes <bytes>). Larger assets fail',
+    '  closed with KDNA_READ_ALL_LIMIT_EXCEEDED or KDNA_READ_ALL_TOO_LARGE; use catalog then exact_selection instead.',
     '  --compact (body view JSON only; conflicts with --format human) delegates to @aikdna/kdna-read/compact-view',
     '  (kdna.read.compact/1.2.0), emitting deterministic loaded_judgment_ids and preserving mandatory safety closure.',
     '  --budget counts the complete final JCS read envelope (metadata, receipt, content and',
@@ -372,12 +394,14 @@ const COMMAND_HELP = {
   ],
   pull: [
     'kdna pull <owner/slug | slug> [--version <semver>] [--lang <lang>] [--out <file.kdna> | --dir <dir>]',
-    '  [--force] [--index-url <https-url | local-test-url-or-file>] [--format json|human] [--no-wrap] [--json]',
+    '  [--force] [--index-url <https-url | local-test-url-or-file>] [--allow-private-index] [--format json|human] [--no-wrap] [--json]',
     '  Account-free retrieval from https://kdnahub.com/index.json (or an explicit --index-url): resolves',
     '  <owner>/<slug> (or unambiguous <slug>), downloads to a temporary file in the destination directory,',
     '  verifies exact byte-for-byte SHA-256, asset_id/asset_version parity, and full 0.6.0 container admission',
     '  BEFORE placing the output file. Refuses to overwrite existing files unless --force is passed, enforces',
     '  HTTPS host allowlist & private/loopback/metadata IP blocking on every redirect hop, and refuses symlinks.',
+    '  --allow-private-index (valid ONLY with explicit --index-url) allows enterprise RFC-1918 & IPv6 ULA hubs',
+    '  over HTTPS across redirects while keeping cloud metadata (169.254/16, fd00:ec2::254, fe80::/10) and loopback blocked.',
   ],
   test: [
     'kdna test <asset.kdna> --suite <suite.json> [--format json|human] [--no-wrap] [--json]',
@@ -564,7 +588,7 @@ function parse(argv, stdoutIsTTY = false) {
   const options = Object.create(null);
   const valued = new Set([
     '--mode', '--template', '--lang', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--budget',
-    '--budget-strategy', '--max-inline-brake-hops', '--expand-target', '--artifact-digest',
+    '--budget-strategy', '--max-inline-brake-hops', '--max-all-bytes', '--expand-target', '--artifact-digest',
     '--output', '--expected-a', '--expect-a', '--target', '--archive-dir', '--restore',
     '--receipt', '--from-attribution',
     '--index-url', '--version', '--out', '--dir', '--suite',
@@ -581,7 +605,7 @@ function parse(argv, stdoutIsTTY = false) {
   ]);
   const booleanFlags = new Set([
     '--allow-create', '--allow-read', '--allow-source', '--allow-lossy', '--allow-same-version',
-    '--allow-compressed-protected', '--confirm-human', '--allow-warnings',
+    '--allow-compressed-protected', '--allow-private-index', '--confirm-human', '--allow-warnings',
     '--report-only', '--force', '--strict',
     '--auto-lineage', '--in-place',
     '--global', '--no-gitattributes', '--dry-run', '--git-external-diff',
@@ -728,7 +752,7 @@ function parse(argv, stdoutIsTTY = false) {
     : command === 'attribution-check' ? ['--receipt', '--format', '--no-wrap', '--json']
     : command === 'proposal-check' ? ['--format', '--no-wrap', '--json']
     : command === 'proposal-pack' ? ['--from-attribution', '--receipt', '--output', '--format', '--no-wrap', '--json']
-    : command === 'pull' ? ['--index-url', '--version', '--lang', '--out', '--dir', '--force', '--format', '--no-wrap', '--json']
+    : command === 'pull' ? ['--index-url', '--allow-private-index', '--version', '--lang', '--out', '--dir', '--force', '--format', '--no-wrap', '--json']
     : command === 'test' ? ['--suite', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'resolve' ? ['--layer', '--lock', '--strict', '--hard-floor', '--judgment-id', '--allow-read', '--report-only', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'git-setup' ? ['--dir', '--global', '--no-gitattributes', '--dry-run', '--format', '--no-wrap', '--json']
@@ -745,7 +769,7 @@ function parse(argv, stdoutIsTTY = false) {
     : command === 'source-open' ? ['--expected-a', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'source-pack' ? ['--expected-a', '--edits', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'convert' ? ['--expected-a', '--output', '--allow-source', '--json']
-    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--all', '--assets', '--artifact-digest', '--budget', '--budget-strategy', '--max-inline-brake-hops', '--expand-target', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', '--slot-index', ...sharedPw]
+    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--all', '--max-all-bytes', '--assets', '--artifact-digest', '--budget', '--budget-strategy', '--max-inline-brake-hops', '--expand-target', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', '--slot-index', ...sharedPw]
     : command === 'validate' ? ['--json', '--system', '--format', '--no-wrap', '--slot-index', ...sharedPw]
     : command === 'doctor' ? ['--json', '--format', '--no-wrap']
     : command === 'explain' ? ['--list', '--json', '--format', '--no-wrap']
@@ -908,6 +932,9 @@ function parse(argv, stdoutIsTTY = false) {
     if (options['--index-url'] !== undefined && !isValidPathString(options['--index-url'])) {
       return badArg('--index-url', options['--index-url'], 'invalid_index_url', '--index-url must be a non-empty URL or file path without null bytes.');
     }
+    if (options['--allow-private-index'] === true && options['--index-url'] === undefined) {
+      return badArg('--allow-private-index', undefined, 'allow_private_index_requires_index_url', 'Pass --index-url <https://...> when using --allow-private-index; default public hubs never permit private RFC-1918/ULA addresses.');
+    }
   }
   if (command === 'extract-trace') {
     for (const arrFlag of ['--git', '--input', '--pr-comments', '--redlines']) {
@@ -1007,6 +1034,14 @@ function parse(argv, stdoutIsTTY = false) {
         'invalid_read_mode',
         `Allowed --mode values for \`kdna read\`: ${READ_MODES.join(', ')}. Use --all for a single-step full read (<= ${READ_ALL_MAX_JUDGMENTS} judgments).`,
       );
+    }
+    if (options['--max-all-bytes'] !== undefined) {
+      if (options['--all'] !== true) {
+        return badArg('--max-all-bytes', options['--max-all-bytes'], 'max_all_bytes_requires_all', 'Pass --all when specifying --max-all-bytes <bytes>.');
+      }
+      if (!/^[1-9][0-9]*$/.test(options['--max-all-bytes']) || !Number.isSafeInteger(Number(options['--max-all-bytes']))) {
+        return badArg('--max-all-bytes', options['--max-all-bytes'], 'invalid_max_all_bytes', '--max-all-bytes must be a positive integer byte count (>= 1).');
+      }
     }
     if (options['--all'] === true) {
       if (options['--judgment-id'] !== undefined) {
@@ -1586,6 +1621,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const pullRes = await pullAsset({
       targetSpec: file,
       indexUrl: options['--index-url'],
+      allowPrivateIndex: options['--allow-private-index'] === true,
       version: options['--version'],
       lang: options['--lang'],
       outOption: options['--out'],
@@ -2134,7 +2170,15 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     cleanups.push(() => value?.fill(0));
     return value;
   };
-  const passwordRefusal = error => ({ status: 'rejected', code: typeof error?.code === 'string' ? error.code : 'KDNA_PASSWORD_INVALID', action_authorized: false });
+  const passwordRefusal = error => {
+    const code = typeof error?.code === 'string' ? error.code : 'KDNA_PASSWORD_INVALID';
+    const base = { status: 'rejected', code, action_authorized: false };
+    if (code === 'KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE') {
+      if (typeof error?.reason === 'string' && error.reason) base.reason = error.reason;
+      base.next = 'Use --password-cmd <cmd> (e.g. 1Password `op`, `pass`, or a native credential helper), --password-env <var>, --password-file <path>, or --password-fd <fd>.';
+    }
+    return base;
+  };
   const buildPasswordRequiredRefusal = bytes => {
     const meta = readUnencryptedManifestSummary(bytes);
     const manifestHint = meta ? {
@@ -4043,21 +4087,22 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         return;
       }
       let ovObj;
+      const ovInnerLimit = limit !== null ? Math.max(0, limit - PRECEDENCE_NOTICE_FIELD_BYTES) : null;
       try {
         ovObj = compactView.projectAssetOverview(rawResult, {
-          ...(limit !== null ? { maxBytes: limit } : {}),
+          ...(ovInnerLimit !== null ? { maxBytes: ovInnerLimit } : {}),
           budgetStrategy: upstreamStrategy,
           includeHandles,
         });
       } catch (err) {
         if (err?.code === 'READ_BUDGET_INSUFFICIENT') {
           projectedBudgetExceeded = true;
-          await emit(buildProjectedBudgetRejection(err, limit, budgetStrategy, 'overview'));
+          await emit(buildProjectedBudgetRejection(adjustBudgetErrForPrecedence(err), limit, budgetStrategy, 'overview'));
           return;
         }
         throw err;
       }
-      await write(JSON.stringify(ovObj) + '\n');
+      await write(JSON.stringify(withPrecedenceNotice(ovObj)) + '\n');
       return;
     }
 
@@ -4136,12 +4181,13 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
 
     let shown = result;
     const isProjectableBody = view === 'body' && result?.view === 'body' && ['ready', 'catalog_only'].includes(result.status);
+    const compactInnerLimit = limit !== null ? Math.max(0, limit - PRECEDENCE_NOTICE_FIELD_BYTES) : null;
     if ((useCompact || target !== undefined || maxInlineBrakeHops !== undefined) && isProjectableBody) {
       if (compactView) {
         const upstreamStrategy = budgetStrategy === 'degrade' ? 'degrade' : 'reject';
         try {
           shown = compactView.compactReadResult(result, {
-            ...(limit !== null ? { maxBytes: limit } : {}),
+            ...(compactInnerLimit !== null ? { maxBytes: compactInnerLimit } : {}),
             budgetStrategy: upstreamStrategy,
             includeHandles,
             ...(target ? { target } : {}),
@@ -4151,21 +4197,21 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         } catch (err) {
           if (err?.code === 'READ_BUDGET_INSUFFICIENT') {
             projectedBudgetExceeded = true;
-            await emit(buildProjectedBudgetRejection(err, limit, budgetStrategy, target ? 'expand' : 'compact'));
+            await emit(buildProjectedBudgetRejection(adjustBudgetErrForPrecedence(err), limit, budgetStrategy, target ? 'expand' : 'compact'));
             return;
           }
           shown = result;
         }
-        await write(JSON.stringify(shown) + '\n');
+        await write(JSON.stringify(withPrecedenceNotice(shown)) + '\n');
         return;
       }
       try { shown = compactReadResult(result, { context: ctx }); } catch { shown = result; }
     } else if (budgetStrategy === 'degrade' && limit !== null && isProjectableBody && compactView) {
-      const bodyJson = JSON.stringify(result);
+      const bodyJson = JSON.stringify(withPrecedenceNotice(result));
       if (Buffer.byteLength(bodyJson, 'utf8') > limit) {
         try {
           shown = compactView.compactReadResult(result, {
-            maxBytes: limit,
+            maxBytes: compactInnerLimit,
             budgetStrategy: 'degrade',
             includeHandles,
             ...(maxInlineBrakeHops !== undefined ? { maxInlineBrakeHops } : {}),
@@ -4174,16 +4220,19 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         } catch (err) {
           if (err?.code === 'READ_BUDGET_INSUFFICIENT') {
             projectedBudgetExceeded = true;
-            await emit(buildProjectedBudgetRejection(err, limit, 'degrade', 'compact'));
+            await emit(buildProjectedBudgetRejection(adjustBudgetErrForPrecedence(err), limit, 'degrade', 'compact'));
             return;
           }
           throw err;
         }
-        await write(JSON.stringify(shown) + '\n');
+        await write(JSON.stringify(withPrecedenceNotice(shown)) + '\n');
         return;
       }
     }
 
+    if (isProjectableBody) {
+      shown = withPrecedenceNotice(shown);
+    }
     const serialized = JSON.stringify(shown) + '\n';
     if (limit !== null && useCompact && ['ready', 'catalog_only'].includes(shown?.status)) {
       const outBytes = Buffer.byteLength(serialized, 'utf8');
@@ -4312,6 +4361,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       return {
         code: anyFailed ? 1 : 0,
         payload: {
+          ...(view === 'body' ? { precedence_notice: REALITY_PRECEDENCE_HEADER } : {}),
           multi_asset: 'kdna.read.multi-overview/1',
           status: anyFailed ? 'partial' : 'ready',
           asset_count: items.length,
@@ -4411,6 +4461,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       return {
         code: anyFailed ? 1 : 0,
         payload: {
+          ...(view === 'body' ? { precedence_notice: REALITY_PRECEDENCE_HEADER } : {}),
           multi_asset: 'kdna.read.multi-catalog/1',
           status: anyFailed ? 'partial' : 'ready',
           asset_count: items.length,
@@ -5030,7 +5081,14 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   if (!READ_MODES.includes(mode)) {
     return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--mode', value: mode, reason: 'invalid_read_mode', hint: `Allowed --mode values for \`kdna read\`: ${READ_MODES.join(', ')}.` }, { human: humanOutput, commandName: 'read', noWrap });
   }
-  const budgetText = options['--budget'] ?? ((mode === 'whole_asset' || options['--all'] === true) ? '4000000' : '1000000');
+  const maxAllBytes = options['--max-all-bytes'] !== undefined
+    ? Number(options['--max-all-bytes'])
+    : READ_ALL_MAX_BYTES;
+  const budgetText = options['--budget'] ?? (
+    options['--all'] === true
+      ? String(Math.max(4000000, maxAllBytes))
+      : (mode === 'whole_asset' ? '4000000' : '1000000')
+  );
   if (!/^(0|[1-9][0-9]*)$/.test(budgetText) || !Number.isSafeInteger(Number(budgetText))) {
     return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--budget', value: budgetText, reason: 'invalid_budget', hint: '--budget must be a non-negative integer byte count.' }, { human: humanOutput, commandName: 'read', noWrap });
   }
@@ -5107,10 +5165,10 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         handle: null,
       }, readBudgetOpts);
     }
-    return read({
+    const selCode = await read({
       request_id: 'cli:' + randomUUID(),
       tuple: binding.tuple,
-      budget_bytes: effectiveRawBudget,
+      budget_bytes: Math.max(effectiveRawBudget, RAW_PROJECTED_CEILING),
       mode: 'exact_selection',
       selection: {
         asset_id: options['--asset-id'] ?? retainedView.asset.asset_id,
@@ -5118,7 +5176,69 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         judgment_ids: allJudgmentIds,
       },
       handle: null,
-    }, readBudgetOpts);
+    }, { silent: true });
+    if (selCode !== 0 || !singleDeliveredRaw) {
+      if (singleDeliveredRaw) {
+        await present(projected(singleDeliveredRaw), singleDeliveredRaw, retainedView, { ...(readBudgetOpts.presentOpts ?? {}), outputBudgetLimit: readBudgetOpts.outputBudgetLimit ?? null });
+      }
+      return selCode || 1;
+    }
+    const selProjected = projected(singleDeliveredRaw);
+    let projectedBytes = 0;
+    let basis = 'compact_projected';
+    if (humanOutput) {
+      const renderCtx = buildReadRenderContext(singleDeliveredRaw, retainedView);
+      const renderedHuman = renderReadHuman(selProjected, { noWrap, context: renderCtx }) + '\n';
+      projectedBytes = Buffer.byteLength(renderedHuman, 'utf8');
+      basis = 'human';
+    } else {
+      let bodyForMeasure = view === 'body' ? selProjected : null;
+      if (!bodyForMeasure && modelView) {
+        try {
+          bodyForMeasure = modelView.projectModelView(singleDeliveredRaw, { view: 'body', mode: singleDeliveredRaw?.envelope?.mode, accept: viewAccept });
+        } catch {
+          bodyForMeasure = null;
+        }
+      }
+      if (bodyForMeasure && bodyForMeasure.view === 'body' && compactView) {
+        const compForMeasure = withPrecedenceNotice(compactView.compactReadResult(bodyForMeasure, {
+          includeHandles: true,
+          ...(defaultMaxInlineBrakeHops !== undefined ? { maxInlineBrakeHops: defaultMaxInlineBrakeHops } : {}),
+          envelope: singleDeliveredRaw?.envelope,
+        }));
+        projectedBytes = Buffer.byteLength(JSON.stringify(compForMeasure) + '\n', 'utf8');
+        basis = 'compact_projected';
+      } else {
+        const fallbackObj = view === 'body' && selProjected?.view === 'body' ? withPrecedenceNotice(selProjected) : selProjected;
+        projectedBytes = Buffer.byteLength(JSON.stringify(fallbackObj) + '\n', 'utf8');
+        basis = 'projected_json';
+      }
+    }
+    if (projectedBytes > maxAllBytes) {
+      await emitResult({
+        status: 'rejected',
+        code: 'KDNA_READ_ALL_TOO_LARGE',
+        projected_bytes: projectedBytes,
+        max_all_bytes: maxAllBytes,
+        basis,
+        judgment_count: allJudgmentIds.length,
+        asset: retainedView?.asset ?? null,
+        message: `Projected --all output is ${projectedBytes} bytes (${allJudgmentIds.length} judgments), exceeding the single-step --all ceiling of ${maxAllBytes} bytes. Use two-step \`kdna read <file> --mode catalog\` then \`kdna read <file> --mode exact_selection --judgment-id <id1,id2>\`, or pass \`--max-all-bytes ${projectedBytes}\` if you intentionally want a larger single-step read.`,
+        next: `Run \`kdna read <file> --mode catalog\` to inspect judgment IDs, then read only the judgments relevant to your task with \`--mode exact_selection --judgment-id <id1,id2>\` (or pass \`--max-all-bytes ${projectedBytes}\` to override).`,
+        action_authorized: false,
+      }, renderReadHuman);
+      return 1;
+    }
+    projectedBudgetExceeded = false;
+    await present(selProjected, singleDeliveredRaw, retainedView, {
+      ...(readBudgetOpts.presentOpts ?? {}),
+      outputBudgetLimit: readBudgetOpts.outputBudgetLimit ?? null,
+    });
+    if (!projectedBudgetExceeded) {
+      const note = budgetNote(singleDeliveredRaw);
+      if (note) process.stderr.write(note + '\n');
+    }
+    return projectedBudgetExceeded ? 1 : 0;
   }
 
   // Stateless `--section <id>` resolves `kdna.reading-sections/1` into a catalog-ordered exact_selection.

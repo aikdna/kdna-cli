@@ -52,17 +52,17 @@ const BLOCKED_METADATA_HOSTS = new Set([
   'metadata',
 ]);
 
-function checkBlockedIpv4Octets(octets) {
+function checkBlockedIpv4Octets(octets, { allowPrivateIps = false } = {}) {
   if (!Array.isArray(octets) || octets.length !== 4) return 'invalid_ipv4';
   const [a, b] = octets;
   if (a === 0) return 'blocked_unspecified_ip';
   if (a === 127) return 'blocked_loopback_ip';
-  if (a === 10) return 'blocked_private_ip';
-  if (a === 172 && b >= 16 && b <= 31) return 'blocked_private_ip';
-  if (a === 192 && b === 168) return 'blocked_private_ip';
   if (a === 169 && b === 254) return 'blocked_link_local_metadata_ip';
   if (a === 100 && b >= 64 && b <= 127) return 'blocked_cgnat_metadata_ip';
   if (a >= 224) return 'blocked_reserved_ip';
+  if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) {
+    return allowPrivateIps ? null : 'blocked_private_ip';
+  }
   return null;
 }
 
@@ -113,14 +113,19 @@ function parseIpv6Groups(rawHost) {
   return groups;
 }
 
-function checkBlockedIpv6(rawHost) {
+function checkBlockedIpv6(rawHost, { allowPrivateIps = false } = {}) {
   const groups = parseIpv6Groups(rawHost);
   if (!groups) return 'invalid_ipv6';
   const allZero = groups.every(g => g === 0);
   if (allZero) return 'blocked_unspecified_ipv6';
   const isLoopback = groups.slice(0, 7).every(g => g === 0) && groups[7] === 1;
   if (isLoopback) return 'blocked_loopback_ipv6';
-  if ((groups[0] & 0xfe00) === 0xfc00) return 'blocked_private_ipv6';
+  // Permanently block AWS EC2 IPv6 IMDS/instance metadata range (fd00:ec2::254 etc.)
+  // even when --allow-private-index permits enterprise ULA fc00::/7.
+  if (groups[0] === 0xfd00 && groups[1] === 0x0ec2) return 'blocked_cloud_metadata_ipv6';
+  if ((groups[0] & 0xfe00) === 0xfc00) {
+    return allowPrivateIps ? null : 'blocked_private_ipv6';
+  }
   if ((groups[0] & 0xffc0) === 0xfe80) return 'blocked_link_local_ipv6';
   if ((groups[0] & 0xff00) === 0xff00) return 'blocked_multicast_ipv6';
   const isIpv4Mapped = groups.slice(0, 5).every(g => g === 0) && groups[5] === 0xffff;
@@ -129,12 +134,12 @@ function checkBlockedIpv6(rawHost) {
   const isNat64 = groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every(g => g === 0);
   if (isIpv4Mapped || isIpv4Compat || isSiit || isNat64) {
     const octets = [groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff];
-    const v4Reason = checkBlockedIpv4Octets(octets);
+    const v4Reason = checkBlockedIpv4Octets(octets, { allowPrivateIps: false });
     if (v4Reason) return v4Reason;
   }
   if (groups[0] === 0x2002) {
     const octets = [groups[1] >> 8, groups[1] & 0xff, groups[2] >> 8, groups[2] & 0xff];
-    const v4Reason = checkBlockedIpv4Octets(octets);
+    const v4Reason = checkBlockedIpv4Octets(octets, { allowPrivateIps: false });
     if (v4Reason) return v4Reason;
   }
   return null;
@@ -153,7 +158,32 @@ function stripHostnameBrackets(rawHostname) {
   return stripped.startsWith('[') && stripped.endsWith(']') ? stripped.slice(1, -1) : stripped;
 }
 
-function classifyRemoteHost(rawHostname) {
+function hasObfuscatedRawIpv4Host(rawUrl) {
+  const schemeEnd = rawUrl.indexOf('://');
+  if (schemeEnd === -1) return false;
+  const authStart = schemeEnd + 3;
+  let authEnd = rawUrl.length;
+  for (let i = authStart; i < rawUrl.length; i += 1) {
+    const ch = rawUrl[i];
+    if (ch === '/' || ch === '?' || ch === '#') { authEnd = i; break; }
+  }
+  let auth = rawUrl.slice(authStart, authEnd);
+  const atIdx = auth.lastIndexOf('@');
+  if (atIdx !== -1) auth = auth.slice(atIdx + 1);
+  if (!auth || auth.startsWith('[')) return false;
+  const colonIdx = auth.indexOf(':');
+  const rawHost = trimTrailingDots((colonIdx !== -1 ? auth.slice(0, colonIdx) : auth).trim().toLowerCase());
+  if (!rawHost) return false;
+  if (/^(?:0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(rawHost)) return true;
+  const parts = rawHost.split('.');
+  if (parts.length >= 2 && parts.length <= 4 && parts.every(p => /^(?:0x[0-9a-f]+|\d+)$/i.test(p))) {
+    if (parts.length !== 4) return true;
+    if (parts.some(p => /^0x/i.test(p) || (p.length > 1 && p.startsWith('0')))) return true;
+  }
+  return false;
+}
+
+function classifyRemoteHost(rawHostname, { allowPrivateIps = false } = {}) {
   if (typeof rawHostname !== 'string' || rawHostname.length === 0) {
     return { blocked: true, reason: 'invalid_hostname' };
   }
@@ -169,23 +199,23 @@ function classifyRemoteHost(rawHostname) {
     return { blocked: true, reason: 'blocked_local_or_metadata_host' };
   }
   if (stripped.startsWith('[') || unbracketed.includes(':')) {
-    const v6Reason = checkBlockedIpv6(unbracketed);
+    const v6Reason = checkBlockedIpv6(unbracketed, { allowPrivateIps });
     if (v6Reason) return { blocked: true, reason: v6Reason };
-    return { blocked: false, host: unbracketed };
-  }
-  const octets = parseIpv4Octets(unbracketed);
-  if (octets) {
-    const v4Reason = checkBlockedIpv4Octets(octets);
-    if (v4Reason) return { blocked: true, reason: v4Reason };
     return { blocked: false, host: unbracketed };
   }
   if (/^(?:0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(unbracketed)) {
     return { blocked: true, reason: 'blocked_obfuscated_ip' };
   }
+  const octets = parseIpv4Octets(unbracketed);
+  if (octets) {
+    const v4Reason = checkBlockedIpv4Octets(octets, { allowPrivateIps });
+    if (v4Reason) return { blocked: true, reason: v4Reason };
+    return { blocked: false, host: unbracketed };
+  }
   return { blocked: false, host: unbracketed };
 }
 
-function classifyResolvedIpAddress(rawAddress) {
+function classifyResolvedIpAddress(rawAddress, { allowPrivateIps = false } = {}) {
   if (typeof rawAddress !== 'string' || rawAddress.trim() === '') {
     return { blocked: true, reason: 'invalid_resolved_ip' };
   }
@@ -196,13 +226,13 @@ function classifyResolvedIpAddress(rawAddress) {
   const family = net.isIP(cleaned);
   if (family === 4) {
     const octets = cleaned.split('.').map(n => Number.parseInt(n, 10));
-    const reason = checkBlockedIpv4Octets(octets);
+    const reason = checkBlockedIpv4Octets(octets, { allowPrivateIps });
     return reason
       ? { blocked: true, reason, family: 4, address: cleaned }
       : { blocked: false, family: 4, address: cleaned };
   }
   if (family === 6) {
-    const reason = checkBlockedIpv6(cleaned);
+    const reason = checkBlockedIpv6(cleaned, { allowPrivateIps });
     return reason
       ? { blocked: true, reason, family: 6, address: cleaned }
       : { blocked: false, family: 6, address: cleaned };
@@ -220,12 +250,12 @@ function isLoopbackResolvedIp(addrCheck) {
 
 const defaultDnsLookup = (hostname, opts) => dns.promises.lookup(hostname, opts);
 
-async function resolveAndValidateRemoteAddresses(urlString, dnsLookupImpl) {
+async function resolveAndValidateRemoteAddresses(urlString, dnsLookupImpl, { allowPrivateIps = false } = {}) {
   const parsed = new URL(urlString);
   const unbracketed = stripHostnameBrackets(parsed.hostname);
   const literalFamily = net.isIP(unbracketed);
   if (literalFamily !== 0) {
-    const ipCheck = classifyResolvedIpAddress(unbracketed);
+    const ipCheck = classifyResolvedIpAddress(unbracketed, { allowPrivateIps: parsed.protocol === 'https:' && allowPrivateIps });
     if (parsed.protocol === 'http:') {
       if (!isLoopbackResolvedIp(ipCheck)) {
         throw Object.assign(new Error(`Refused non-loopback HTTP address "${unbracketed}" (${ipCheck.reason}).`), {
@@ -275,7 +305,7 @@ async function resolveAndValidateRemoteAddresses(urlString, dnsLookupImpl) {
   const validated = [];
   for (const record of records) {
     const rawAddr = record && typeof record === 'object' ? record.address : record;
-    const addrCheck = classifyResolvedIpAddress(rawAddr);
+    const addrCheck = classifyResolvedIpAddress(rawAddr, { allowPrivateIps: parsed.protocol === 'https:' && allowPrivateIps });
     if (parsed.protocol === 'http:') {
       if (!isLoopbackResolvedIp(addrCheck)) {
         throw Object.assign(
@@ -430,6 +460,7 @@ function validatePullTransportUrl(rawLocation, {
   allowLocalTestSources = false,
   allowLocalFiles = allowLocalTestSources,
   enforceDefaultHostAllowlist = !allowLocalTestSources,
+  allowPrivateIps = false,
   baseLocalDir = null,
 } = {}) {
   if (typeof rawLocation !== 'string' || !isValidPathString(rawLocation) || rawLocation.length > MAX_URL_LENGTH) {
@@ -471,7 +502,17 @@ function validatePullTransportUrl(rawLocation, {
     if (parsed.username || parsed.password) {
       return { ok: false, code: 'KDNA_PULL_INSECURE_TRANSPORT', url: parsed.origin + parsed.pathname, reason: 'credentials_in_url_forbidden' };
     }
-    const hostCheck = classifyRemoteHost(parsed.hostname);
+    if (hasObfuscatedRawIpv4Host(trimmed)) {
+      return {
+        ok: false,
+        code: 'KDNA_PULL_INSECURE_TRANSPORT',
+        url: parsed.origin + parsed.pathname,
+        reason: 'blocked_obfuscated_ip',
+        message: `Refused obfuscated IPv4 HTTPS host "${parsed.hostname}" (blocked_obfuscated_ip).`,
+      };
+    }
+    const effectiveAllowPrivateIps = Boolean(allowPrivateIps && !enforceDefaultHostAllowlist);
+    const hostCheck = classifyRemoteHost(parsed.hostname, { allowPrivateIps: effectiveAllowPrivateIps });
     if (hostCheck.blocked) {
       return {
         ok: false,
@@ -565,7 +606,8 @@ async function fetchUrlResponseWithRedirects(
         detail: check,
       });
     }
-    const resolvedAddresses = await resolveAndValidateRemoteAddresses(check.url, effectiveDnsLookup);
+    const allowPrivateIps = Boolean(transportOpts?.allowPrivateIps && !transportOpts?.enforceDefaultHostAllowlist);
+    const resolvedAddresses = await resolveAndValidateRemoteAddresses(check.url, effectiveDnsLookup, { allowPrivateIps });
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     const requestHeaders = {
@@ -1088,6 +1130,7 @@ async function admitDownloadedContainer(tempFilePath, bytes, assertActive) {
 async function pullAsset({
   targetSpec,
   indexUrl = undefined,
+  allowPrivateIndex = false,
   version = undefined,
   lang = undefined,
   outOption = undefined,
@@ -1106,13 +1149,22 @@ async function pullAsset({
       message: 'Specify `<owner>/<slug>` or `<slug>` using ASCII letters, digits, `.`, `_`, or `-`.',
     });
   }
+  if (allowPrivateIndex && indexUrl === undefined) {
+    return rejectPull('KDNA_ARGUMENT_INVALID', {
+      flag: '--allow-private-index',
+      reason: 'allow_private_index_requires_index_url',
+      message: '--allow-private-index is only valid when an explicit --index-url is provided.',
+    });
+  }
 
   const allowLocalTestSources = indexUrl !== undefined;
   const enforceDefaultHostAllowlist = indexUrl === undefined;
+  const allowPrivateIps = Boolean(allowPrivateIndex && indexUrl !== undefined);
   const effectiveIndexUrl = indexUrl !== undefined ? indexUrl : DEFAULT_INDEX_URL;
   const indexTransport = validatePullTransportUrl(effectiveIndexUrl, {
     allowLocalTestSources,
     enforceDefaultHostAllowlist,
+    allowPrivateIps,
   });
   if (!indexTransport.ok) {
     return rejectPull(indexTransport.code, {
@@ -1152,7 +1204,7 @@ async function pullAsset({
     try {
       const { response } = await fetchUrlResponseWithRedirects(
         indexTransport.url,
-        { allowLocalTestSources: allowLocalTestSources && !isRemoteHttpsIndex, enforceDefaultHostAllowlist },
+        { allowLocalTestSources: allowLocalTestSources && !isRemoteHttpsIndex, enforceDefaultHostAllowlist, allowPrivateIps },
         fetchImpl,
         assertActive,
         { dnsLookupImpl, httpsRequestImpl },
@@ -1192,6 +1244,7 @@ async function pullAsset({
     allowLocalTestSources: allowLocalTestSources && !isRemoteHttpsIndex,
     allowLocalFiles: indexTransport.kind === 'file',
     enforceDefaultHostAllowlist,
+    allowPrivateIps,
     baseLocalDir,
   };
 

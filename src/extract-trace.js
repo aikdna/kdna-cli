@@ -449,6 +449,8 @@ function makeTraceRecord({
   title,
   sourceRef,
   sourceIdentity,
+  sourceKind = '',
+  anchor = '',
   recordedAt,
   context,
   before,
@@ -466,6 +468,8 @@ function makeTraceRecord({
   statementHint = '',
 }) {
   const digest = sha256Text(digestSeed);
+  const resolvedAnchor = sanitizeLocator(anchor || locatorNote || sourceIdentity, '');
+  const resolvedSourceKind = textOf(sourceKind || traceKind);
   const rec = {
     trace_id: traceId || `trace-${digest.split(':').pop().slice(0, 12)}`,
     trace_kind: traceKind,
@@ -474,6 +478,8 @@ function makeTraceRecord({
     title,
     source_ref: sourceRef,
     source_identity: sanitizeLocator(sourceIdentity),
+    ...(resolvedSourceKind ? { source_kind: resolvedSourceKind } : {}),
+    ...(resolvedAnchor ? { anchor: resolvedAnchor } : {}),
     recorded_at: recordedAt,
     context,
     rejected_before: truncateText(before),
@@ -565,22 +571,186 @@ function parseUnifiedDiffFiles(diffText, { maxFileChars = Infinity, skipNoiseFil
   return files;
 }
 
-function splitMarkdownRuleBlocks(text) {
-  const blocks = [];
-  let current = [];
-  for (const line of String(text || '').split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed.length >= 3 && /^-+$/.test(trimmed)) {
-      const joined = current.join('\n').trim();
-      if (joined) blocks.push(joined);
-      current = [];
-    } else {
-      current.push(line);
+function isCodeFenceLine(trimmed) {
+  return trimmed.startsWith('```') || trimmed.startsWith('~~~');
+}
+
+function parseLeadingYamlFrontmatter(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  if (lines.length < 3 || lines[0].trim() !== '---') {
+    return { meta: null, body: String(text || ''), bodyStartLine: 1 };
+  }
+  let closeIdx = -1;
+  const maxScan = Math.min(lines.length, 60);
+  for (let i = 1; i < maxScan; i += 1) {
+    const t = lines[i].trim();
+    if (t === '---' || t === '...') {
+      closeIdx = i;
+      break;
     }
   }
-  const tail = current.join('\n').trim();
-  if (tail) blocks.push(tail);
-  return blocks;
+  if (closeIdx === -1) {
+    return { meta: null, body: String(text || ''), bodyStartLine: 1 };
+  }
+  const meta = Object.create(null);
+  let kvCount = 0;
+  for (let i = 1; i < closeIdx; i += 1) {
+    const ln = lines[i];
+    const trimmed = ln.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const colon = ln.indexOf(':');
+    if (colon <= 0) {
+      // Allow YAML list items under a key without failing frontmatter detection
+      if (trimmed.startsWith('- ')) continue;
+      return { meta: null, body: String(text || ''), bodyStartLine: 1 };
+    }
+    const key = ln.slice(0, colon).trim().toLowerCase();
+    if (!/^[a-z0-9_-]{1,40}$/.test(key)) {
+      return { meta: null, body: String(text || ''), bodyStartLine: 1 };
+    }
+    let val = ln.slice(colon + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    meta[key] = val;
+    kvCount += 1;
+  }
+  if (kvCount === 0) {
+    return { meta: null, body: String(text || ''), bodyStartLine: 1 };
+  }
+  return {
+    meta,
+    body: lines.slice(closeIdx + 1).join('\n'),
+    bodyStartLine: closeIdx + 2,
+  };
+}
+
+function parseAtxHeading(trimmed) {
+  if (!trimmed.startsWith('#')) return null;
+  let level = 0;
+  while (level < trimmed.length && trimmed.charCodeAt(level) === 35 /* '#' */ && level <= 6) {
+    level += 1;
+  }
+  if (level < 1 || level > 6 || level >= trimmed.length || trimmed[level] !== ' ') return null;
+  let title = trimmed.slice(level + 1).trim();
+  while (title.endsWith('#')) title = title.slice(0, -1).trimEnd();
+  if (!title) return null;
+  return { level, title };
+}
+
+function splitMarkdownSections(text) {
+  const { meta, body, bodyStartLine } = parseLeadingYamlFrontmatter(text);
+  const lines = String(body || '').split(/\r?\n/);
+
+  // First split by horizontal rules `---` outside code fences (preserves existing redline format).
+  const ruleChunks = [];
+  let curLines = [];
+  let curStart = bodyStartLine;
+  let inFence = false;
+  let fenceChar = '';
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (isCodeFenceLine(trimmed)) {
+      const ch = trimmed[0];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = ch;
+      } else if (ch === fenceChar) {
+        inFence = false;
+        fenceChar = '';
+      }
+      curLines.push(line);
+      continue;
+    }
+    if (!inFence && trimmed.length >= 3 && /^-+$/.test(trimmed)) {
+      const joined = curLines.join('\n').trim();
+      if (joined) ruleChunks.push({ text: joined, startLine: curStart });
+      curLines = [];
+      curStart = bodyStartLine + i + 1;
+    } else {
+      if (curLines.length === 0) curStart = bodyStartLine + i;
+      curLines.push(line);
+    }
+  }
+  const tailJoined = curLines.join('\n').trim();
+  if (tailJoined) ruleChunks.push({ text: tailJoined, startLine: curStart });
+
+  // Within each chunk, split cleanly on Markdown headings (# / ## / ### / ####) outside code fences
+  // so multi-section documents without `---` dividers never drop sections silently.
+  const sections = [];
+  for (const chunk of ruleChunks) {
+    const chunkLines = chunk.text.split(/\r?\n/);
+    const headingStack = [];
+    let activeHeading = null;
+    let activePath = '';
+    let activeStart = chunk.startLine;
+    let bodyBuf = [];
+    let chunkFence = false;
+    let chunkFenceChar = '';
+    let sawHeading = false;
+
+    const flushSection = () => {
+      const sectionBody = bodyBuf.join('\n').trim();
+      if (!sectionBody) return;
+      sections.push({
+        heading: activeHeading,
+        headingPath: activePath || activeHeading || '',
+        startLine: activeStart,
+        body: sectionBody,
+        raw: activeHeading ? `${activeHeading}\n${sectionBody}` : sectionBody,
+      });
+    };
+
+    for (let i = 0; i < chunkLines.length; i += 1) {
+      const line = chunkLines[i];
+      const trimmed = line.trim();
+      if (isCodeFenceLine(trimmed)) {
+        const ch = trimmed[0];
+        if (!chunkFence) {
+          chunkFence = true;
+          chunkFenceChar = ch;
+        } else if (ch === chunkFenceChar) {
+          chunkFence = false;
+          chunkFenceChar = '';
+        }
+        bodyBuf.push(line);
+        continue;
+      }
+      const h = !chunkFence ? parseAtxHeading(trimmed) : null;
+      if (h && h.level <= 4) {
+        flushSection();
+        sawHeading = true;
+        while (headingStack.length > 0 && headingStack[headingStack.length - 1].level >= h.level) {
+          headingStack.pop();
+        }
+        headingStack.push(h);
+        activeHeading = h.title;
+        activePath = headingStack.map(item => item.title).join(' > ');
+        activeStart = chunk.startLine + i;
+        bodyBuf = [];
+      } else {
+        if (bodyBuf.length === 0 && !activeHeading) activeStart = chunk.startLine + i;
+        bodyBuf.push(line);
+      }
+    }
+    flushSection();
+    if (!sawHeading && sections.length === 0 && chunk.text.trim()) {
+      sections.push({
+        heading: null,
+        headingPath: '',
+        startLine: chunk.startLine,
+        body: chunk.text.trim(),
+        raw: chunk.text.trim(),
+      });
+    }
+  }
+
+  return { meta, sections };
+}
+
+function splitMarkdownRuleBlocks(text) {
+  return splitMarkdownSections(text).sections.map(s => s.raw);
 }
 
 function extractSuggestionBlock(body) {
@@ -1066,8 +1236,9 @@ function parsePrReviewComments(comments, { defaultRecordedAt = null } = {}) {
   return { ok: true, traces, open_questions: openQuestions, rejected_non_text: rejected };
 }
 
-function parseDocumentRedlines(redlines, { defaultRecordedAt = null } = {}) {
+function parseDocumentRedlines(redlines, { defaultRecordedAt = null, sourceHint = '' } = {}) {
   const fallbackTs = nowUtcIso(defaultRecordedAt);
+  const fileBase = sourceHint ? path.basename(sanitizeLocator(sourceHint, 'input.md')) : '';
   let entries = [];
   if (typeof redlines === 'string') {
     if (redlines.includes('diff --git ') || (redlines.includes('--- ') && redlines.includes('+++ '))) {
@@ -1079,17 +1250,29 @@ function parseDocumentRedlines(redlines, { defaultRecordedAt = null } = {}) {
         reason: `Document redline in ${pf.path}`,
       }));
     } else {
-      entries = splitMarkdownRuleBlocks(redlines)
-        .map((blk, idx) => {
-          const ex = extractBeforeAfterFromText(blk);
-          return {
-            id: `redline-${idx + 1}`,
-            rejected_before: ex.before,
-            accepted_after: ex.after,
-            reason: ex.rationale,
-            raw_text: blk,
-          };
-        });
+      const { meta, sections } = splitMarkdownSections(redlines);
+      const fmDate = meta?.date || meta?.created_at || meta?.updated_at || null;
+      entries = sections.map((sec, idx) => {
+        const ex = extractBeforeAfterFromText(sec.body);
+        const hasHeading = Boolean(sec.heading);
+        const docLocator = fileBase || `docs/redline-${idx + 1}.md`;
+        return {
+          id: hasHeading ? `md-${slugifyId(sec.heading, `sec-${idx + 1}`)}-${idx + 1}` : `redline-${idx + 1}`,
+          path: docLocator,
+          ...(hasHeading ? {
+            title: sec.heading,
+            context: `Markdown section "${sec.headingPath || sec.heading}" (${docLocator}#L${sec.startLine})`,
+            trace_kind: 'markdown_section',
+            source_kind: 'markdown_section',
+            anchor: `md:${docLocator}#${slugifyId(sec.heading, `sec-${idx + 1}`)}-L${sec.startLine}`,
+          } : {}),
+          ...(fmDate ? { recorded_at: fmDate } : {}),
+          rejected_before: ex.before,
+          accepted_after: ex.after,
+          reason: ex.rationale || (hasHeading ? sec.body : ''),
+          raw_text: sec.body,
+        };
+      });
     }
   } else if (Array.isArray(redlines)) {
     entries = redlines.filter(isObj);
@@ -1113,9 +1296,12 @@ function parseDocumentRedlines(redlines, { defaultRecordedAt = null } = {}) {
       return;
     }
     if (!rawText) return;
+    const traceKind = textOf(entry.trace_kind) || 'doc_redline';
+    const sourceKind = textOf(entry.source_kind) || traceKind;
+    const anchor = textOf(entry.anchor) || `redline:${rid}:${relPath}`;
     traces.push(makeTraceRecord({
-      digestSeed: `redline:${rid}:${relPath}:${before}\n---\n${after}\n---\n${rationale}`,
-      traceKind: 'doc_redline',
+      digestSeed: `${traceKind}:${rid}:${relPath}:${before}\n---\n${after}\n---\n${rationale}`,
+      traceKind,
       origin: 'curated',
       authorityRank: assignAuthorityRank({
         origin: 'curated',
@@ -1123,8 +1309,14 @@ function parseDocumentRedlines(redlines, { defaultRecordedAt = null } = {}) {
         explicitRank: entry.authority_rank || AUTHORITY_RANK_AUTHOR,
       }),
       title: textOf(entry.title) || `Document Redline · ${relPath}`,
-      sourceRef: `src:redline-${slugifyId(rid, `redline-${idx}`)}`,
-      sourceIdentity: `redline:${rid}:${relPath}`,
+      sourceRef: traceKind === 'markdown_section'
+        ? `src:md-${slugifyId(rid, `sec-${idx}`)}`
+        : `src:redline-${slugifyId(rid, `redline-${idx}`)}`,
+      sourceIdentity: traceKind === 'markdown_section'
+        ? `markdown:${relPath}:${rid}`
+        : `redline:${rid}:${relPath}`,
+      sourceKind,
+      anchor,
       recordedAt: coerceUtcIso(entry.recorded_at, fallbackTs),
       context: textOf(entry.context) || `Editorial redline in ${relPath}`,
       before,
@@ -1132,7 +1324,7 @@ function parseDocumentRedlines(redlines, { defaultRecordedAt = null } = {}) {
       rationale,
       rawText,
       mediaType,
-      locatorNote: `redline:${rid} ${relPath}`,
+      locatorNote: anchor,
       boundariesHint: textOf(entry.boundaries),
       misuseHint: entry.misuse,
       premiseHint: entry.premise,
@@ -1313,7 +1505,7 @@ function ingestExtraTraces(extraTraces, { defaultRecordedAt = null } = {}) {
       return;
     }
     if (!combined) return;
-    traces.push(makeTraceRecord({
+    const rec = makeTraceRecord({
       digestSeed: `extra:${idx}:${body}:${before}:${after}`,
       traceId: textOf(rawT.trace_id),
       traceKind: textOf(rawT.trace_kind || rawT.source_type || rawT.kind) || 'extra_trace',
@@ -1326,6 +1518,8 @@ function ingestExtraTraces(extraTraces, { defaultRecordedAt = null } = {}) {
       title: textOf(rawT.title) || `Trace ${idx}`,
       sourceRef: textOf(rawT.source_ref) || `src:trace-${idx}`,
       sourceIdentity: textOf(rawT.source_identity) || `trace:${idx}`,
+      sourceKind: textOf(rawT.source_kind),
+      anchor: textOf(rawT.anchor || rawT.artifact_anchor?.locator_note),
       recordedAt: coerceUtcIso(rawT.recorded_at, fallbackTs),
       context: textOf(rawT.context) || textOf(rawT.title) || `Trace ${idx}`,
       before,
@@ -1333,14 +1527,16 @@ function ingestExtraTraces(extraTraces, { defaultRecordedAt = null } = {}) {
       rationale: textOf(rawT.rationale || rawT.why || rawT.reason || rawT.contrast_note) || body,
       rawText: body,
       mediaType: mt,
-      locatorNote: textOf(rawT.artifact_anchor?.locator_note) || `trace:${idx}`,
+      locatorNote: textOf(rawT.artifact_anchor?.locator_note || rawT.anchor) || `trace:${idx}`,
       artifactAnchor: rawT.artifact_anchor,
       boundariesHint: textOf(rawT.boundaries || rawT.boundaries_hint),
       misuseHint: rawT.misuse || rawT.misuse_hint,
       premiseHint: rawT.premise || rawT.premise_hint,
       focusHint: textOf(rawT.focus_hint),
       statementHint: textOf(rawT.statement_hint || rawT.rule || rawT.statement),
-    }));
+    });
+    if (rawT.open_question_only === true) rec.open_question_only = true;
+    traces.push(rec);
   });
 
   return { ok: true, traces, open_questions: openQuestions, premises, rejected_non_text: rejected };
@@ -1571,7 +1767,7 @@ function extractNegativeGuardrailsFromTrace(trace, lang) {
     );
   }
 
-  const titleHead = textOf(trace.title).replace(/^(?:Git Diff|PR Review|Document Redline|Postmortem|Live Correction|ADR)\s*[·:-]\s*/i, '');
+  const titleHead = textOf(trace.title).replace(/^(?:Git Diff|PR Review|Document Redline|Postmortem|Live Correction|ADR|ChatGPT|Claude|Session|Chat Memo|Markdown)\s*[·:-]\s*/i, '');
   let focus = textOf(trace.focus_hint);
   if (!focus) {
     if (zh) {
@@ -2092,11 +2288,20 @@ function crystallizeTracesToDraft(options = {}) {
   for (const tr of traces) {
     const sref = textOf(tr.source_ref);
     if (sref && !sourcesMap.has(sref)) {
-      sourcesMap.set(sref, {
+      const srcEntry = {
         id: sref,
         identity: sanitizeLocator(textOf(tr.source_identity) || sref),
         title: truncateText(textOf(tr.title) || sref, 120),
-      });
+      };
+      const sk = textOf(tr.source_kind || tr.trace_kind);
+      if (sk && isCoreIdentifier(sk) && !/^TODO\b/.test(sk)) {
+        srcEntry.source_kind = sk;
+      }
+      const rawAnchor = sanitizeLocator(textOf(tr.anchor || tr.artifact_anchor?.locator_note), '');
+      if (rawAnchor && !/^TODO\b/.test(rawAnchor)) {
+        srcEntry.anchor = truncateText(rawAnchor, 240);
+      }
+      sourcesMap.set(sref, srcEntry);
     }
     if (tr.open_question_only === true) continue;
     const neg = extractNegativeGuardrailsFromTrace(tr, langTag);
@@ -2729,7 +2934,629 @@ function renderExtractTraceHuman(packet) {
   return lines.join('\n') + '\n';
 }
 
-// ---- Input Payload Loader (JSON request / JSON array / Plain-text / Diff) ----------
+// ---- Raw-Ore Conversation & Session Adapters (Pure JS, Zero AI Prose) --------------
+
+const CHAT_USER_ROLES = new Set([
+  'user', 'human', 'me', 'you', 'prompt', '我', '用户', '提问',
+]);
+const CHAT_NON_USER_ROLES = new Set([
+  'assistant', 'model', 'ai', 'bot', 'system', 'developer', 'tool', 'function',
+  'claude', 'chatgpt', 'gpt', 'gemini', 'deepseek', 'kimi', 'doubao', 'yuanbao',
+  'qwen', 'perplexity', 'grok', 'copilot', 'response', '助手', '模型', '回答', 'ai回复', 'ai 回复',
+]);
+const TRIVIAL_CHAT_TURNS = new Set([
+  'ok', 'okay', 'yes', 'no', 'thanks', 'thank you', 'thx', 'sure', 'continue', 'go on', 'got it', 'lgtm',
+  '好的', '好', '谢谢', '继续', '嗯', '是的', '明白', '收到',
+]);
+const USER_CORRECTION_PREFIX_RE = /^(?:no[,.\s!]|don['’]?t\b|do not\b|stop\b|never\b|wrong[,.\s!]|instead[,.\s]|actually[,.\s]|不对|不要|别|禁止|严禁|不行|改一下)/iu;
+const SESSION_BOILERPLATE_PREFIXES = [
+  '<environment_context>',
+  '<instructions>',
+  '<command-name>',
+  '<local-command-stdout>',
+  '<local-command-caveat>',
+  '<system-reminder>',
+  '# agents.md instructions',
+];
+const CHAT_MEMO_PLATFORM_HINTS = new Set([
+  'chat memo', 'chat-memo', 'chatmemo', 'chatgpt', 'openai', 'claude', 'anthropic',
+  'gemini', 'deepseek', 'kimi', 'doubao', 'yuanbao', 'qwen', 'perplexity', 'grok', 'poe',
+]);
+
+function coerceTraceTimestamp(value, fallbackTs) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    const ms = value < 1e12 ? Math.round(value * 1000) : Math.round(value);
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  return coerceUtcIso(value, fallbackTs);
+}
+
+function normalizeChatRole(raw) {
+  let clean = textOf(raw).toLowerCase();
+  if (!clean) return 'unknown';
+  // Strip leading emoji/punctuation/bullets linearly (zero regex backtracking)
+  let start = 0;
+  while (start < clean.length) {
+    const code = clean.charCodeAt(start);
+    const isAsciiAlphaNum = (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+    const isCjk = code >= 0x4e00 && code <= 0x9fff;
+    if (isAsciiAlphaNum || isCjk) break;
+    start += 1;
+  }
+  clean = clean.slice(start).trim();
+  // Strip optional parenthesized timestamp or trailing colon, e.g. "user (2026-12-10):"
+  const parenIdx = clean.indexOf('(');
+  if (parenIdx > 0) clean = clean.slice(0, parenIdx).trim();
+  const cjkParenIdx = clean.indexOf('（');
+  if (cjkParenIdx > 0) clean = clean.slice(0, cjkParenIdx).trim();
+  while (clean.endsWith(':') || clean.endsWith('：') || clean.endsWith('*')) {
+    clean = clean.slice(0, -1).trim();
+  }
+  if (CHAT_USER_ROLES.has(clean)) return 'user';
+  if (CHAT_NON_USER_ROLES.has(clean)) return 'non_user';
+  // Handle prefix forms like "assistant · claude" or "chatgpt 4o"
+  const firstToken = clean.split(/[\s·|/\-—]+/)[0] || '';
+  if (CHAT_USER_ROLES.has(firstToken) && clean.length <= 24) return 'user';
+  if (CHAT_NON_USER_ROLES.has(firstToken) && clean.length <= 36) return 'non_user';
+  return 'unknown';
+}
+
+function extractTextFromMessageContent(content, { allowToolResult = false } = {}) {
+  if (typeof content === 'string') return content.trim();
+  if (Array.isArray(content)) {
+    const parts = [];
+    for (const part of content) {
+      if (typeof part === 'string') {
+        if (part.trim()) parts.push(part.trim());
+      } else if (isObj(part)) {
+        const pType = textOf(part.type).toLowerCase();
+        if (!allowToolResult && (pType === 'tool_result' || pType === 'tool_use' || pType === 'function_call' || pType === 'function_call_output' || pType === 'image' || pType === 'image_url' || pType === 'reasoning')) {
+          continue;
+        }
+        if (pType === '' || pType === 'text' || pType === 'input_text' || pType === 'output_text') {
+          const t = textOf(part.text ?? part.value ?? part.content);
+          if (t) parts.push(t);
+        }
+      }
+    }
+    return parts.join('\n').trim();
+  }
+  if (isObj(content)) {
+    if (Array.isArray(content.parts)) {
+      const parts = content.parts.filter(p => typeof p === 'string' && p.trim()).map(p => p.trim());
+      if (parts.length) return parts.join('\n').trim();
+    }
+    const direct = textOf(content.text ?? content.value);
+    if (direct) return direct;
+  }
+  return '';
+}
+
+function isSessionBoilerplate(text) {
+  const low = String(text || '').trim().toLowerCase();
+  if (!low) return true;
+  return SESSION_BOILERPLATE_PREFIXES.some(prefix => low.startsWith(prefix));
+}
+
+function stripTrailingTurnPunctuation(text) {
+  const s = String(text || '').trim().toLowerCase();
+  let end = s.length;
+  while (end > 0 && '.!?。！？'.includes(s[end - 1])) {
+    end -= 1;
+  }
+  return s.slice(0, end);
+}
+
+function filterTrivialUserTurns(turns) {
+  const nonEmpty = turns.filter(t => meaningfulCharCount(t.text) >= 2);
+  if (nonEmpty.length <= 1) return nonEmpty;
+  const substantive = nonEmpty.filter(t => !TRIVIAL_CHAT_TURNS.has(stripTrailingTurnPunctuation(t.text)));
+  return substantive.length > 0 ? substantive : nonEmpty;
+}
+
+function buildUserTurnTraces(rawTurns, {
+  traceKind,
+  sourceKind,
+  sourcePrefix,
+  sourceHint = 'input',
+  defaultRecordedAt = null,
+}) {
+  const fallbackTs = nowUtcIso(defaultRecordedAt);
+  const traces = [];
+  const openQuestions = [];
+  const rejected = [];
+  const turns = filterTrivialUserTurns(rawTurns);
+
+  turns.forEach((turn, idx0) => {
+    const idx = idx0 + 1;
+    const text = textOf(turn.text);
+    const locator = sanitizeLocator(turn.anchor || `${sourcePrefix}:${idx}`);
+    const err = checkPureTextPayload({ text, mediaType: 'text/plain', pathHint: sourceHint });
+    if (err) {
+      rejected.push({ code: CODE_NON_TEXT_REJECTED, locator, reason: err });
+      return;
+    }
+    if (!text) return;
+
+    const ex = extractBeforeAfterFromText(text);
+    const recordedAt = coerceTraceTimestamp(turn.recordedAt, fallbackTs);
+    const convLabel = truncateText(textOf(turn.conversationTitle) || textOf(turn.conversationId) || path.basename(sanitizeLocator(sourceHint)), 72);
+    const isCorrection = USER_CORRECTION_PREFIX_RE.test(text);
+    const origin = isCorrection ? 'correction' : 'curated';
+    const authorityRank = isCorrection ? AUTHORITY_RANK_FEEDBACK : AUTHORITY_RANK_AUTHOR;
+    const srcSlug = slugifyId(`${turn.conversationId || sourcePrefix}-m${idx}`, `${sourcePrefix}-${idx}`).slice(0, 56);
+    const sourceRef = `src:${sourcePrefix}-${srcSlug}`;
+    const anchor = sanitizeLocator(turn.anchor || `${sourcePrefix}:${srcSlug}`);
+    const sourceIdentity = sanitizeLocator(turn.sourceIdentity || `${sourcePrefix}:${turn.conversationId || convLabel}`);
+
+    const hasGuardrailCue = NEGATIVE_GUARDRAIL_CUE_RE.test(text) || EXPLICIT_BRAKE_SIGNAL_RE.test(text);
+    const isOq = !ex.before && !ex.after && !hasGuardrailCue && (OPEN_QUESTION_CUE_RE.test(text) || DECLINED_CUE_RE.test(text));
+    if (isOq) {
+      const oq = buildOpenQuestionNote({
+        rawId: `oq:${sourcePrefix}-${srcSlug}`,
+        question: firstQuestionOrLine(text, `Unresolved question in ${convLabel}`),
+        state: DECLINED_CUE_RE.test(text) ? 'declined' : 'open',
+        recordedAt,
+        scopeNote: `User-authored turn in ${convLabel} (${anchor})`,
+        sourceRefs: [sourceRef],
+        contextNote: text.slice(0, 320),
+      });
+      if (oq) openQuestions.push(oq);
+    }
+
+    const firstLine = text.split(/\r?\n/).map(s => s.trim()).find(Boolean) || convLabel;
+    const turnTitle = turn.title
+      ? truncateText(turn.title, 100)
+      : (turns.length === 1 && turn.conversationTitle
+        ? truncateText(turn.conversationTitle, 100)
+        : truncateText(firstLine, 80));
+    const rec = makeTraceRecord({
+      digestSeed: `${traceKind}:${anchor}:${text}`,
+      traceKind,
+      origin,
+      authorityRank,
+      title: turnTitle,
+      sourceRef,
+      sourceIdentity,
+      sourceKind,
+      anchor,
+      recordedAt,
+      context: textOf(turn.context) || `User-authored turn in "${convLabel}" (${anchor})`,
+      before: ex.before,
+      after: ex.after,
+      rationale: ex.rationale || text,
+      rawText: text,
+      mediaType: 'text/plain',
+      locatorNote: anchor,
+    });
+    if (isOq) rec.open_question_only = true;
+    traces.push(rec);
+  });
+
+  return { ok: true, traces, open_questions: openQuestions, rejected_non_text: rejected };
+}
+
+function isChatGptConversationObject(obj) {
+  if (!isObj(obj) || !isObj(obj.mapping)) return false;
+  const vals = Object.values(obj.mapping);
+  if (vals.length === 0) return true;
+  return vals.some(node => isObj(node) && (Object.hasOwn(node, 'message') || Array.isArray(node.children) || Object.hasOwn(node, 'parent')));
+}
+
+function parseChatGptExport(parsed, { sourceHint = 'conversations.json', defaultRecordedAt = null } = {}) {
+  const convs = Array.isArray(parsed) ? parsed.filter(isChatGptConversationObject) : (isChatGptConversationObject(parsed) ? [parsed] : []);
+  const rawTurns = [];
+  convs.forEach((conv, cIdx) => {
+    const convId = textOf(conv.id || conv.conversation_id) || `conv-${cIdx + 1}`;
+    const convTitle = textOf(conv.title) || `ChatGPT Conversation ${cIdx + 1}`;
+    const entries = Object.entries(conv.mapping || {});
+    const collected = [];
+    entries.forEach(([nodeKey, node], orderIdx) => {
+      if (!isObj(node) || !isObj(node.message)) return;
+      const msg = node.message;
+      if (msg.metadata?.is_visually_hidden_from_conversation === true) return;
+      const role = textOf(msg.author?.role).toLowerCase();
+      if (role !== 'user') return;
+      const text = extractTextFromMessageContent(msg.content);
+      if (!text) return;
+      const msgId = textOf(msg.id || node.id || nodeKey) || `m${orderIdx + 1}`;
+      collected.push({
+        orderIdx,
+        sortTime: typeof msg.create_time === 'number' && Number.isFinite(msg.create_time) ? msg.create_time : Number.MAX_SAFE_INTEGER,
+        conversationId: convId,
+        conversationTitle: convTitle,
+        recordedAt: msg.create_time ?? conv.create_time ?? conv.update_time ?? null,
+        sourceIdentity: `chatgpt:${convId}`,
+        anchor: `conv:${convId}#msg:${msgId}`,
+        context: `ChatGPT user turn in "${convTitle}" (conv:${convId}#msg:${msgId})`,
+        text,
+      });
+    });
+    collected.sort((a, b) => (a.sortTime !== b.sortTime ? a.sortTime - b.sortTime : a.orderIdx - b.orderIdx));
+    rawTurns.push(...collected);
+  });
+  return buildUserTurnTraces(rawTurns, {
+    traceKind: 'chatgpt_export',
+    sourceKind: 'chatgpt_export',
+    sourcePrefix: 'chatgpt',
+    sourceHint,
+    defaultRecordedAt,
+  });
+}
+
+function isClaudeConversationObject(obj) {
+  return isObj(obj) && Array.isArray(obj.chat_messages);
+}
+
+function parseClaudeExport(parsed, { sourceHint = 'conversations.json', defaultRecordedAt = null } = {}) {
+  const convs = Array.isArray(parsed) ? parsed.filter(isClaudeConversationObject) : (isClaudeConversationObject(parsed) ? [parsed] : []);
+  const rawTurns = [];
+  convs.forEach((conv, cIdx) => {
+    const convId = textOf(conv.uuid || conv.id) || `conv-${cIdx + 1}`;
+    const convTitle = textOf(conv.name || conv.title) || `Claude Conversation ${cIdx + 1}`;
+    (Array.isArray(conv.chat_messages) ? conv.chat_messages : []).forEach((msg, mIdx) => {
+      if (!isObj(msg)) return;
+      const role = normalizeChatRole(msg.sender ?? msg.role);
+      if (role !== 'user') return;
+      const text = textOf(msg.text) || extractTextFromMessageContent(msg.content);
+      if (!text) return;
+      const msgId = textOf(msg.uuid || msg.id) || `turn-${mIdx + 1}`;
+      rawTurns.push({
+        conversationId: convId,
+        conversationTitle: convTitle,
+        recordedAt: msg.created_at ?? conv.created_at ?? conv.updated_at ?? null,
+        sourceIdentity: `claude:${convId}`,
+        anchor: `conv:${convId}#msg:${msgId}`,
+        context: `Claude user turn in "${convTitle}" (conv:${convId}#msg:${msgId})`,
+        text,
+      });
+    });
+  });
+  return buildUserTurnTraces(rawTurns, {
+    traceKind: 'claude_export',
+    sourceKind: 'claude_export',
+    sourcePrefix: 'claude',
+    sourceHint,
+    defaultRecordedAt,
+  });
+}
+
+function isChatMessageObject(obj) {
+  if (!isObj(obj)) return false;
+  // Never misclassify explicit KDNA trace/PR/postmortem records as generic chat messages
+  if (obj.rationale || obj.rejected_before || obj.accepted_after || obj.pr_id || obj.diff_hunk || obj.what_went_wrong || obj.trace_id) {
+    return false;
+  }
+  const rawRole = obj.role ?? obj.sender ?? obj.author?.role ?? obj.speaker;
+  if (typeof rawRole !== 'string' || !rawRole.trim()) return false;
+  const norm = normalizeChatRole(rawRole);
+  if (norm === 'unknown') return false;
+  return obj.content !== undefined || obj.text !== undefined || obj.message !== undefined;
+}
+
+function isChatMemoConversationObject(obj) {
+  return isObj(obj) && Array.isArray(obj.messages) && obj.messages.some(isChatMessageObject);
+}
+
+function detectChatMemoJson(parsed) {
+  if (Array.isArray(parsed)) {
+    if (parsed.some(isChatMemoConversationObject)) return { kind: 'conv_array', convs: parsed.filter(isChatMemoConversationObject), meta: {} };
+    if (parsed.length > 0 && parsed.every(isChatMessageObject)) {
+      return { kind: 'msg_array', convs: [{ messages: parsed }], meta: {} };
+    }
+    return null;
+  }
+  if (!isObj(parsed)) return null;
+  if (isChatMemoConversationObject(parsed)) {
+    return { kind: 'single_conv', convs: [parsed], meta: parsed };
+  }
+  for (const wrapperKey of ['conversations', 'chats', 'sessions', 'data']) {
+    const inner = parsed[wrapperKey];
+    if (Array.isArray(inner) && inner.length > 0) {
+      if (inner.some(isChatGptConversationObject)) return { kind: 'chatgpt_wrapped', convs: inner, meta: parsed };
+      if (inner.some(isClaudeConversationObject)) return { kind: 'claude_wrapped', convs: inner, meta: parsed };
+      if (inner.some(isChatMemoConversationObject)) return { kind: 'conv_array', convs: inner.filter(isChatMemoConversationObject), meta: parsed };
+    }
+  }
+  return null;
+}
+
+function parseChatMemoJson(parsed, { sourceHint = 'chat-memo.json', defaultRecordedAt = null } = {}) {
+  const detected = detectChatMemoJson(parsed);
+  if (!detected) return null;
+  if (detected.kind === 'chatgpt_wrapped') {
+    return parseChatGptExport(detected.convs, { sourceHint, defaultRecordedAt });
+  }
+  if (detected.kind === 'claude_wrapped') {
+    return parseClaudeExport(detected.convs, { sourceHint, defaultRecordedAt });
+  }
+  const topPlatform = textOf(detected.meta?.platform || detected.meta?.source || detected.meta?.exported_by);
+  const rawTurns = [];
+  detected.convs.forEach((conv, cIdx) => {
+    const platform = slugifyId(textOf(conv.platform || conv.source || topPlatform), 'chat');
+    const convId = textOf(conv.id || conv.uuid || conv.conversation_id) || `conv-${cIdx + 1}`;
+    const convTitle = textOf(conv.title || conv.name) || `Chat Memo ${cIdx + 1}`;
+    (Array.isArray(conv.messages) ? conv.messages : []).forEach((msg, mIdx) => {
+      if (!isObj(msg)) return;
+      const role = normalizeChatRole(msg.role ?? msg.sender ?? msg.author?.role ?? msg.speaker);
+      if (role !== 'user') return;
+      const text = extractTextFromMessageContent(msg.content ?? msg.text ?? msg.message);
+      if (!text) return;
+      const msgId = textOf(msg.id || msg.uuid) || String(mIdx + 1);
+      rawTurns.push({
+        conversationId: convId,
+        conversationTitle: convTitle,
+        recordedAt: msg.timestamp ?? msg.created_at ?? msg.create_time ?? conv.created_at ?? conv.updated_at ?? null,
+        sourceIdentity: `chat-memo:${platform}:${convId}`,
+        anchor: `chat-memo:${platform}:${convId}#msg:${msgId}`,
+        context: `Chat Memo (${platform}) user turn in "${convTitle}" (#msg:${msgId})`,
+        text,
+      });
+    });
+  });
+  return buildUserTurnTraces(rawTurns, {
+    traceKind: 'chat_memo',
+    sourceKind: 'chat_memo',
+    sourcePrefix: 'chatmemo',
+    sourceHint,
+    defaultRecordedAt,
+  });
+}
+
+function matchMarkdownSpeakerHeader(line, { allowPlainColon = false } = {}) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed) return null;
+  // 1. Heading speaker marker: ## User / ### Assistant / ## 👤 User (timestamp)
+  const heading = parseAtxHeading(trimmed);
+  if (heading && heading.level >= 2 && heading.level <= 4) {
+    const role = normalizeChatRole(heading.title);
+    if (role !== 'unknown') return { role, inlineText: '' };
+  }
+  // 2. Bold speaker marker: **User**: text  |  **User:** text  |  > **Assistant**: text
+  let work = trimmed;
+  if (work.startsWith('>')) work = work.slice(1).trimStart();
+  if (work.startsWith('**')) {
+    const closeBold = work.indexOf('**', 2);
+    if (closeBold > 2 && closeBold <= 48) {
+      let label = work.slice(2, closeBold).trim();
+      let rest = work.slice(closeBold + 2).trimStart();
+      const labelHadColon = label.endsWith(':') || label.endsWith('：');
+      const restHasColon = rest.startsWith(':') || rest.startsWith('：');
+      if (labelHadColon || restHasColon || rest === '') {
+        if (restHasColon) rest = rest.slice(1).trimStart();
+        const role = normalizeChatRole(label);
+        if (role !== 'unknown') return { role, inlineText: rest };
+      }
+    }
+  }
+  // 3. Plain label marker: User: text  |  Assistant: text  |  我：text
+  if (allowPlainColon) {
+    const cAscii = work.indexOf(':');
+    const cFull = work.indexOf('：');
+    const sep = cAscii !== -1 && cFull !== -1 ? Math.min(cAscii, cFull) : Math.max(cAscii, cFull);
+    if (sep > 0 && sep <= 28) {
+      const label = work.slice(0, sep).trim();
+      const rest = work.slice(sep + 1).trimStart();
+      const role = normalizeChatRole(label);
+      if (role !== 'unknown') return { role, inlineText: rest };
+    }
+  }
+  return null;
+}
+
+function parseChatMemoMarkdown(rawText, { sourceHint = 'chat-memo.md', defaultRecordedAt = null } = {}) {
+  const { meta, body, bodyStartLine } = parseLeadingYamlFrontmatter(rawText);
+  const lines = String(body || '').split(/\r?\n/);
+  const fmPlatformRaw = textOf(meta?.platform || meta?.source || meta?.exported_by || meta?.app);
+  const fmLooksLikeChatMemo = Boolean(
+    fmPlatformRaw && [...CHAT_MEMO_PLATFORM_HINTS].some(h => fmPlatformRaw.toLowerCase().includes(h)),
+  );
+
+  // First pass: detect whether speaker headers exist outside code fences
+  const scanTurns = (allowPlainColon) => {
+    const found = [];
+    let inFence = false;
+    let fenceChar = '';
+    let curRole = null;
+    let curStart = bodyStartLine;
+    let curLines = [];
+    const flush = () => {
+      if (!curRole) return;
+      const content = curLines.join('\n').trim();
+      if (content) found.push({ role: curRole, startLine: curStart, text: content });
+    };
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (isCodeFenceLine(trimmed)) {
+        const ch = trimmed[0];
+        if (!inFence) { inFence = true; fenceChar = ch; }
+        else if (ch === fenceChar) { inFence = false; fenceChar = ''; }
+        if (curRole) curLines.push(line);
+        continue;
+      }
+      if (!inFence) {
+        const sp = matchMarkdownSpeakerHeader(line, { allowPlainColon });
+        if (sp) {
+          flush();
+          curRole = sp.role;
+          curStart = bodyStartLine + i;
+          curLines = sp.inlineText ? [sp.inlineText] : [];
+          continue;
+        }
+      }
+      if (curRole) curLines.push(line);
+    }
+    flush();
+    return found;
+  };
+
+  let turns = scanTurns(false);
+  let hasUser = turns.some(t => t.role === 'user');
+  let hasNonUser = turns.some(t => t.role === 'non_user');
+  if (!hasUser || (!hasNonUser && !fmLooksLikeChatMemo)) {
+    const plainTurns = scanTurns(true);
+    const pUser = plainTurns.some(t => t.role === 'user');
+    const pNonUser = plainTurns.some(t => t.role === 'non_user');
+    if (pUser && (pNonUser || fmLooksLikeChatMemo)) {
+      turns = plainTurns;
+      hasUser = pUser;
+      hasNonUser = pNonUser;
+    }
+  }
+  if (!hasUser || (!hasNonUser && !fmLooksLikeChatMemo)) return null;
+
+  const fileBase = path.basename(sanitizeLocator(sourceHint, 'chat-memo.md'));
+  const platform = slugifyId(fmPlatformRaw, 'chat-memo');
+  const convId = textOf(meta?.id || meta?.conversation_id) || slugifyId(path.basename(fileBase, path.extname(fileBase)), 'memo');
+  const convTitle = textOf(meta?.title) || path.basename(fileBase, path.extname(fileBase)) || 'Chat Memo Export';
+  const recordedAt = meta?.created_at || meta?.date || meta?.updated_at || null;
+
+  const userOnly = turns
+    .filter(t => t.role === 'user')
+    .map((t, idx) => ({
+      conversationId: convId,
+      conversationTitle: convTitle,
+      recordedAt,
+      sourceIdentity: `chat-memo:${platform}:${fileBase}`,
+      anchor: `chat-memo:${platform}:${fileBase}#turn-${idx + 1}-L${t.startLine}`,
+      context: `Chat Memo (${platform}) user turn #${idx + 1} in "${convTitle}" (${fileBase}#L${t.startLine})`,
+      text: t.text,
+    }));
+
+  return buildUserTurnTraces(userOnly, {
+    traceKind: 'chat_memo',
+    sourceKind: 'chat_memo',
+    sourcePrefix: 'chatmemo',
+    sourceHint,
+    defaultRecordedAt,
+  });
+}
+
+function parseSessionJsonl(rawText, { sourceHint = 'session.jsonl', defaultRecordedAt = null } = {}) {
+  const lines = String(rawText || '').split(/\r?\n/);
+  const parsedRows = [];
+  let nonEmptyLines = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    nonEmptyLines += 1;
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      const obj = JSON.parse(trimmed);
+      if (!isObj(obj)) return null;
+      parsedRows.push({ lineNo: i + 1, obj });
+    } catch {
+      return null;
+    }
+  }
+  if (nonEmptyLines === 0 || parsedRows.length !== nonEmptyLines) return null;
+
+  // Detect whether this JSONL contains chat/session transcript events vs KDNA trace objects
+  let detectedKind = null;
+  let sessionId = '';
+  const rawTurns = [];
+  const seenTurnKeys = new Set();
+  const fileBase = path.basename(sanitizeLocator(sourceHint, 'session.jsonl'));
+
+  for (const { lineNo, obj } of parsedRows) {
+    const objType = textOf(obj.type).toLowerCase();
+    if (obj.sessionId && !sessionId) sessionId = textOf(obj.sessionId);
+    if (objType === 'session_meta' && isObj(obj.payload) && obj.payload.id && !sessionId) {
+      sessionId = textOf(obj.payload.id);
+      detectedKind = 'codex_session';
+      continue;
+    }
+
+    // 1. OpenAI Codex JSONL (`event_msg` / `response_item` / `turn_context`)
+    if (objType === 'event_msg' || objType === 'response_item' || objType === 'turn_context') {
+      detectedKind = 'codex_session';
+      const payload = isObj(obj.payload) ? obj.payload : null;
+      if (!payload) continue;
+      let userText = '';
+      if (objType === 'event_msg' && textOf(payload.type).toLowerCase() === 'user_message') {
+        userText = extractTextFromMessageContent(payload.message ?? payload.text);
+      } else if (objType === 'response_item' && textOf(payload.type).toLowerCase() === 'message' && normalizeChatRole(payload.role) === 'user') {
+        userText = extractTextFromMessageContent(payload.content);
+      }
+      if (!userText || isSessionBoilerplate(userText)) continue;
+      const dedupKey = normalizeWs(userText);
+      if (seenTurnKeys.has(dedupKey)) continue;
+      seenTurnKeys.add(dedupKey);
+      rawTurns.push({
+        conversationId: sessionId || slugifyId(fileBase, 'codex'),
+        conversationTitle: `Codex Session ${sessionId || fileBase}`,
+        recordedAt: obj.timestamp ?? payload.timestamp ?? null,
+        sourceIdentity: `codex:${fileBase}:L${lineNo}`,
+        anchor: `${fileBase}#L${lineNo}`,
+        context: `Codex user turn (${fileBase}#L${lineNo})`,
+        text: userText,
+      });
+      continue;
+    }
+
+    // 2. Claude Code JSONL (`type: "user"|"assistant"|"system"|"summary"|"progress"`, `message: {role, content}`)
+    if (['user', 'assistant', 'system', 'summary', 'progress', 'file-history-snapshot', 'queue-operation'].includes(objType)
+      || (isObj(obj.message) && typeof obj.message.role === 'string')) {
+      if (!detectedKind) detectedKind = 'claude_code_session';
+      if (obj.isMeta === true) continue;
+      const msgRole = normalizeChatRole(obj.message?.role ?? objType);
+      if (msgRole !== 'user') continue;
+      const userText = extractTextFromMessageContent(obj.message?.content ?? obj.content ?? obj.text);
+      if (!userText || isSessionBoilerplate(userText)) continue;
+      const msgUuid = textOf(obj.uuid || obj.id);
+      const dedupKey = normalizeWs(userText);
+      if (seenTurnKeys.has(dedupKey)) continue;
+      seenTurnKeys.add(dedupKey);
+      rawTurns.push({
+        conversationId: sessionId || slugifyId(fileBase, 'claude-code'),
+        conversationTitle: `Claude Code Session ${sessionId || fileBase}`,
+        recordedAt: obj.timestamp ?? obj.created_at ?? null,
+        sourceIdentity: `claude-code:${fileBase}:L${lineNo}`,
+        anchor: `${fileBase}#L${lineNo}${msgUuid ? `:${msgUuid}` : ''}`,
+        context: `Claude Code user turn (${fileBase}#L${lineNo})`,
+        text: userText,
+      });
+      continue;
+    }
+
+    // 3. Generic chat JSONL (`{role: "user"|"assistant", content: ...}` or `{sender: "human", text: ...}`)
+    if (isChatMessageObject(obj)) {
+      if (!detectedKind) detectedKind = 'session_jsonl';
+      const role = normalizeChatRole(obj.role ?? obj.sender ?? obj.author?.role ?? obj.speaker);
+      if (role !== 'user') continue;
+      const userText = extractTextFromMessageContent(obj.content ?? obj.text ?? obj.message);
+      if (!userText || isSessionBoilerplate(userText)) continue;
+      const msgId = textOf(obj.id || obj.uuid);
+      rawTurns.push({
+        conversationId: sessionId || slugifyId(fileBase, 'session'),
+        conversationTitle: `Session Transcript ${fileBase}`,
+        recordedAt: obj.timestamp ?? obj.created_at ?? null,
+        sourceIdentity: `session:${fileBase}:L${lineNo}`,
+        anchor: `${fileBase}#L${lineNo}${msgId ? `:${msgId}` : ''}`,
+        context: `Session user turn (${fileBase}#L${lineNo})`,
+        text: userText,
+      });
+    }
+  }
+
+  if (detectedKind) {
+    const prefix = detectedKind === 'codex_session' ? 'codex' : (detectedKind === 'claude_code_session' ? 'cc' : 'session');
+    return buildUserTurnTraces(rawTurns, {
+      traceKind: detectedKind,
+      sourceKind: detectedKind,
+      sourcePrefix: prefix,
+      sourceHint,
+      defaultRecordedAt,
+    });
+  }
+
+  // Otherwise, treat multi-line JSONL of KDNA trace records as extra_traces
+  return { ok: true, extra_traces: parsedRows.map(r => r.obj) };
+}
+
+// ---- Input Payload Loader (JSON request / JSON array / Exports / JSONL / Markdown) -
 
 function ingestStructuredInputContent(rawText, { sourceHint = 'input', defaultRecordedAt = null } = {}) {
   const err = checkPureTextPayload({ text: rawText, pathHint: sourceHint });
@@ -2742,37 +3569,72 @@ function ingestStructuredInputContent(rawText, { sourceHint = 'input', defaultRe
   const trimmed = String(rawText || '').trim();
   if (!trimmed) return { ok: true };
 
-  // Try JSON object or array first
+  // 1. Try single JSON object or array first (ChatGPT / Claude / Chat Memo / KDNA request / trace array)
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    let parsedJson = null;
+    let parsedOk = false;
     try {
-      const parsed = JSON.parse(trimmed);
-      if (Array.isArray(parsed)) {
-        return { ok: true, extra_traces: parsed };
+      parsedJson = JSON.parse(trimmed);
+      parsedOk = true;
+    } catch {
+      parsedOk = false;
+    }
+    if (parsedOk) {
+      if (Array.isArray(parsedJson)) {
+        if (parsedJson.some(isChatGptConversationObject)) {
+          return parseChatGptExport(parsedJson, { sourceHint, defaultRecordedAt });
+        }
+        if (parsedJson.some(isClaudeConversationObject)) {
+          return parseClaudeExport(parsedJson, { sourceHint, defaultRecordedAt });
+        }
+        const memoOut = parseChatMemoJson(parsedJson, { sourceHint, defaultRecordedAt });
+        if (memoOut) return memoOut;
+        return { ok: true, extra_traces: parsedJson };
       }
-      if (isObj(parsed)) {
-        // Distinguish a single trace record vs a full crystallization request payload
+      if (isObj(parsedJson)) {
+        // Distinguish a full KDNA crystallization request payload first
         const isRequestEnvelope = [
           'traces', 'extra_traces', 'repo_paths', 'pr_review_comments', 'document_redlines',
           'postmortems', 'feedback_traces', 'explicit_open_questions', 'open_questions',
           'explicit_premises', 'premises', 'asset_id', 'language', 'max_judgments',
-        ].some(k => Object.hasOwn(parsed, k));
+        ].some(k => Object.hasOwn(parsedJson, k));
         if (isRequestEnvelope) {
-          return { ok: true, request: parsed };
+          return { ok: true, request: parsedJson };
         }
-        return { ok: true, extra_traces: [parsed] };
+        if (isChatGptConversationObject(parsedJson)) {
+          return parseChatGptExport(parsedJson, { sourceHint, defaultRecordedAt });
+        }
+        if (isClaudeConversationObject(parsedJson)) {
+          return parseClaudeExport(parsedJson, { sourceHint, defaultRecordedAt });
+        }
+        const memoOut = parseChatMemoJson(parsedJson, { sourceHint, defaultRecordedAt });
+        if (memoOut) return memoOut;
+        // Single-line Claude Code / Codex / chat JSONL record
+        const singleJsonl = parseSessionJsonl(trimmed, { sourceHint, defaultRecordedAt });
+        if (singleJsonl && Array.isArray(singleJsonl.traces)) return singleJsonl;
+        return { ok: true, extra_traces: [parsedJson] };
       }
-    } catch {
-      // Fall through to plain-text / markdown / unified-diff ingestion
+    } else if (trimmed.startsWith('{')) {
+      // Multi-line NDJSON / JSONL (Claude Code, Codex, generic chat or trace JSONL)
+      const jsonlOut = parseSessionJsonl(trimmed, { sourceHint, defaultRecordedAt });
+      if (jsonlOut) return jsonlOut;
     }
   }
 
-  // Plain-text / markdown / unified-diff fallback
-  const redlineOut = parseDocumentRedlines(trimmed, { defaultRecordedAt });
+  // 2. Chat Memo / AI conversation Markdown export (strictly user-authored turns, zero AI prose)
+  if (!trimmed.includes('diff --git ') && !(trimmed.includes('--- ') && trimmed.includes('+++ '))) {
+    const memoMd = parseChatMemoMarkdown(trimmed, { sourceHint, defaultRecordedAt });
+    if (memoMd) return memoMd;
+  }
+
+  // 3. Plain-text / heading-split Markdown / unified-diff fallback
+  const redlineOut = parseDocumentRedlines(trimmed, { defaultRecordedAt, sourceHint });
   // Also scan plain-text blocks for standalone open-question cues when no before/after was extracted
   const openQuestions = [];
   if (!trimmed.includes('diff --git ') && !(trimmed.includes('--- ') && trimmed.includes('+++ '))) {
-    const blocks = splitMarkdownRuleBlocks(trimmed);
-    blocks.forEach((blk, i) => {
+    const { sections } = splitMarkdownSections(trimmed);
+    sections.forEach((sec, i) => {
+      const blk = sec.body;
       const ex = extractBeforeAfterFromText(blk);
       if (!ex.before && !ex.after && (OPEN_QUESTION_CUE_RE.test(blk) || DECLINED_CUE_RE.test(blk))) {
         const oq = buildOpenQuestionNote({
@@ -2818,6 +3680,12 @@ module.exports = {
   extractGitDiffTraces,
   parsePrReviewComments,
   parseDocumentRedlines,
+  splitMarkdownSections,
+  parseChatGptExport,
+  parseClaudeExport,
+  parseSessionJsonl,
+  parseChatMemoJson,
+  parseChatMemoMarkdown,
   ingestPostmortemTraces,
   ingestFeedbackTraces,
   ingestExtraTraces,

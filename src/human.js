@@ -225,6 +225,12 @@ const ERROR_CODES = Object.freeze({
     summary: 'The asset contains more than 25 judgments, exceeding the single-step `kdna read --all` soft cap.',
     next: 'Use two-step reading: run `kdna read <file> --mode catalog` first, then select only the relevant judgments with `--mode exact_selection --judgment-id <id1,id2>`.',
   },
+  KDNA_READ_ALL_TOO_LARGE: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'The projected output of `kdna read --all` exceeds the single-step byte ceiling (default 32,768 bytes / 32 KiB).',
+    next: 'Use two-step reading (`kdna read <file> --mode catalog` then `--mode exact_selection --judgment-id <id1,id2>`), or pass `--max-all-bytes <bytes>` to override intentionally.',
+  },
   KDNA_READ_PERMISSION_REQUIRED: {
     category: 'permission',
     exit_code: 1,
@@ -420,8 +426,8 @@ const ERROR_CODES = Object.freeze({
   KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE: {
     category: 'protection',
     exit_code: 1,
-    summary: 'The native OS keychain tool (macOS security, Linux secret-tool, or Windows CredMan) is unavailable in this environment; KDNA fails closed and never falls back to plaintext files.',
-    next: 'Install/unlock the OS keychain tool or use --password-cmd, --password-env, --password-file, or --password-fd.',
+    summary: 'The native OS keychain tool (macOS security, Linux secret-tool, or Windows CredMan via PowerShell) is unavailable or blocked by system policy (e.g., Windows PowerShell Constrained Language Mode / WDAC / AppLocker); KDNA fails closed and never falls back to plaintext files.',
+    next: 'Use --password-cmd <cmd> (e.g. a native credential helper), --password-env <var>, --password-file <path>, or --password-fd <fd>.',
   },
   KDNA_PASSWORD_KEYCHAIN_NOT_FOUND: {
     category: 'protection',
@@ -702,8 +708,8 @@ const ERROR_CODES = Object.freeze({
   KDNA_PULL_INSECURE_TRANSPORT: {
     category: 'io',
     exit_code: 1,
-    summary: '`kdna pull` refused an insecure HTTP, file://, or credential-bearing transport URL.',
-    next: 'Use https:// for remote hubs (loopback http://127.0.0.1 or file:// is permitted only via explicit --index-url for local tests).',
+    summary: '`kdna pull` refused an insecure HTTP, file://, blocked private/metadata/loopback IP, or credential-bearing transport URL.',
+    next: 'Use https:// for remote hubs (pass `--allow-private-index` alongside explicit `--index-url` for enterprise RFC-1918/ULA VPC hubs; cloud metadata and loopback addresses remain permanently blocked).',
   },
   KDNA_PULL_INDEX_FAILED: {
     category: 'io',

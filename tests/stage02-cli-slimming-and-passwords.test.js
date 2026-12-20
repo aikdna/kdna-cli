@@ -721,3 +721,97 @@ test('0.47.11 Fix 1: Windows CredMan decoder handles pure CJK UTF-16LE (no NULs)
     (err) => err && err.code === 'KDNA_PASSWORD_INVALID',
   );
 });
+
+test('Windows PowerShell Constrained Language Mode / WDAC / AppLocker failures classify as KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE (never NOT_FOUND) with zero secret leakage', () => {
+  const LEAK = 'CLM-STDERR-SENTINEL-998877';
+
+  // 1. Embedded PowerShell script checks FullLanguage mode, uses $env:KDNA_CREDMAN_TARGET, and maps Add-Type failure to exit 46
+  assert.ok(WIN32_CREDMAN_SCRIPT.includes('LanguageMode -ne "FullLanguage") { exit 46 }'));
+  assert.ok(WIN32_CREDMAN_SCRIPT.includes('$env:KDNA_CREDMAN_TARGET'));
+  assert.ok(WIN32_CREDMAN_SCRIPT.includes('} catch { exit 46 }'));
+
+  // 2. Exit 46 (CLM / WDAC / AppLocker) -> KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE
+  assert.throws(
+    () => resolvePasswordKeychain('kdna:win-clm', {
+      platform: 'win32',
+      execFileSync() {
+        const e = new Error('powershell exit 46');
+        e.status = 46;
+        throw e;
+      },
+    }),
+    (err) => err && err.code === 'KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE' && err.reason === 'win32_powershell_clm_or_wdac_blocked',
+  );
+
+  // 3. Raw CLM / Add-Type / AppLocker / WDAC stderr diagnostics (even with exit 1) -> UNAVAILABLE + buffers zeroed!
+  const clmStderrCases = [
+    'Add-Type : Cannot add type. Definition of new types is not supported in this language mode. ' + LEAK,
+    'ConstrainedLanguage mode blocked dynamic type compilation: ' + LEAK,
+    'Application Control policy (WDAC) has blocked csc.exe: ' + LEAK,
+    'AppLocker policy blocked execution by system administrator: ' + LEAK,
+  ];
+  for (const stderrText of clmStderrCases) {
+    const outBuf = Buffer.from(LEAK, 'utf8');
+    const errBuf = Buffer.from(stderrText, 'utf8');
+    assert.throws(
+      () => resolvePasswordKeychain('kdna:win-clm-msg', {
+        platform: 'win32',
+        execFileSync() {
+          const e = new Error('Command failed');
+          e.status = 1;
+          e.stdout = outBuf;
+          e.stderr = errBuf;
+          throw e;
+        },
+      }),
+      (err) => err
+        && err.code === 'KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE'
+        && err.reason === 'win32_powershell_clm_or_wdac_blocked'
+        && !String(err.message).includes(LEAK),
+    );
+    assert.equal(outBuf.every(b => b === 0), true, 'stdout buffer must be wiped');
+    assert.equal(errBuf.every(b => b === 0), true, 'stderr buffer must be wiped');
+  }
+
+  // 4. EACCES / non-44 PowerShell crash -> KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE; exit 44 -> STILL NOT_FOUND
+  assert.throws(
+    () => resolvePasswordKeychain('kdna:win-eacces', {
+      platform: 'win32',
+      execFileSync() {
+        const e = new Error('spawnSync powershell.exe EACCES');
+        e.code = 'EACCES';
+        throw e;
+      },
+    }),
+    (err) => err && err.code === 'KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE',
+  );
+  assert.throws(
+    () => resolvePasswordKeychain('kdna:win-exit1', {
+      platform: 'win32',
+      execFileSync() {
+        const e = new Error('powershell exit 1');
+        e.status = 1;
+        throw e;
+      },
+    }),
+    (err) => err && err.code === 'KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE',
+  );
+  assert.throws(
+    () => resolvePasswordKeychain('kdna:win-missing', {
+      platform: 'win32',
+      execFileSync() {
+        const e = new Error('powershell exit 44');
+        e.status = 44;
+        throw e;
+      },
+    }),
+    (err) => err && err.code === 'KDNA_PASSWORD_KEYCHAIN_NOT_FOUND',
+  );
+
+  // 5. kdna explain documents --password-cmd guidance for KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE
+  const exp = runCli(['explain', 'KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE']);
+  assert.equal(exp.status, 0, exp.stdout);
+  const expJson = JSON.parse(exp.stdout);
+  assert.match(expJson.summary, /Constrained Language Mode|WDAC|AppLocker/i);
+  assert.match(expJson.next, /--password-cmd/);
+});

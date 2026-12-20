@@ -61,9 +61,9 @@ KDNA_PASS='a long passphrase' kdna read locked.kdna --mode exact_selection --jud
 kdna diff my-judgments.kdna revised.kdna --format human
 ```
 
-Prefer conversational co-creation with an AI agent instead of editing JSON directly? Install [`aikdna/kdna-skills`](https://github.com/aikdna/kdna-skills) (`kdna-creator` and `kdna-loader`, plus local stdio MCP adapter `@aikdna/kdna-mcp-server@0.9.3`). For Python workflows, use `pip install aikdna==0.9.1`. For desktop reading or local workspace authoring on macOS, install **KDNA Reader `v0.3.11`** (`brew install --cask aikdna/tap/kdna-reader`) or **KDNA Work `v0.2.0`** (`brew install --cask aikdna/tap/kdna-work`).
+Prefer conversational co-creation with an AI agent instead of editing JSON directly? Install [`aikdna/kdna-skills`](https://github.com/aikdna/kdna-skills) (`kdna-creator` and `kdna-loader`, plus local stdio MCP adapter `@aikdna/kdna-mcp-server@0.9.3`). For Python workflows, use `pip install aikdna==0.9.1`. For desktop reading or local workspace authoring on macOS, install **KDNA Reader `v0.3.11`** (`brew install --cask aikdna/tap/kdna-reader`) or **KDNA Work `v0.2.1`** (`brew install --cask aikdna/tap/kdna-work`).
 
-To explore a complete reference work, pull or download ***AIKDNA Whitepaper* `2.2.0`** (`44` judgments, `68` relations, `7` conflict brakes, native `zh-CN` & `en`, by Zhang Ling / 张零, `CC BY 4.0`) from [`dl.aikdna.com/whitepaper/2.2.0/`](https://dl.aikdna.com/whitepaper/2.2.0/kdna-whitepaper-2.2.0.en.kdna), [`aikdna/kdna-assets` (`kdna-whitepaper-2.2.0`)](https://github.com/aikdna/kdna-assets/releases/tag/kdna-whitepaper-2.2.0), or Zenodo DOI [`10.5281/zenodo.24942588`](https://doi.org/10.5281/zenodo.24942588). Account-free domain exemplars and clean benchmarks are also available at [aikdna.com/en/explore/systems](https://aikdna.com/en/explore/systems) ([Human-Sounding Writing `v1.0.1`](https://aikdna.com/en/explore/human-writing) · [Code Review `v1.0.2`](https://aikdna.com/en/explore/code-review)).
+To explore a complete reference work, pull or download ***AIKDNA Whitepaper* `2.2.1`** (`44` judgments, `68` relations, `7` conflict brakes, native `zh-CN` & `en`, by Zhang Ling / 张零, `CC BY 4.0`) from [`dl.aikdna.com/whitepaper/2.2.1/`](https://dl.aikdna.com/whitepaper/2.2.1/kdna-whitepaper-2.2.1.en.kdna), [`aikdna/kdna-assets` (`kdna-whitepaper-2.2.1`)](https://github.com/aikdna/kdna-assets/releases/tag/kdna-whitepaper-2.2.1), or Zenodo DOI [`10.5281/zenodo.24942588`](https://doi.org/10.5281/zenodo.24942588). Account-free domain exemplars and clean benchmarks are also available at [aikdna.com/en/explore/systems](https://aikdna.com/en/explore/systems) ([Human-Sounding Writing `v1.0.1`](https://aikdna.com/en/explore/human-writing) · [Code Review `v1.0.2`](https://aikdna.com/en/explore/code-review)).
 
 ---
 
@@ -96,7 +96,7 @@ Passwords are read only from `--password-env <var>`, `--password-keychain <servi
 ```sh
 # Hub retrieval, multi-layer resolution & deterministic CI regression testing
 kdna pull aikdna/code-review-system --lang en --dir ./assets
-kdna pull aikdna/kdna-whitepaper --version 2.2.0 --out ./whitepaper.kdna
+kdna pull aikdna/kdna-whitepaper --version 2.2.1 --out ./whitepaper.kdna
 kdna resolve --layer compliance:compliance.kdna --layer team:team.kdna --layer personal:personal.kdna --hard-floor compliance --allow-read --format human
 kdna test asset.kdna --suite tests/work.suite.json --allow-read --format human
 

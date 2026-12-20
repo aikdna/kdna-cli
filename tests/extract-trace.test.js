@@ -714,3 +714,260 @@ test('0.47.11 Fix 2: extract-trace skips CHANGELOG/HISTORY/lockfile noise and pu
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('raw-ore adapters: ChatGPT/Claude exports, Claude Code & Codex JSONL, heading-split Markdown, Chat Memo exports, zero AI prose pollution, and kdna.provenance.sources/1.0.0 round-trip', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-et-rawore-'));
+  try {
+    // 1. ChatGPT conversations.json (mapping.*.message.content.parts[] — user turns only)
+    const chatGptPath = path.join(dir, 'chatgpt-conversations.json');
+    fs.writeFileSync(chatGptPath, JSON.stringify([
+      {
+        id: 'cgpt-conv-42',
+        title: 'HTTP API Error Hygiene',
+        create_time: 1734200000,
+        mapping: {
+          root: { id: 'root', message: null, parent: null, children: ['sys1'] },
+          sys1: {
+            id: 'sys1',
+            message: {
+              id: 'sys1',
+              author: { role: 'system' },
+              content: { content_type: 'text', parts: ['CGPT_SYS_SENTINEL: hidden system prompt.'] },
+            },
+          },
+          u1: {
+            id: 'u1',
+            message: {
+              id: 'u1',
+              author: { role: 'user' },
+              create_time: 1734200010,
+              content: { content_type: 'text', parts: ['Never return HTTP 200 with an error JSON payload; fail closed with explicit 4xx or 5xx status codes.'] },
+            },
+          },
+          a1: {
+            id: 'a1',
+            message: {
+              id: 'a1',
+              author: { role: 'assistant' },
+              create_time: 1734200020,
+              content: { content_type: 'text', parts: ['CGPT_AI_SENTINEL: Returning HTTP 200 for errors is convenient in some APIs.'] },
+            },
+          },
+          u2: {
+            id: 'u2',
+            message: {
+              id: 'u2',
+              author: { role: 'user' },
+              create_time: 1734200030,
+              content: { content_type: 'multimodal_text', parts: [{ content_type: 'image_asset_pointer' }, 'Always include a stable machine-readable error code alongside human text.'] },
+            },
+          },
+        },
+      },
+    ], null, 2));
+
+    const cgptRes = await invoke(['extract-trace', '--input', chatGptPath, '--now', '2026-12-20T00:00:00Z']);
+    assert.equal(cgptRes.code, 0, cgptRes.text);
+    assert.equal(cgptRes.json.ok, true);
+    assert.equal(cgptRes.json.traces.length, 2);
+    assert.equal(cgptRes.json.text?.includes('CGPT_AI_SENTINEL') ?? false, false);
+    assert.equal(cgptRes.text.includes('CGPT_AI_SENTINEL'), false, 'assistant prose must never leak');
+    assert.equal(cgptRes.text.includes('CGPT_SYS_SENTINEL'), false, 'system prompt must never leak');
+    assert.equal(cgptRes.json.draft.sources.every(s => s.source_kind === 'chatgpt_export' && String(s.anchor).startsWith('conv:cgpt-conv-42#msg:')), true);
+
+    // 2. Claude official conversations.json (chat_messages[].text — human turns only)
+    const claudePath = path.join(dir, 'claude-conversations.json');
+    fs.writeFileSync(claudePath, JSON.stringify([
+      {
+        uuid: 'claude-uuid-9',
+        name: 'Database Migration Safety',
+        created_at: '2026-12-10T08:00:00Z',
+        chat_messages: [
+          {
+            uuid: 'cm-1',
+            sender: 'human',
+            text: 'Never run destructive DROP COLUMN migrations before draining every legacy app instance.',
+            created_at: '2026-12-10T08:01:00Z',
+          },
+          {
+            uuid: 'cm-2',
+            sender: 'assistant',
+            text: 'CLAUDE_AI_SENTINEL: Dropping columns immediately is usually fine during low traffic.',
+            created_at: '2026-12-10T08:01:15Z',
+          },
+        ],
+      },
+    ], null, 2));
+
+    const claudeRes = await invoke(['extract-trace', '--input', claudePath, '--now', '2026-12-20T00:00:00Z']);
+    assert.equal(claudeRes.code, 0, claudeRes.text);
+    assert.equal(claudeRes.json.traces.length, 1);
+    assert.equal(claudeRes.text.includes('CLAUDE_AI_SENTINEL'), false, 'Claude assistant prose must never leak');
+    assert.equal(claudeRes.json.draft.sources[0].source_kind, 'claude_export');
+    assert.equal(claudeRes.json.draft.sources[0].anchor, 'conv:claude-uuid-9#msg:cm-1');
+
+    // 3a. Claude Code multi-line .jsonl session transcript
+    const ccJsonlPath = path.join(dir, 'claude-code.jsonl');
+    fs.writeFileSync(ccJsonlPath, [
+      JSON.stringify({ type: 'user', uuid: 'cc-u1', sessionId: 'sess-cc-1', timestamp: '2026-12-15T10:00:00Z', message: { role: 'user', content: 'Never mock the database layer inside migration integration tests.' } }),
+      JSON.stringify({ type: 'assistant', uuid: 'cc-a1', sessionId: 'sess-cc-1', message: { role: 'assistant', content: [{ type: 'text', text: 'CC_AI_SENTINEL: Mocks run much faster.' }] } }),
+      JSON.stringify({ type: 'user', uuid: 'cc-t1', sessionId: 'sess-cc-1', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'CC_TOOL_RESULT_SENTINEL' }] } }),
+      JSON.stringify({ type: 'user', uuid: 'cc-meta', isMeta: true, sessionId: 'sess-cc-1', message: { role: 'user', content: 'CC_META_SENTINEL' } }),
+    ].join('\n') + '\n');
+
+    const ccRes = await invoke(['extract-trace', '--input', ccJsonlPath, '--now', '2026-12-20T00:00:00Z']);
+    assert.equal(ccRes.code, 0, ccRes.text);
+    assert.equal(ccRes.json.traces.length, 1);
+    assert.equal(ccRes.text.includes('CC_AI_SENTINEL'), false);
+    assert.equal(ccRes.text.includes('CC_TOOL_RESULT_SENTINEL'), false);
+    assert.equal(ccRes.text.includes('CC_META_SENTINEL'), false);
+    assert.doesNotMatch(ccRes.json.draft.judgments[0].statement, /^\{"type":/, 'must never emit raw JSON line as judgment text');
+    assert.equal(ccRes.json.draft.sources[0].source_kind, 'claude_code_session');
+    assert.equal(ccRes.json.draft.sources[0].anchor, 'claude-code.jsonl#L1:cc-u1');
+
+    // 3b. OpenAI Codex multi-line .jsonl session transcript (deduplicates event_msg + response_item, skips boilerplate & assistant)
+    const codexJsonlPath = path.join(dir, 'codex-session.jsonl');
+    fs.writeFileSync(codexJsonlPath, [
+      JSON.stringify({ timestamp: '2026-12-15T11:00:00Z', type: 'session_meta', payload: { id: 'codex-s1' } }),
+      JSON.stringify({ timestamp: '2026-12-15T11:00:01Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>CODEX_BOILERPLATE_SENTINEL</environment_context>' }] } }),
+      JSON.stringify({ timestamp: '2026-12-15T11:00:02Z', type: 'event_msg', payload: { type: 'user_message', message: 'Never push directly to main without passing local redline checks.' } }),
+      JSON.stringify({ timestamp: '2026-12-15T11:00:02Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Never push directly to main without passing local redline checks.' }] } }),
+      JSON.stringify({ timestamp: '2026-12-15T11:00:05Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'CODEX_AI_SENTINEL: Direct pushes save time.' }] } }),
+    ].join('\n') + '\n');
+
+    const codexRes = await invoke(['extract-trace', '--input', codexJsonlPath, '--now', '2026-12-20T00:00:00Z']);
+    assert.equal(codexRes.code, 0, codexRes.text);
+    assert.equal(codexRes.json.traces.length, 1, 'duplicate event_msg + response_item must deduplicate cleanly');
+    assert.equal(codexRes.text.includes('CODEX_AI_SENTINEL'), false);
+    assert.equal(codexRes.text.includes('CODEX_BOILERPLATE_SENTINEL'), false);
+    assert.equal(codexRes.json.draft.sources[0].source_kind, 'codex_session');
+    assert.equal(codexRes.json.draft.sources[0].anchor, 'codex-session.jsonl#L3');
+
+    // 4. Heading-split Markdown (# / ## / ### without `---` dividers, respecting fenced code blocks!)
+    const headingMdPath = path.join(dir, 'engineering-rules.md');
+    fs.writeFileSync(headingMdPath, [
+      '# Engineering Rules',
+      '',
+      '## Logging',
+      'Never log plaintext bearer tokens or raw passwords to stdout.',
+      '```python',
+      '# Code comment inside fence must NOT split into a new section',
+      'raise ValueError("redacted")',
+      '```',
+      '',
+      '## Testing',
+      'Always verify live integration tests against real container files before declaring fixed.',
+      '',
+      '### Rollback Safety',
+      'Avoid destructive schema edits without a verified reversible backup.',
+    ].join('\n') + '\n');
+
+    const mdRes = await invoke(['extract-trace', '--input', headingMdPath, '--now', '2026-12-20T00:00:00Z']);
+    assert.equal(mdRes.code, 0, mdRes.text);
+    assert.equal(mdRes.json.traces.length, 3, `expected 3 heading sections, got ${mdRes.json.traces.length}`);
+    assert.equal(mdRes.json.draft.judgments.length, 3, 'none of the 3 Markdown sections may be silently dropped');
+    assert.equal(mdRes.json.draft.judgments.some(j => /plaintext bearer tokens/i.test(j.statement)), true);
+    assert.equal(mdRes.json.draft.judgments.some(j => /live integration tests/i.test(j.statement)), true);
+    assert.equal(mdRes.json.draft.judgments.some(j => /destructive schema edits/i.test(j.statement)), true);
+    assert.equal(mdRes.json.draft.sources.every(s => s.source_kind === 'markdown_section' && String(s.anchor).startsWith('md:engineering-rules.md#')), true);
+
+    // 5a. Chat Memo JSON export (zero AI prose pollution)
+    const memoJsonPath = path.join(dir, 'chat-memo.json');
+    fs.writeFileSync(memoJsonPath, JSON.stringify({
+      exported_by: 'Chat Memo',
+      conversations: [
+        {
+          id: 'memo-9',
+          platform: 'deepseek',
+          title: '发版文案红线',
+          messages: [
+            { role: 'user', content: '禁止在公开文档里写「全面赋能」「无缝闭环」这种空洞套话，必须写实测改动。' },
+            { role: 'assistant', content: 'CHATMEMO_JSON_AI_SENTINEL：我们可以主打全链路生态协同赋能！' },
+          ],
+        },
+      ],
+    }, null, 2));
+
+    const memoJsonRes = await invoke(['extract-trace', '--input', memoJsonPath, '--language', 'zh-CN', '--now', '2026-12-20T00:00:00Z']);
+    assert.equal(memoJsonRes.code, 0, memoJsonRes.text);
+    assert.equal(memoJsonRes.json.traces.length, 1);
+    assert.equal(memoJsonRes.text.includes('CHATMEMO_JSON_AI_SENTINEL'), false, 'Chat Memo JSON assistant reply must never leak');
+    assert.equal(memoJsonRes.json.draft.sources[0].source_kind, 'chat_memo');
+    assert.equal(memoJsonRes.json.draft.sources[0].anchor, 'chat-memo:deepseek:memo-9#msg:1');
+
+    // 5b. Chat Memo Markdown export (YAML frontmatter + ## User / ## Assistant — zero AI prose pollution)
+    const memoMdPath = path.join(dir, 'chat-memo-export.md');
+    fs.writeFileSync(memoMdPath, [
+      '---',
+      'title: Benchmark Integrity Notes',
+      'platform: ChatGPT',
+      'exported_by: Chat Memo',
+      'date: 2026-12-18',
+      '---',
+      '',
+      '## User',
+      'Never publish benchmark superiority claims without matched controls and reproducible scripts.',
+      '',
+      '## Assistant',
+      'CHATMEMO_MD_AI_SENTINEL: You can headline raw uncached token reductions as direct API cost savings.',
+      '',
+      '## User',
+      'Avoid auto-mutating user judgment files without explicit human sign-off.',
+    ].join('\n') + '\n');
+
+    const memoMdRes = await invoke(['extract-trace', '--input', memoMdPath, '--now', '2026-12-20T00:00:00Z']);
+    assert.equal(memoMdRes.code, 0, memoMdRes.text);
+    assert.equal(memoMdRes.json.traces.length, 2);
+    assert.equal(memoMdRes.text.includes('CHATMEMO_MD_AI_SENTINEL'), false, 'Chat Memo Markdown assistant reply must never leak');
+    assert.equal(memoMdRes.json.draft.judgments.some(j => /Benchmark Integrity Notes/i.test(j.statement) && /exported_by/i.test(j.statement)), false, 'YAML frontmatter must not become a judgment');
+    assert.equal(memoMdRes.json.draft.sources.every(s => s.source_kind === 'chat_memo' && String(s.anchor).includes('chat-memo:chatgpt:chat-memo-export.md#turn-')), true);
+
+    // 6. End-to-end .kdna compilation emits kdna.provenance.sources/1.0.0 anchors and round-trips losslessly
+    const compiledKdnaPath = path.join(dir, 'raw-ore-provenance.kdna');
+    const buildKdna = await invoke([
+      'extract-trace',
+      '--input', chatGptPath,
+      '--input', headingMdPath,
+      '--input', memoMdPath,
+      '--asset-id', 'raw-ore-provenance',
+      '--title', 'Raw Ore Provenance Verification',
+      '--language', 'en',
+      '--format', 'kdna',
+      '--output', compiledKdnaPath,
+      '--now', '2026-12-20T00:00:00Z',
+    ]);
+    assert.equal(buildKdna.code, 0, buildKdna.text);
+    assert.equal(buildKdna.json.status, 'saved');
+    assert.equal(buildKdna.json.validation.status, 'accepted');
+    assert.equal(buildKdna.json.trace_check.status, 'clean');
+
+    // Verify compiled container carries ext:kdna-source-provenance (kdna.provenance.sources/1.0.0)
+    const { compileDraft } = require('../src/draft.js');
+    const compiledObj = compileDraft(cgptRes.json.draft);
+    const provExt = (compiledObj.payload.extensions ?? []).find(e => e.definition === 'kdna.provenance.sources/1.0.0');
+    assert.ok(provExt, 'compiled authored input must emit kdna.provenance.sources/1.0.0 extension');
+    assert.equal(provExt.id, 'ext:kdna-source-provenance');
+    assert.equal(provExt.critical, false);
+
+    // Verify validate --system, lint --trace-check, and lossless export-draft round-trip preserve source_kind & anchor
+    const valSys = await invoke(['validate', compiledKdnaPath, '--system']);
+    assert.equal(valSys.code, 0, valSys.text);
+    assert.equal(valSys.json.system.status, 'clean');
+
+    const lintTc = await invoke(['lint', compiledKdnaPath, '--trace-check', '--allow-read']);
+    assert.equal(lintTc.code, 0, lintTc.text);
+    assert.equal(lintTc.json.trace_check.status, 'clean');
+
+    const rtDraftPath = path.join(dir, 'roundtrip-raw-ore.draft.json');
+    const rtExp = await invoke(['export-draft', compiledKdnaPath, '--output', rtDraftPath, '--allow-read']);
+    assert.equal(rtExp.code, 0, rtExp.text);
+    assert.equal(rtExp.json.lossy, false);
+    const rtDraft = JSON.parse(fs.readFileSync(rtDraftPath, 'utf8'));
+    assert.equal(rtDraft.asset.extensions, undefined);
+    assert.ok(rtDraft.sources.some(s => s.source_kind === 'chatgpt_export' && String(s.anchor).startsWith('conv:cgpt-conv-42#msg:')));
+    assert.ok(rtDraft.sources.some(s => s.source_kind === 'markdown_section' && String(s.anchor).startsWith('md:engineering-rules.md#')));
+    assert.ok(rtDraft.sources.some(s => s.source_kind === 'chat_memo' && String(s.anchor).includes('chat-memo:chatgpt:chat-memo-export.md#turn-')));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
