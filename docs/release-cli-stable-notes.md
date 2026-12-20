@@ -1,5 +1,13 @@
 # Stable CLI change notes
 
+## CLI 0.47.12
+
+- Binds exact live companion packages `@aikdna/kdna-core@0.37.18` and `@aikdna/kdna-read@0.13.12` (Container `0.6.0`, unified `16 MiB` container / `24 MiB` decoded payload ceilings, `REALITY_FIRST_PREAMBLE`, and `protected-host-crypto` slot bounds) while preserving 100% backward compatibility on the `0.47.x` line (26-line slim default `--help`, 30 top-level commands under `kdna help --all`).
+- Adds `precedence_notice` (`Reality > File`) to `kdna read` JSON outputs (including `--compact`, `--all`, `--mode overview`, `--mode exact_selection`, `--mode catalog`, and `--session`) while keeping `--view raw` untouched.
+- Enforces a 32 KiB emitted-payload byte ceiling (`--max-all-bytes`, default `32768`) on `kdna read --all` across every view and format (`human`, `compact`, `body`, `full`, `raw`), failing closed with `KDNA_READ_ALL_TOO_LARGE` when exceeded.
+- Adds opt-in `kdna pull --allow-private-index` (with explicit `--index-url` only) for enterprise RFC-1918 / IPv6 ULA HTTPS mirrors while permanently blocking loopback and cloud metadata endpoints (`169.254/16`, `fd00:ec2::254`, `fe80::/10`), and classifies Windows PowerShell CLM/WDAC failures on `--password-keychain` as `KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE`.
+- Extends `kdna extract-trace` raw-ore ingestion to ChatGPT/Claude JSON exports, Claude Code/Codex `.jsonl` logs (with fail-closed truncated-line handling), Chat Memo exports, and Markdown headings with `kdna.provenance.sources/1.0.0`, and adds hidden `kdna hub-manifest` for zero-transcription `kdna.hub.entry/1` Hub submission manifests.
+
 ## CLI 0.47.11
 
 - Retains exact companion packages `@aikdna/kdna-core@0.37.17` and `@aikdna/kdna-read@0.13.11` (Container `0.6.0`) with 100% backward compatibility on the `0.47.x` line (26-line slim default `--help`, 29 top-level commands, `--allow-*` silent aliases, TTY vs piped JSON defaults, and `--password-cmd` security).

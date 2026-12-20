@@ -1,7 +1,7 @@
 # Native CLI Read guide
 
-This guide covers CLI `0.47.11` and its exact native Core `0.37.17` and Read
-`0.13.11` archives.
+This guide covers CLI `0.47.12` and its exact native Core `0.37.18` and Read
+`0.13.12` archives.
 Use the [binding](../public-contract-binding.json) and
 [installation instructions](../README.md#offline-verification--contract-boundaries)
 together; a matching version string alone is insufficient.

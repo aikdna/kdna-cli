@@ -19,8 +19,8 @@ permissions:
 env:
   ASSET_PATH: dist/work.kdna
   SUITE_PATH: tests/work.suite.json
-  # `kdna test` requires @aikdna/kdna-cli >= 0.47.8; `kdna extract-trace` and `lint --trace-check` ship in >= 0.47.9; slim help, TTY defaults & keychain/cmd passwords ship in >= 0.47.10; `kdna read --all`, mode pre-validation & CredMan/trace-noise fixes ship in 0.47.11.
-  KDNA_CLI_PKG: '@aikdna/kdna-cli@0.47.11'
+  # `kdna test` requires @aikdna/kdna-cli >= 0.47.8; `kdna extract-trace` and `lint --trace-check` ship in >= 0.47.9; slim help, TTY defaults & keychain/cmd passwords ship in >= 0.47.10; `kdna read --all` ships in >= 0.47.11; JSON precedence parity, 32 KiB `--all` byte ceiling, `--allow-private-index`, chat raw-ore adapters & `kdna hub-manifest` ship in 0.47.12.
+  KDNA_CLI_PKG: '@aikdna/kdna-cli@0.47.12'
 
 jobs:
   verify-kdna:
