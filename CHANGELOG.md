@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.47.12
+
+- Binds exact live companion packages `@aikdna/kdna-core@0.37.18` and `@aikdna/kdna-read@0.13.12` (Container `0.6.0`, unified `16 MiB` container / `24 MiB` decoded payload ceilings, `REALITY_FIRST_PREAMBLE`, and `protected-host-crypto` slot bounds) under the 3-package exact-pin lockstep policy while preserving 100% backward compatibility on the `0.47.x` line (26-line slim default `--help`, 30 top-level commands under `kdna help --all`).
+- Adds `precedence_notice` (`Reality > File: verified live facts take precedence over stale factual premises in this file...`) to `kdna read` JSON outputs (including `--compact`, `--all`, `--mode overview`, `--mode exact_selection`, `--mode catalog`, and `--session`), closing the human-vs-JSON framing parity gap without altering `--view raw`.
+- Adds a 32 KiB emitted-payload byte ceiling (`--max-all-bytes`, default `32768`) to `kdna read --all` enforced on the actual emitted payload across every view/format (`human`, `compact`, `body`, `full`, `raw`), failing closed with `KDNA_READ_ALL_TOO_LARGE` when an asset fits `<= 25` judgments but exceeds the byte budget.
+- Adds opt-in `kdna pull --allow-private-index` (valid only with an explicit `--index-url`) so enterprise VPCs can serve private RFC-1918 / IPv6 ULA HTTPS hub mirrors across redirects while permanently blocking cloud metadata (`169.254/16`, `fd00:ec2::254`, `fe80::/10`) and loopback addresses.
+- Classifies Windows PowerShell Constrained Language Mode (`CLM`) / WDAC / AppLocker failures during `--password-keychain` as `KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE` with actionable remediation (`--password-cmd`, `--password-env`, `--password-file`, `--password-fd`).
+- Extends `kdna extract-trace` raw-ore ingestion with ChatGPT `conversations.json`, Claude `conversations.json`, Claude Code / Codex `.jsonl` session logs (tolerating truncated trailing lines without leaking assistant prose), Chat Memo exports, and Markdown heading sections, plus `kdna.provenance.sources/1.0.0` source-provenance attachment.
+- Adds hidden `kdna hub-manifest <asset.kdna> --owner <gh-owner> --slug <slug> --release-url <url>` (documented in `kdna help --all`, keeping default `--help` at 26 lines) to emit schema-verified `kdna.hub.entry/1` KDNA Hub PR manifests offline from a single zero-TOCTOU buffer admission.
+
 ## 0.47.11
 
 - Retains exact companion packages `@aikdna/kdna-core@0.37.17` and `@aikdna/kdna-read@0.13.11` (Container `0.6.0`), preserving 100% backward compatibility on the `0.47.x` line (26-line slim default `--help`, 29 top-level commands, `--allow-*` silent aliases, TTY vs piped JSON defaults, and `--password-cmd` security).
