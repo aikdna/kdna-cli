@@ -249,7 +249,126 @@ test('0.47.11 Feature 4: kdna read --all reads <= 25 judgments in one step (pres
     const readHelp = runCli(['read', '--help']);
     assert.equal(readHelp.status, 0);
     assert.match(readHelp.stdout, /--all/);
+    assert.match(readHelp.stdout, /--max-all-bytes/);
     assert.match(readHelp.stdout, /KDNA_READ_ALL_LIMIT_EXCEEDED/);
+    assert.match(readHelp.stdout, /KDNA_READ_ALL_TOO_LARGE/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('byte-bounded kdna read --all rejects >32 KiB exemplars with KDNA_READ_ALL_TOO_LARGE and honors --max-all-bytes override', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-read-all-bytes-'));
+  try {
+    // 1. Pre-validation BEFORE touching file: --max-all-bytes requires --all, must be positive int, disallowed with --session
+    const missingFile = path.join(dir, 'nonexistent.kdna');
+    const withoutAll = runCli(['read', missingFile, '--max-all-bytes', '65536']);
+    assert.equal(withoutAll.status, 2, withoutAll.stdout);
+    assert.equal(JSON.parse(withoutAll.stdout).code, 'KDNA_ARGUMENT_INVALID');
+    assert.equal(JSON.parse(withoutAll.stdout).diagnostic.reason, 'max_all_bytes_requires_all');
+
+    for (const badVal of ['0', '-100', 'abc', '32.5']) {
+      const badRes = runCli(['read', missingFile, '--all', '--max-all-bytes', badVal]);
+      assert.equal(badRes.status, 2, `expected exit 2 for --max-all-bytes ${badVal}: ${badRes.stdout}`);
+      assert.equal(JSON.parse(badRes.stdout).code, 'KDNA_ARGUMENT_INVALID');
+      assert.equal(JSON.parse(badRes.stdout).diagnostic.reason, 'invalid_max_all_bytes');
+    }
+
+    const withSession = runCli(['read', missingFile, '--session', '--max-all-bytes', '65536']);
+    assert.equal(withSession.status, 2, withSession.stdout);
+    assert.equal(JSON.parse(withSession.stdout).code, 'KDNA_ARGUMENT_INVALID');
+    assert.equal(JSON.parse(withSession.stdout).diagnostic.reason, 'flag_not_allowed_with_session');
+
+    // 2. Build a dense 20-judgment exemplar (<= 25 judgments, but > 32,768 bytes in BOTH compact JSON and human output)
+    const denseJudgments = [];
+    const denseBlock = 'Always verify concrete live evidence, regression tests, security boundaries, and rollback paths before shipping changes to production workloads. '.repeat(12);
+    for (let i = 1; i <= 20; i++) {
+      denseJudgments.push({
+        id: `dense:j-${String(i).padStart(2, '0')}`,
+        focus: `Dense production engineering guardrail #${i}`,
+        statement: `Rule #${i}: ${denseBlock}`,
+        applies_when: `Applies to production change review stage #${i} across critical services.`,
+        boundaries: `Boundary #${i}: only synthetic isolated unit tests may bypass live telemetry verification.`,
+        misuse: [`Misuse #${i}: treating a passing mock test as proof of live production safety.`],
+        method: {
+          term: 'experience',
+          roles: {
+            lesson: `Incident #${i} demonstrated silent failure when guardrail #${i} was omitted. ${denseBlock.slice(0, 300)}`,
+          },
+        },
+        reasons: [`Reason #${i}: protects operator trust and deterministic rollback guarantees.`],
+      });
+    }
+    const denseDraft = {
+      format: 'kdna.draft/1',
+      asset: {
+        id: 'dense-exemplar-20',
+        version: '1.0.0',
+        title: 'Dense 20-Judgment Exemplar',
+        summary: 'Synthetic dense 20-judgment asset exceeding 32 KiB projected output.',
+        language: 'en',
+      },
+      actors: [{ id: 'author', name: 'Test Author' }],
+      scope: 'Regression coverage for byte-bounded kdna read --all.',
+      highest_question: 'How should dense <=25 judgment works avoid blowing agent context windows?',
+      judgments: denseJudgments,
+    };
+    const denseAsset = createAssetFromDraft(dir, 'dense-20', denseDraft);
+
+    // Default --all (piped JSON, --compact, AND --format human) MUST fail closed with KDNA_READ_ALL_TOO_LARGE
+    const denseJson = runCli(['read', denseAsset, '--all']);
+    assert.equal(denseJson.status, 1, denseJson.stdout);
+    const parsedDenseJson = JSON.parse(denseJson.stdout);
+    assert.equal(parsedDenseJson.status, 'rejected');
+    assert.equal(parsedDenseJson.code, 'KDNA_READ_ALL_TOO_LARGE');
+    assert.equal(parsedDenseJson.max_all_bytes, 32768);
+    assert.ok(parsedDenseJson.projected_bytes > 32768, `expected projected_bytes > 32768, got ${parsedDenseJson.projected_bytes}`);
+    assert.equal(parsedDenseJson.judgment_count, 20);
+    assert.equal(parsedDenseJson.action_authorized, false);
+    assert.match(parsedDenseJson.message, /catalog/);
+    assert.match(parsedDenseJson.message, /exact_selection/);
+    assert.match(parsedDenseJson.message, /--max-all-bytes/);
+
+    const denseCompact = runCli(['read', denseAsset, '--all', '--compact']);
+    assert.equal(denseCompact.status, 1, denseCompact.stdout);
+    const parsedDenseCompact = JSON.parse(denseCompact.stdout);
+    assert.equal(parsedDenseCompact.code, 'KDNA_READ_ALL_TOO_LARGE');
+    assert.equal(parsedDenseCompact.projected_bytes, parsedDenseJson.projected_bytes);
+
+    const denseHuman = runCli(['read', denseAsset, '--all', '--format', 'human']);
+    assert.equal(denseHuman.status, 1, denseHuman.stdout);
+    assert.match(denseHuman.stdout, /KDNA_READ_ALL_TOO_LARGE/);
+    assert.match(denseHuman.stdout, /--mode catalog/);
+    assert.match(denseHuman.stdout, /--max-all-bytes/);
+
+    // Explicit --max-all-bytes override succeeds cleanly across JSON, --compact, and --format human
+    const overrideCap = String(parsedDenseCompact.projected_bytes + 1024);
+    const okOverrideCompact = runCli(['read', denseAsset, '--all', '--compact', '--max-all-bytes', overrideCap]);
+    assert.equal(okOverrideCompact.status, 0, okOverrideCompact.stdout + okOverrideCompact.stderr);
+    const okCompactJson = JSON.parse(okOverrideCompact.stdout);
+    assert.equal(okCompactJson.judgments.length, 20);
+    assert.match(okCompactJson.precedence_notice, /^Reality > File:/);
+
+    const okOverrideHuman = runCli(['read', denseAsset, '--all', '--format', 'human', '--max-all-bytes', overrideCap]);
+    assert.equal(okOverrideHuman.status, 0, okOverrideHuman.stdout + okOverrideHuman.stderr);
+    assert.match(okOverrideHuman.stdout, /Reality > File:/);
+    assert.match(okOverrideHuman.stdout, /dense:j-20/);
+
+    // Tight custom --max-all-bytes also bounds small assets deterministically
+    const smallDraft = path.join(dir, 'small-graph.draft.json');
+    const smallAsset = path.join(dir, 'small-graph.kdna');
+    assert.equal(runCli(['init', '--template', 'graph', '--example', '--output', smallDraft]).status, 0);
+    assert.equal(runCli(['create', '--draft', smallDraft, '--output', smallAsset]).status, 0);
+    const tightRes = runCli(['read', smallAsset, '--all', '--compact', '--max-all-bytes', '2000']);
+    assert.equal(tightRes.status, 1, tightRes.stdout);
+    const tightJson = JSON.parse(tightRes.stdout);
+    assert.equal(tightJson.code, 'KDNA_READ_ALL_TOO_LARGE');
+    assert.equal(tightJson.max_all_bytes, 2000);
+
+    // kdna explain documents KDNA_READ_ALL_TOO_LARGE
+    const exp = runCli(['explain', 'KDNA_READ_ALL_TOO_LARGE']);
+    assert.equal(exp.status, 0, exp.stdout);
+    assert.equal(JSON.parse(exp.stdout).status, 'ok');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

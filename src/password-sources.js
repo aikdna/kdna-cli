@@ -16,9 +16,13 @@ const FORBIDDEN_CMD_CHARS = new Set([';', '|', '&', '`', '>', '<', '\n', '\r', '
 
 // Static PowerShell script for native Win32 CredMan lookup (advapi32.dll CredReadW).
 // Reads target strictly from env var KDNA_CREDMAN_TARGET (zero string interpolation).
+// Exit codes: 2 = missing env var, 44 = entry not found, 45 = corrupt/invalid blob,
+// 46 = Constrained Language Mode / WDAC / AppLocker / Add-Type unavailable.
 const WIN32_CREDMAN_SCRIPT = [
-  '$t = [Environment]::GetEnvironmentVariable("KDNA_CREDMAN_TARGET")',
+  'if ($ExecutionContext.SessionState.LanguageMode -ne "FullLanguage") { exit 46 }',
+  '$t = $env:KDNA_CREDMAN_TARGET',
   'if ([string]::IsNullOrEmpty($t)) { exit 2 }',
+  'try {',
   'Add-Type -TypeDefinition @"',
   'using System;',
   'using System.Runtime.InteropServices;',
@@ -46,7 +50,8 @@ const WIN32_CREDMAN_SCRIPT = [
   '    } finally { CredFree(ptr); }',
   '  }',
   '}',
-  '"@',
+  '"@ -ErrorAction Stop',
+  '} catch { exit 46 }',
   '$b = [KdnaCredMan]::ReadGeneric($t)',
   'if ($null -eq $b -or $b.Length -eq 0) { exit 44 }',
   '$utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)',
@@ -103,6 +108,39 @@ function makeCodeError(code, reason) {
   err.code = code;
   if (reason) err.reason = reason;
   return err;
+}
+
+const WIN32_CLM_WDAC_PATTERNS = Object.freeze([
+  'constrainedlanguage',
+  'constrained language',
+  'not supported in this language mode',
+  'cannot add type',
+  'add-type',
+  'applocker',
+  'application control',
+  'wdac',
+  'code integrity',
+  'csc.exe',
+  'blocked by group policy',
+  'restricted by your system administrator',
+]);
+
+function classifyWin32CredManFailure(err) {
+  if (!err || typeof err !== 'object') return null;
+  if (err.status === 46) return 'win32_powershell_clm_or_wdac_blocked';
+  if (err.code === 'EACCES' || err.code === 'EPERM') return 'win32_powershell_blocked';
+  const rawStderr = Buffer.isBuffer(err.stderr)
+    ? err.stderr.toString('utf8', 0, Math.min(err.stderr.length, 4096))
+    : (typeof err.stderr === 'string' ? err.stderr.slice(0, 4096) : '');
+  const rawMsg = typeof err.message === 'string' ? err.message.slice(0, 4096) : '';
+  const combined = `${rawStderr}\n${rawMsg}`.toLowerCase();
+  if (WIN32_CLM_WDAC_PATTERNS.some(pat => combined.includes(pat))) {
+    return 'win32_powershell_clm_or_wdac_blocked';
+  }
+  if (Number.isInteger(err.status) && err.status !== 0 && err.status !== 44 && err.status !== 45) {
+    return 'win32_credman_unavailable';
+  }
+  return null;
 }
 
 function scrubChildError(err) {
@@ -349,9 +387,13 @@ function resolvePasswordKeychain(spec, {
       windowsHide: true,
     });
   } catch (err) {
+    const win32UnavailableReason = platform === 'win32' ? classifyWin32CredManFailure(err) : null;
     scrubChildError(err);
     if (err && err.code === 'ENOENT') {
       throw makeCodeError('KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE', 'keychain_tool_unavailable');
+    }
+    if (err && (err.code === 'EACCES' || err.code === 'EPERM')) {
+      throw makeCodeError('KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE', win32UnavailableReason || 'keychain_tool_blocked');
     }
     if (err && (err.code === 'ETIMEDOUT' || err.killed === true)) {
       throw makeCodeError('KDNA_PASSWORD_CMD_TIMEOUT', 'keychain_timeout');
@@ -359,8 +401,16 @@ function resolvePasswordKeychain(spec, {
     if (err && (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || err.code === 'ENOBUFS')) {
       throw makeCodeError('KDNA_PASSWORD_INVALID', 'secret_too_long');
     }
-    if (platform === 'win32' && err && err.status === 45) {
-      throw makeCodeError('KDNA_PASSWORD_INVALID', 'invalid_credman_blob');
+    if (platform === 'win32') {
+      if (err && err.status === 45) {
+        throw makeCodeError('KDNA_PASSWORD_INVALID', 'invalid_credman_blob');
+      }
+      if (err && err.status === 44) {
+        throw makeCodeError('KDNA_PASSWORD_KEYCHAIN_NOT_FOUND', 'keychain_lookup_failed');
+      }
+      if (win32UnavailableReason) {
+        throw makeCodeError('KDNA_PASSWORD_KEYCHAIN_UNAVAILABLE', win32UnavailableReason);
+      }
     }
     throw makeCodeError('KDNA_PASSWORD_KEYCHAIN_NOT_FOUND', 'keychain_lookup_failed');
   }

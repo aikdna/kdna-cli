@@ -355,22 +355,40 @@ test('1-sentence Reality > File header appears cleanly on kdna read --format hum
       assert.equal(noWrapRes.text.includes(expectedSentence), true, `Missing unbroken reality header (--no-wrap) for ${args.join(' ')}:\n${noWrapRes.text}`);
     }
 
-    // 2. JSON / raw / compact outputs remain untouched
+    // 2. JSON body / compact / overview / multi-asset outputs carry exact `precedence_notice` parity with MCP 0.9.3
     for (const args of [
       ['read', asset.assetPath, '--mode', 'catalog', '--allow-read', '--format', 'json'],
+      ['read', asset.assetPath, '--mode', 'exact_selection', '--judgment-id', 'j:first', '--allow-read', '--format', 'json'],
       ['read', asset.assetPath, '--mode', 'exact_selection', '--judgment-id', 'j:first', '--allow-read', '--compact'],
-      ['read', asset.assetPath, '--mode', 'exact_selection', '--judgment-id', 'j:first', '--allow-read', '--view', 'raw'],
+      ['read', asset.assetPath, '--mode', 'overview', '--allow-read', '--format', 'json'],
+      ['read', '--assets', asset.assetPath, '--mode', 'catalog', '--allow-read', '--format', 'json'],
+      ['read', '--assets', asset.assetPath, '--mode', 'overview', '--allow-read', '--format', 'json'],
     ]) {
       const res = await invoke(args);
       assert.equal(res.code, 0, res.text);
       assert.ok(res.json && typeof res.json === 'object');
+      assert.equal(res.json.precedence_notice, expectedSentence, `Missing precedence_notice for ${args.join(' ')}`);
+    }
+
+    // 2b. --view raw and --view full outputs remain completely untouched
+    for (const args of [
+      ['read', asset.assetPath, '--mode', 'exact_selection', '--judgment-id', 'j:first', '--allow-read', '--view', 'raw'],
+      ['read', asset.assetPath, '--mode', 'exact_selection', '--judgment-id', 'j:first', '--allow-read', '--view', 'full'],
+    ]) {
+      const res = await invoke(args);
+      assert.equal(res.code, 0, res.text);
+      assert.ok(res.json && typeof res.json === 'object');
+      assert.equal(Object.hasOwn(res.json, 'precedence_notice'), false, `--view raw/full must not inject precedence_notice for ${args.join(' ')}`);
       assert.equal(res.text.includes(expectedSentence), false);
     }
 
-    // 3. Rejection output does NOT emit the header
+    // 3. Rejection output (human & JSON) does NOT emit the header
     const missing = await invoke(['read', path.join(dir, 'missing.kdna'), '--mode', 'catalog', '--format', 'human']);
     assert.equal(missing.code, 1);
     assert.equal(missing.text.replace(/\s+/g, ' ').includes(expectedSentence), false);
+    const missingJson = await invoke(['read', path.join(dir, 'missing.kdna'), '--mode', 'catalog', '--format', 'json']);
+    assert.equal(missingJson.code, 1);
+    assert.equal(Object.hasOwn(missingJson.json, 'precedence_notice'), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
