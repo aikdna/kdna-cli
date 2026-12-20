@@ -15,7 +15,7 @@ test("default help is slim (<= 35 lines) and read help / help --all separate who
   const slimLines = slim.stdout.trimEnd().split("\n");
   assert.ok(slimLines.length <= 35, `expected <= 35 lines, got ${slimLines.length}`);
   assert.ok(Buffer.byteLength(slim.stdout, "utf8") < 2048, "expected slim help < 2 KB");
-  assert.ok(slim.stdout.includes('Run "kdna help --all" to see all 29 commands.'));
+  assert.ok(slim.stdout.includes('Run "kdna help --all" to see all 30 commands.'));
 
   for (const args of [["read", "--help"], ["help", "read"], ["help", "--all"]]) {
     const result = spawnSync(process.execPath, [bin, ...args], { encoding: "utf8" });

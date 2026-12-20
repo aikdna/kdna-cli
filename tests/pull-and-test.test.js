@@ -17,6 +17,8 @@ const {
   resolveAndValidateRemoteAddresses,
   createPinnedLookup,
   pullAsset,
+  normalizeSpdxLicense,
+  validateHubReleaseUrl,
 } = require('../src/pull.js');
 const { buildJudgmentCorpusMap } = require('../src/test-suite.js');
 
@@ -1425,6 +1427,363 @@ test('kdna pull --allow-private-index: opt-in RFC-1918/ULA enterprise VPC across
       assert.equal(blockedRedir.code, 'KDNA_PULL_INSECURE_TRANSPORT');
       assert.deepEqual(seen, ['https://hub.corp.internal/index.json']);
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('kdna hub-manifest: URL/SPDX validation, EN/ZH single-language kdna.hub.entry/1 generation, --out/human, provenance, and fail-closed gates', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-hub-manifest-'));
+  try {
+    // 1. SPDX normalization unit checks
+    assert.equal(normalizeSpdxLicense('Apache-2.0'), 'Apache-2.0');
+    assert.equal(normalizeSpdxLicense('CC BY 4.0'), 'CC-BY-4.0');
+    assert.equal(normalizeSpdxLicense('CC BY-NC-SA 4.0'), 'CC-BY-NC-SA-4.0');
+    assert.equal(normalizeSpdxLicense('CC0 1.0'), 'CC0-1.0');
+    assert.equal(normalizeSpdxLicense('MIT OR Apache-2.0'), 'MIT OR Apache-2.0');
+    assert.equal(normalizeSpdxLicense('All Rights Reserved!'), null);
+
+    // 2. validateHubReleaseUrl matrix (valid immutable coordinates vs rejected floating/unsafe URLs)
+    const sha40 = 'a'.repeat(40);
+    const ghDownload = validateHubReleaseUrl('https://github.com/alice/my-skill/releases/download/v1.2.0/my-skill.kdna');
+    assert.equal(ghDownload.ok, true);
+    assert.equal(ghDownload.downloadUrl, 'https://github.com/alice/my-skill/releases/download/v1.2.0/my-skill.kdna');
+    assert.equal(ghDownload.repositoryUrl, 'https://github.com/alice/my-skill');
+    assert.equal(ghDownload.releaseUrl, 'https://github.com/alice/my-skill/releases/tag/v1.2.0');
+    assert.equal(ghDownload.filename, 'my-skill.kdna');
+
+    const ghTag = validateHubReleaseUrl('https://github.com/alice/my-skill/releases/tag/v1.2.0', 'my-skill.kdna');
+    assert.equal(ghTag.ok, true);
+    assert.equal(ghTag.downloadUrl, 'https://github.com/alice/my-skill/releases/download/v1.2.0/my-skill.kdna');
+    assert.equal(ghTag.releaseUrl, 'https://github.com/alice/my-skill/releases/tag/v1.2.0');
+
+    const ghCommit = validateHubReleaseUrl(`https://github.com/alice/my-skill/commit/${sha40}`, 'my-skill.kdna');
+    assert.equal(ghCommit.ok, true);
+    assert.equal(ghCommit.downloadUrl, `https://github.com/alice/my-skill/raw/${sha40}/my-skill.kdna`);
+    assert.equal(ghCommit.releaseUrl, `https://github.com/alice/my-skill/commit/${sha40}`);
+
+    const rawGh = validateHubReleaseUrl(`https://raw.githubusercontent.com/alice/my-skill/${sha40}/dist/my-skill.kdna`);
+    assert.equal(rawGh.ok, true);
+    assert.equal(rawGh.repositoryUrl, 'https://github.com/alice/my-skill');
+    assert.equal(rawGh.releaseUrl, `https://github.com/alice/my-skill/commit/${sha40}`);
+    assert.equal(rawGh.filename, 'my-skill.kdna');
+
+    const dlUrl = validateHubReleaseUrl('https://dl.aikdna.com/exemplars/code-review/1.0.2/code-review-1.0.2.kdna');
+    assert.equal(dlUrl.ok, true);
+    assert.equal(dlUrl.filename, 'code-review-1.0.2.kdna');
+    assert.equal(dlUrl.releaseUrl, null);
+
+    for (const badUrl of [
+      'http://github.com/alice/my-skill/releases/download/v1.0.0/my-skill.kdna',
+      'https://user:pass@github.com/alice/my-skill/releases/download/v1.0.0/my-skill.kdna',
+      'https://github.com:8443/alice/my-skill/releases/download/v1.0.0/my-skill.kdna',
+      'https://evil.example.com/alice/my-skill/releases/download/v1.0.0/my-skill.kdna',
+      'https://github.com/alice/my-skill/releases/download/latest/my-skill.kdna',
+      'https://raw.githubusercontent.com/alice/my-skill/main/my-skill.kdna',
+      'https://raw.githubusercontent.com/alice/my-skill/master/my-skill.kdna',
+      'https://github.com/alice/my-skill/raw/refs/heads/main/my-skill.kdna',
+      `https://raw.githubusercontent.com/alice/my-skill/${sha40}/../secret.kdna`,
+      `https://raw.githubusercontent.com/alice/my-skill/${sha40}/%2e%2e/secret.kdna`,
+      'https://github.com/alice/my-skill/releases/download/v1%2fmain/my-skill.kdna',
+      'https://github.com/alice/my-skill/releases/tag/v1.0.0', // missing fallback filename
+    ]) {
+      const bad = validateHubReleaseUrl(badUrl);
+      assert.equal(bad.ok, false, `Expected URL rejection for ${badUrl}`);
+    }
+
+    // 3. Build a clean EN .kdna asset (3 judgments, 2 relations incl. 1 conflict brake, closure_status === "clean")
+    const enDraftPath = path.join(dir, 'en.draft.json');
+    const enKdnaPath = path.join(dir, 'ci-gate-work.kdna');
+    assert.equal((await invoke(['init', '--template', 'graph', '--example', '--output', enDraftPath])).code, 0);
+    const enDraft = JSON.parse(fs.readFileSync(enDraftPath, 'utf8'));
+    enDraft.asset.id = 'ci-gate-work';
+    enDraft.asset.version = '1.2.0';
+    enDraft.asset.keywords = ['CI Gate', 'Code Review', 'ci-gate'];
+    enDraft.asset.license = { identifier: 'CC BY 4.0' };
+    enDraft.actors = [{ id: 'author', name: 'Alice Eng', kind: 'person' }];
+    enDraft.creator = 'author';
+    fs.writeFileSync(enDraftPath, JSON.stringify(enDraft, null, 2));
+    assert.equal((await invoke(['create', '--draft', enDraftPath, '--output', enKdnaPath])).code, 0);
+
+    const lintRes = await invoke(['lint', enKdnaPath, '--closure', '--allow-read', '--json']);
+    assert.equal(lintRes.code, 0, lintRes.text);
+    assert.equal(lintRes.json.closure.status, 'clean');
+
+    const fixedNow = '2026-12-20T08:15:30.987Z';
+    const pipedRes = await invoke([
+      'hub-manifest', enKdnaPath,
+      '--owner', 'alice-dev',
+      '--slug', 'ci-gate-work',
+      '--release-url', 'https://github.com/alice-dev/ci-gate-work/releases/tag/v1.2.0',
+      '--category', 'engineering-fde',
+      '--now', fixedNow,
+    ]);
+    assert.equal(pipedRes.code, 0, pipedRes.text);
+    const entry = pipedRes.json;
+    assert.ok(entry && typeof entry === 'object');
+
+    // Strict additionalProperties: false check on root & verified_metrics (no CLI wrapper keys, no precedence_notice)
+    const allowedTopKeys = new Set([
+      'schema_version', 'owner', 'slug', 'asset_id', 'version', 'status', 'release_state',
+      'takedown_note', 'license', 'category', 'trust_tier', 'author', 'repository_url',
+      'release_url', 'title', 'summary', 'highest_question', 'tags', 'provenance_sources',
+      'doi', 'benchmark', 'editions', 'verified_metrics',
+    ]);
+    for (const k of Object.keys(entry)) {
+      assert.ok(allowedTopKeys.has(k), `Unexpected root key "${k}" in kdna.hub.entry/1 output`);
+    }
+    assert.equal(entry.schema_version, 'kdna.hub.entry/1');
+    assert.equal(entry.owner, 'alice-dev');
+    assert.equal(entry.slug, 'ci-gate-work');
+    assert.equal(entry.asset_id, 'asset:ci-gate-work');
+    assert.equal(entry.version, '1.2.0');
+    assert.equal(entry.status, 'active');
+    assert.equal(entry.release_state, 'live');
+    assert.equal(entry.takedown_note, null);
+    assert.equal(entry.license, 'CC-BY-4.0');
+    assert.equal(entry.category, 'engineering-fde');
+    assert.equal(entry.trust_tier, 'structure-verified');
+    assert.deepEqual(entry.author, { name: 'Alice Eng', github: 'alice-dev' });
+    assert.equal(entry.repository_url, 'https://github.com/alice-dev/ci-gate-work');
+    assert.equal(entry.release_url, 'https://github.com/alice-dev/ci-gate-work/releases/tag/v1.2.0');
+    assert.deepEqual(Object.keys(entry.title), ['en']);
+    assert.deepEqual(Object.keys(entry.summary), ['en']);
+    assert.deepEqual(Object.keys(entry.highest_question), ['en']);
+    assert.deepEqual(entry.tags, ['ci-gate', 'code-review']);
+    assert.equal(entry.editions.length, 1);
+    assert.deepEqual(entry.editions[0], {
+      lang: 'en',
+      filename: 'ci-gate-work.kdna',
+      url: 'https://github.com/alice-dev/ci-gate-work/releases/download/v1.2.0/ci-gate-work.kdna',
+      sha256: sha256Hex(enKdnaPath),
+      size_bytes: fs.statSync(enKdnaPath).size,
+    });
+    assert.match(entry.editions[0].sha256, /^[0-9a-f]{64}$/);
+    const vmKeys = new Set([
+      'container_version', 'judgment_count', 'max_closure_judgment_count', 'max_catalog_ratio',
+      'closure_status', 'error_count', 'system_warning_count', 'craft_advisory_count',
+      'cli_version', 'verified_at',
+    ]);
+    assert.deepEqual(new Set(Object.keys(entry.verified_metrics)), vmKeys);
+    assert.equal(entry.verified_metrics.container_version, '0.6.0');
+    assert.equal(entry.verified_metrics.judgment_count, lintRes.json.judgment_count);
+    assert.equal(entry.verified_metrics.max_closure_judgment_count, lintRes.json.closure.max_closure_judgment_count);
+    assert.equal(entry.verified_metrics.max_catalog_ratio, lintRes.json.closure.max_catalog_ratio);
+    assert.equal(entry.verified_metrics.closure_status, 'clean');
+    assert.equal(entry.verified_metrics.error_count, 0);
+    assert.equal(entry.verified_metrics.system_warning_count, 0);
+    assert.equal(entry.verified_metrics.craft_advisory_count, lintRes.json.craft_advisories.length);
+    assert.match(entry.verified_metrics.cli_version, /^[0-9]+\.[0-9]+\.[0-9]+$/);
+    assert.equal(entry.verified_metrics.verified_at, '2026-12-20T08:15:30Z');
+
+    // 4. --out writes pure kdna.hub.entry/1 JSON to disk & stdout carries asset_uid, relation_count, conflict_count
+    const outFile = path.join(dir, 'ci-gate-work.hub.json');
+    const savedRes = await invoke([
+      'hub-manifest', enKdnaPath,
+      '--owner', 'alice-dev',
+      '--slug', 'ci-gate-work',
+      '--release-url', 'https://github.com/alice-dev/ci-gate-work/releases/download/v1.2.0/ci-gate-work.kdna',
+      '--out', outFile,
+      '--now', fixedNow,
+    ]);
+    assert.equal(savedRes.code, 0, savedRes.text);
+    assert.equal(savedRes.json.status, 'saved');
+    assert.equal(savedRes.json.metrics.judgment_count, 3);
+    assert.equal(savedRes.json.metrics.relation_count, 2);
+    assert.equal(savedRes.json.metrics.conflict_count, 1);
+    assert.ok(typeof savedRes.json.asset.asset_uid === 'string' && savedRes.json.asset.asset_uid.length > 0);
+    const writtenJson = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+    assert.equal(writtenJson.schema_version, 'kdna.hub.entry/1');
+    assert.equal(writtenJson.editions[0].sha256, sha256Hex(enKdnaPath));
+    assert.equal(Object.hasOwn(writtenJson, 'metrics'), false);
+
+    // Refuses to overwrite existing --out file
+    const dupOut = await invoke([
+      'hub-manifest', enKdnaPath,
+      '--owner', 'alice-dev',
+      '--slug', 'ci-gate-work',
+      '--release-url', 'https://github.com/alice-dev/ci-gate-work/releases/tag/v1.2.0',
+      '--out', outFile,
+    ]);
+    assert.equal(dupOut.code, 1);
+    assert.equal(dupOut.json.code, 'KDNA_OUTPUT_EXISTS');
+
+    // Human format surfaces asset_uid, relation/conflict counts, sha256, highest_question
+    const humanRes = await invoke([
+      'hub-manifest', enKdnaPath,
+      '--owner', 'alice-dev',
+      '--slug', 'ci-gate-work',
+      '--release-url', 'https://github.com/alice-dev/ci-gate-work/releases/tag/v1.2.0',
+      '--format', 'human',
+    ]);
+    assert.equal(humanRes.code, 0, humanRes.text);
+    assert.match(humanRes.text, /kdna\.hub\.entry\/1/);
+    assert.match(humanRes.text, /2 relation\(s\) \(1 conflict\)/);
+    assert.match(humanRes.text, new RegExp(sha256Hex(enKdnaPath)));
+    assert.match(humanRes.text, /Highest question:/);
+
+    // 5. Chinese single-language asset emits title.zh / summary.zh / highest_question.zh without requiring en
+    const zhDraftPath = path.join(dir, 'zh.draft.json');
+    const zhKdnaPath = path.join(dir, 'zh-writing-taste.kdna');
+    assert.equal((await invoke(['init', '--lang', 'zh', '--example', '--output', zhDraftPath])).code, 0);
+    assert.equal((await invoke(['create', '--draft', zhDraftPath, '--output', zhKdnaPath])).code, 0);
+    const zhRes = await invoke([
+      'hub-manifest', zhKdnaPath,
+      '--owner', 'zhangling',
+      '--slug', 'zh-writing-taste',
+      '--release-url', 'https://github.com/zhangling/zh-writing-taste/releases/tag/v0.1.0',
+      '--lang', 'zh',
+    ]);
+    assert.equal(zhRes.code, 0, zhRes.text);
+    assert.deepEqual(Object.keys(zhRes.json.title), ['zh']);
+    assert.deepEqual(Object.keys(zhRes.json.summary), ['zh']);
+    assert.equal(zhRes.json.editions[0].lang, 'zh');
+
+    // 6. curated-reference requires public https:// provenance_sources
+    const curatedFail = await invoke([
+      'hub-manifest', enKdnaPath,
+      '--owner', 'alice-dev',
+      '--slug', 'ci-gate-work',
+      '--release-url', 'https://github.com/alice-dev/ci-gate-work/releases/tag/v1.2.0',
+      '--category', 'curated-reference',
+    ]);
+    assert.equal(curatedFail.code, 1);
+    assert.equal(curatedFail.json.code, 'KDNA_HUB_MANIFEST_INVALID');
+    assert.equal(curatedFail.json.reason, 'provenance_sources_required');
+
+    const refDraftPath = path.join(dir, 'curated.draft.json');
+    const refKdnaPath = path.join(dir, 'curated-ref.kdna');
+    const refDraft = makeRichDraft({ slug: 'curated-ref', ownerLabel: 'Curator', version: '1.0.0', includeConflictEdge: false });
+    refDraft.sources = [{
+      id: 'src:rfc-example',
+      title: 'Public Engineering Standard RFC',
+      identity: 'RFC-9999',
+      uri: 'https://example.org/standards/rfc-9999',
+    }];
+    refDraft.judgments[0].source_refs = ['src:rfc-example'];
+    fs.writeFileSync(refDraftPath, JSON.stringify(refDraft, null, 2));
+    assert.equal((await invoke(['create', '--draft', refDraftPath, '--output', refKdnaPath])).code, 0);
+    const curatedOk = await invoke([
+      'hub-manifest', refKdnaPath,
+      '--owner', 'alice-dev',
+      '--slug', 'curated-ref',
+      '--release-url', 'https://github.com/alice-dev/curated-ref/releases/tag/v1.0.0',
+      '--category', 'curated-reference',
+    ]);
+    assert.equal(curatedOk.code, 0, curatedOk.text);
+    assert.deepEqual(curatedOk.json.provenance_sources, [{
+      title: 'Public Engineering Standard RFC',
+      url: 'https://example.org/standards/rfc-9999',
+      attribution_role: 'primary-public-source',
+    }]);
+
+    // 7. Protected .kdna container fails closed
+    const lockedPath = path.join(dir, 'locked.kdna');
+    process.env.KDNA_HUB_TEST_PW = 'hub-manifest-secret-2026';
+    try {
+      assert.equal((await invoke(['protect', enKdnaPath, '--output', lockedPath, '--password-env', 'KDNA_HUB_TEST_PW'])).code, 0);
+    } finally {
+      delete process.env.KDNA_HUB_TEST_PW;
+    }
+    const lockedFail = await invoke([
+      'hub-manifest', lockedPath,
+      '--owner', 'alice-dev',
+      '--slug', 'locked-work',
+      '--release-url', 'https://github.com/alice-dev/locked-work/releases/tag/v1.0.0',
+    ]);
+    assert.equal(lockedFail.code, 1);
+    assert.equal(lockedFail.json.code, 'KDNA_HUB_MANIFEST_INVALID');
+    assert.equal(lockedFail.json.reason, 'protected_container_refused');
+
+    // 8. Container with system warning OR transitive closure cascade fails closed with KDNA_HUB_MANIFEST_LINT_FAILED
+    const cascadeDraftPath = path.join(dir, 'cascade.draft.json');
+    const cascadeKdnaPath = path.join(dir, 'cascade-work.kdna');
+    const cascadeDraft = makeRichDraft({ slug: 'cascade-work', ownerLabel: 'Cascade Team', version: '1.0.0', includeConflictEdge: true });
+    fs.writeFileSync(cascadeDraftPath, JSON.stringify(cascadeDraft, null, 2));
+    assert.equal((await invoke(['create', '--draft', cascadeDraftPath, '--output', cascadeKdnaPath])).code, 0);
+    const cascadeFail = await invoke([
+      'hub-manifest', cascadeKdnaPath,
+      '--owner', 'alice-dev',
+      '--slug', 'cascade-work',
+      '--release-url', 'https://github.com/alice-dev/cascade-work/releases/tag/v1.0.0',
+    ]);
+    assert.equal(cascadeFail.code, 1);
+    assert.equal(cascadeFail.json.code, 'KDNA_HUB_MANIFEST_LINT_FAILED');
+    assert.equal(cascadeFail.json.reason, 'closure_not_clean');
+
+    const warnDraftPath = path.join(dir, 'warn.draft.json');
+    const warnKdnaPath = path.join(dir, 'warn-work.kdna');
+    const warnDraft = JSON.parse(fs.readFileSync(enDraftPath, 'utf8'));
+    warnDraft.asset.id = 'warn-work';
+    warnDraft.relationships.push({
+      id: 'rel:support-same-pair',
+      kind: 'support',
+      from: warnDraft.relationships.find(r => r.kind === 'conflict').from,
+      to: warnDraft.relationships.find(r => r.kind === 'conflict').to,
+      statement: 'Contradictory support edge on already-conflicting pair.',
+    });
+    fs.writeFileSync(warnDraftPath, JSON.stringify(warnDraft, null, 2));
+    assert.equal((await invoke(['create', '--draft', warnDraftPath, '--output', warnKdnaPath])).code, 0);
+    const warnFail = await invoke([
+      'hub-manifest', warnKdnaPath,
+      '--owner', 'alice-dev',
+      '--slug', 'warn-work',
+      '--release-url', 'https://github.com/alice-dev/warn-work/releases/tag/v1.0.0',
+    ]);
+    assert.equal(warnFail.code, 1);
+    assert.equal(warnFail.json.code, 'KDNA_HUB_MANIFEST_LINT_FAILED');
+    assert.equal(warnFail.json.reason, 'system_warnings_present');
+
+    // 9. Prohibited endorsement / retired brand phrasing fails closed
+    const badBrandDraftPath = path.join(dir, 'brand.draft.json');
+    const badBrandKdnaPath = path.join(dir, 'brand-work.kdna');
+    const badBrandDraft = makeRichDraft({ slug: 'brand-work', ownerLabel: 'Brand Team', version: '1.0.0', includeConflictEdge: false });
+    badBrandDraft.asset.summary = 'Officially endorsed checklist for KDNA ID sign-in flows.';
+    fs.writeFileSync(badBrandDraftPath, JSON.stringify(badBrandDraft, null, 2));
+    assert.equal((await invoke(['create', '--draft', badBrandDraftPath, '--output', badBrandKdnaPath])).code, 0);
+    const brandFail = await invoke([
+      'hub-manifest', badBrandKdnaPath,
+      '--owner', 'alice-dev',
+      '--slug', 'brand-work',
+      '--release-url', 'https://github.com/alice-dev/brand-work/releases/tag/v1.0.0',
+    ]);
+    assert.equal(brandFail.code, 1);
+    assert.equal(brandFail.json.code, 'KDNA_HUB_MANIFEST_INVALID');
+    assert.equal(brandFail.json.reason, 'prohibited_policy_phrasing');
+
+    // 10. Symlink input file fails closed
+    const symPath = path.join(dir, 'symlink.kdna');
+    fs.symlinkSync(enKdnaPath, symPath);
+    const symFail = await invoke([
+      'hub-manifest', symPath,
+      '--owner', 'alice-dev',
+      '--slug', 'ci-gate-work',
+      '--release-url', 'https://github.com/alice-dev/ci-gate-work/releases/tag/v1.2.0',
+    ]);
+    assert.equal(symFail.code, 1);
+    assert.equal(symFail.json.code, 'KDNA_ASSET_INPUT_INVALID');
+
+    // 11. Missing required args, floating ref URL, invalid args fail closed
+    assert.equal((await invoke(['hub-manifest', enKdnaPath])).code, 2);
+    assert.equal((await invoke(['hub-manifest', enKdnaPath, '--owner', 'UPPER', '--slug', 'ok-slug', '--release-url', 'https://github.com/a/b/releases/tag/v1'])).code, 2);
+    assert.equal((await invoke(['hub-manifest', enKdnaPath, '--owner', 'alice', '--slug', 'ok-slug', '--release-url', 'https://github.com/a/b/releases/tag/v1', '--out', 'bad.txt'])).code, 2);
+    const floatFail = await invoke([
+      'hub-manifest', enKdnaPath,
+      '--owner', 'alice-dev',
+      '--slug', 'ci-gate-work',
+      '--release-url', 'https://raw.githubusercontent.com/alice-dev/ci-gate-work/main/ci-gate-work.kdna',
+    ]);
+    assert.equal(floatFail.code, 1);
+    assert.equal(floatFail.json.code, 'KDNA_HUB_MANIFEST_INVALID');
+    assert.equal(floatFail.json.reason, 'floating_ref_rejected');
+
+    // 12. Default --help stays strictly 26 lines and hides hub-manifest; explain covers new error codes
+    const helpRes = await invoke(['--help']);
+    assert.equal(helpRes.code, 0);
+    assert.equal(helpRes.text.trimEnd().split('\n').length, 26);
+    assert.ok(!helpRes.text.includes('hub-manifest'));
+    assert.equal((await invoke(['explain', 'KDNA_HUB_MANIFEST_INVALID'])).code, 0);
+    assert.equal((await invoke(['explain', 'KDNA_HUB_MANIFEST_LINT_FAILED'])).code, 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

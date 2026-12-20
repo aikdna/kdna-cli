@@ -247,7 +247,7 @@ test("-v, subcommand --help/-h, compile placeholder guard, validate-input on sou
   const topHelp = run(["--help"]);
   assert.equal(topHelp.status, 0);
   assert.ok(topHelp.stdout.trimEnd().split("\n").length <= 35);
-  assert.match(topHelp.stdout, /Run "kdna help --all" to see all 29 commands\./);
+  assert.match(topHelp.stdout, /Run "kdna help --all" to see all 30 commands\./);
   const allHelp = run(["help", "--all"]);
   assert.equal(allHelp.status, 0);
   assert.match(allHelp.stdout, /kdna read <asset\.kdna> \[--mode catalog\|overview\|whole_asset\|exact_selection\] \[--budget <bytes>\]/);
