@@ -771,6 +771,18 @@ const ERROR_CODES = Object.freeze({
     summary: '`kdna pull` refused a symbolic link on the destination file or directory.',
     next: 'Pass a canonical regular file or real directory path without symbolic links.',
   },
+  KDNA_HUB_MANIFEST_INVALID: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: '`kdna hub-manifest` could not generate a valid `kdna.hub.entry/1` submission manifest (invalid URL/flag, protected container, size outside 1 KiB..16 MiB, missing provenance sources for curated-reference, or policy violation).',
+    next: 'Fix the reported field, use an immutable HTTPS release URL on github.com/raw.githubusercontent.com/objects.githubusercontent.com/dl.aikdna.com, and retry.',
+  },
+  KDNA_HUB_MANIFEST_LINT_FAILED: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'The `.kdna` container failed KDNA Hub verification gates (`system_warning_count` must be 0 and `closure_status` must be `"clean"`).',
+    next: 'Run `kdna lint <asset.kdna> --closure --format human` to resolve system warnings or closure cascades before submitting to KDNA Hub.',
+  },
   KDNA_TEST_SUITE_INVALID: {
     category: 'authoring',
     exit_code: 2,
@@ -952,6 +964,7 @@ const CONFLICT_REASON_NEXT_STEPS = Object.freeze({
   cannot_combine_positional_file_and_assets: 'Use either a single positional <asset.kdna> or --assets <a.kdna,b.kdna>, not both.',
   cannot_combine_draft_and_authored_file: 'Pass either `--draft <draft.json>` or a positional `<authored.json>`, not both.',
   cannot_combine_out_and_dir: 'Pass either `--out <file.kdna>` or `--dir <dir>`, not both.',
+  cannot_combine_out_and_output: 'Pass either `--out <file.json>` or `--output <file.json>`, not both.',
   multiple_password_sources: 'Provide at most one passphrase source per side.',
   mixed_shared_and_sided_password_sources: 'Use either shared --password-* OR side-specific --left-password-* / --right-password-*, not both.',
   metadata_conflicts_with_password: '`--metadata` reads only the unencrypted outer manifest and takes no password source.',
@@ -3314,6 +3327,34 @@ function renderPull(result, options = {}) {
   ].join('\n');
 }
 
+function renderHubManifest(result, options = {}) {
+  if (!isObject(result) || (result.status !== 'generated' && result.status !== 'saved')) {
+    return renderRejection('hub-manifest', result, options).trimEnd();
+  }
+  const wrapOpts = { noWrap: options?.noWrap === true };
+  const entry = result.manifest ?? {};
+  const m = result.metrics ?? {};
+  const ed = Array.isArray(entry.editions) ? (entry.editions[0] ?? {}) : {};
+  const target = `${entry.owner ?? '?'}/${entry.slug ?? '?'}`;
+  const header = result.status === 'saved' && result.output?.file
+    ? `Saved KDNA Hub manifest (${entry.schema_version ?? 'kdna.hub.entry/1'}) for ${target} -> ${result.output.file}`
+    : `Generated KDNA Hub manifest (${entry.schema_version ?? 'kdna.hub.entry/1'}) for ${target}`;
+  const lines = [
+    header,
+    `  Asset: ${entry.asset_id ?? '?'}@${entry.version ?? '?'}${m.asset_uid ? ` (${m.asset_uid})` : ''} | category=${entry.category ?? '?'} | license=${entry.license ?? '?'}`,
+    `  Edition [${ed.lang ?? '?'}]: ${ed.filename ?? '?'} (${ed.size_bytes ?? 0} bytes, sha256=${ed.sha256 ?? '?'})`,
+    wrap(`  URL: ${ed.url ?? '?'}`, '  ', WIDTH, wrapOpts),
+    `  Verified metrics: ${pluralJudgments(m.judgment_count ?? 0)}, ${m.relation_count ?? 0} relation(s) (${m.conflict_count ?? 0} conflict), closure=${m.closure_status ?? '?'} (max=${m.max_closure_judgment_count ?? '?'}, ratio=${m.max_catalog_ratio ?? '?'}), system_warnings=${m.system_warning_count ?? 0}, craft_advisories=${m.craft_advisory_count ?? 0}`,
+  ];
+  if (m.highest_question) {
+    lines.push(wrap(`  Highest question: ${m.highest_question}`, '  ', WIDTH, wrapOpts));
+  }
+  if (result.status !== 'saved') {
+    lines.push(`  Next: Pass --out registry/${entry.owner ?? '<owner>'}/${entry.slug ?? '<slug>'}.json (or pipe --json) to save the PR manifest.`);
+  }
+  return lines.join('\n');
+}
+
 function renderTest(result, options = {}) {
   if (!isObject(result) || (result.status !== 'passed' && result.status !== 'failed')) {
     return renderRejection('test', result, options).trimEnd();
@@ -3428,6 +3469,7 @@ function renderAttributionCheckHuman(result, options) { return safe(r => renderA
 function renderProposalCheckHuman(result, options) { return safe(r => renderProposalCheck(r, options), result, 'proposal-check'); }
 function renderProposalPackHuman(result, options) { return safe(r => renderProposalPack(r, options), result, 'proposal-pack'); }
 function renderPullHuman(result, options) { return safe(r => renderPull(r, options), result, 'pull'); }
+function renderHubManifestHuman(result, options) { return safe(r => renderHubManifest(r, options), result, 'hub-manifest'); }
 function renderTestHuman(result, options) { return safe(r => renderTest(r, options), result, 'test'); }
 function renderResolveHuman(result, options) { return safe(r => renderResolve(r, options), result, 'resolve'); }
 function renderGitSetupHuman(result, options) { return safe(r => renderGitSetup(r, options), result, 'git-setup'); }
@@ -3459,6 +3501,7 @@ module.exports = {
   renderProposalCheckHuman,
   renderProposalPackHuman,
   renderPullHuman,
+  renderHubManifestHuman,
   renderTestHuman,
   renderResolveHuman,
   renderGitSetupHuman,

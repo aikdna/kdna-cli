@@ -23,7 +23,7 @@ const {
   renderCompileHuman, renderDoctorHuman, renderExplainHuman, renderLintHuman,
   renderExportDraftHuman, renderDraftPatchHuman, renderActivateHuman,
   renderAttributionCheckHuman, renderProposalCheckHuman, renderProposalPackHuman,
-  renderPullHuman, renderTestHuman, renderResolveHuman, renderGitSetupHuman,
+  renderPullHuman, renderHubManifestHuman, renderTestHuman, renderResolveHuman, renderGitSetupHuman,
   compactReadResult, buildReviewDocument,
   renderReviewHuman, ERROR_CODES, pluralJudgments, extractReadingSections, summarizeDeferredFromIndex,
   REALITY_PRECEDENCE_HEADER,
@@ -134,7 +134,7 @@ function authoringGuidance(input,rejected){
 const commands = new Set([
   'init', 'compile', 'validate-input', 'lint', 'create', 'export-draft', 'draft-patch',
   'activate', 'attribution-check', 'proposal-check', 'proposal-pack',
-  'pull', 'test', 'resolve', 'git-setup', 'extract-trace',
+  'pull', 'hub-manifest', 'test', 'resolve', 'git-setup', 'extract-trace',
   'protect', 'unprotect', 'diff', 'review', 'source-open', 'source-pack', 'convert',
   'inspect', 'validate', 'read', 'doctor', 'explain', 'plan', 'load',
 ]);
@@ -165,7 +165,7 @@ const independentStates = () => ({ writer: 'not_evaluated', confirmation: 'not_e
 const COMMAND_HELP = {
   help: [
     'kdna help [<command> | --all]',
-    '  Shows the 8-command everyday summary by default, full help for all 29 commands with --all,',
+    '  Shows the 8-command everyday summary by default, full help for all 30 commands with --all,',
     '  or detailed usage for a specific command.',
   ],
   init: [
@@ -403,6 +403,18 @@ const COMMAND_HELP = {
     '  --allow-private-index (valid ONLY with explicit --index-url) allows enterprise RFC-1918 & IPv6 ULA hubs',
     '  over HTTPS across redirects while keeping cloud metadata (169.254/16, fd00:ec2::254, fe80::/10) and loopback blocked.',
   ],
+  'hub-manifest': [
+    'kdna hub-manifest <asset.kdna> --owner <gh-owner> --slug <slug> --release-url <url>',
+    '  [--lang <lang>] [--category personal-taste|engineering-fde|curated-reference]',
+    '  [--repo-url <https://github.com/owner/repo>] [--license <spdx>] [--author <name>]',
+    '  [--tags <t1,t2,...>] [--release-state live|staged] [--out <file.json> | --output <file.json>]',
+    '  [--now <YYYY-MM-DDTHH:MM:SSZ>] [--format json|human] [--no-wrap] [--json]',
+    '  Generates a KDNA Hub v1 submission manifest (kdna.hub.entry/1) directly from a verified local',
+    '  public 0.6.0 .kdna file: computes exact SHA-256, size_bytes (<= 16 MiB), asset_id/asset_uid,',
+    '  version, judgment/relation/conflict counts, highest_question, and lint/closure verified_metrics',
+    '  without manual transcription. Fails closed on protected containers, floating refs, disallowed',
+    '  URL hosts, missing curated-reference provenance sources, or non-clean lint/closure checks.',
+  ],
   test: [
     'kdna test <asset.kdna> --suite <suite.json> [--format json|human] [--no-wrap] [--json]',
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
@@ -472,7 +484,7 @@ const slimHelp = () => [
   '  kdna <command> --help | kdna help <command>   Detailed usage for any command',
   '  kdna --version | -v                           Print CLI version',
   '',
-  'Run "kdna help --all" to see all 29 commands.',
+  'Run "kdna help --all" to see all 30 commands.',
 ].join('\n') + '\n';
 const fullHelp = [
   ...COMMAND_HELP.init,
@@ -487,6 +499,7 @@ const fullHelp = [
   ...COMMAND_HELP['proposal-check'],
   ...COMMAND_HELP['proposal-pack'],
   ...COMMAND_HELP.pull,
+  ...COMMAND_HELP['hub-manifest'],
   ...COMMAND_HELP.test,
   ...COMMAND_HELP.resolve,
   ...COMMAND_HELP['git-setup'],
@@ -592,6 +605,7 @@ function parse(argv, stdoutIsTTY = false) {
     '--output', '--expected-a', '--expect-a', '--target', '--archive-dir', '--restore',
     '--receipt', '--from-attribution',
     '--index-url', '--version', '--out', '--dir', '--suite',
+    '--owner', '--slug', '--release-url', '--category', '--repo-url', '--license', '--tags', '--release-state',
     '--layer', '--lock', '--hard-floor', '--compression',
     '--git', '--max-commits', '--since', '--input', '--pr-comments', '--redlines',
     '--title', '--language', '--max-judgments', '--author', '--domain', '--summary', '--now',
@@ -753,6 +767,7 @@ function parse(argv, stdoutIsTTY = false) {
     : command === 'proposal-check' ? ['--format', '--no-wrap', '--json']
     : command === 'proposal-pack' ? ['--from-attribution', '--receipt', '--output', '--format', '--no-wrap', '--json']
     : command === 'pull' ? ['--index-url', '--allow-private-index', '--version', '--lang', '--out', '--dir', '--force', '--format', '--no-wrap', '--json']
+    : command === 'hub-manifest' ? ['--owner', '--slug', '--release-url', '--lang', '--category', '--repo-url', '--license', '--author', '--tags', '--release-state', '--out', '--output', '--now', '--format', '--no-wrap', '--json']
     : command === 'test' ? ['--suite', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'resolve' ? ['--layer', '--lock', '--strict', '--hard-floor', '--judgment-id', '--allow-read', '--report-only', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'git-setup' ? ['--dir', '--global', '--no-gitattributes', '--dry-run', '--format', '--no-wrap', '--json']
@@ -934,6 +949,54 @@ function parse(argv, stdoutIsTTY = false) {
     }
     if (options['--allow-private-index'] === true && options['--index-url'] === undefined) {
       return badArg('--allow-private-index', undefined, 'allow_private_index_requires_index_url', 'Pass --index-url <https://...> when using --allow-private-index; default public hubs never permit private RFC-1918/ULA addresses.');
+    }
+  }
+  if (command === 'hub-manifest') {
+    if (options['--out'] !== undefined && options['--output'] !== undefined) {
+      return conflict(['--out', '--output'], 'cannot_combine_out_and_output', 'Pass either `--out <file.json>` or `--output <file.json>`, not both.');
+    }
+    const hubOut = options['--out'] ?? options['--output'];
+    if (hubOut !== undefined && !hubOut.endsWith('.json')) {
+      const flag = options['--out'] !== undefined ? '--out' : '--output';
+      return badArg(flag, hubOut, 'invalid_output_extension', `\`kdna hub-manifest ${flag}\` requires a path ending in ".json".`);
+    }
+    if (!options['--owner']) {
+      return badArg('--owner', undefined, 'missing_required_flag', '`kdna hub-manifest` requires `--owner <gh-owner>` (lowercase GitHub username).');
+    }
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/.test(options['--owner'])) {
+      return badArg('--owner', options['--owner'], 'invalid_owner', '--owner must be a lowercase GitHub username matching ^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$.');
+    }
+    if (!options['--slug']) {
+      return badArg('--slug', undefined, 'missing_required_flag', '`kdna hub-manifest` requires `--slug <slug>` (2..64 chars kebab-case).');
+    }
+    if (options['--slug'].length < 2 || options['--slug'].length > 64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(options['--slug'])) {
+      return badArg('--slug', options['--slug'], 'invalid_slug', '--slug must be 2..64 lowercase kebab-case characters matching ^[a-z0-9]+(?:-[a-z0-9]+)*$.');
+    }
+    if (!options['--release-url']) {
+      return badArg('--release-url', undefined, 'missing_required_flag', '`kdna hub-manifest` requires `--release-url <https-url>`.');
+    }
+    if (options['--category'] !== undefined && !['personal-taste', 'engineering-fde', 'curated-reference'].includes(options['--category'])) {
+      return badArg('--category', options['--category'], 'invalid_category', 'Allowed --category values: personal-taste, engineering-fde, curated-reference.');
+    }
+    if (options['--release-state'] !== undefined && !['live', 'staged'].includes(options['--release-state'])) {
+      return badArg('--release-state', options['--release-state'], 'invalid_release_state', 'Allowed --release-state values: live, staged.');
+    }
+    if (options['--lang'] !== undefined && !/^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(options['--lang'])) {
+      return badArg('--lang', options['--lang'], 'invalid_lang', '--lang must be a BCP-47 tag matching ^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$ (e.g. en, zh, zh-CN).');
+    }
+    if (
+      options['--repo-url'] !== undefined
+      && (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(options['--repo-url'])
+        || options['--repo-url'].includes('..')
+        || options['--repo-url'].toLowerCase().includes('%2e'))
+    ) {
+      return badArg('--repo-url', options['--repo-url'], 'invalid_repository_url', '--repo-url must be https://github.com/<owner>/<repo>.');
+    }
+    if (
+      options['--now'] !== undefined
+      && (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(options['--now']) || !Number.isFinite(Date.parse(options['--now'])))
+    ) {
+      return badArg('--now', options['--now'], 'invalid_now_timestamp', '--now must be a valid ISO-8601 UTC timestamp (e.g. 2026-12-20T00:00:00Z).');
     }
   }
   if (command === 'extract-trace') {
@@ -3058,6 +3121,200 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     || (options['--compact'] !== true && options['--session'] !== true && options['--view'] !== 'raw');
   const humanOutput = resolveHumanDefault(options, stdoutIsTTY, { allowTtyDefault: ttyHumanAllowed });
   const emitResult = async (result, render) => humanOutput ? write(render(result, { noWrap }) + '\n') : emit(result);
+  if (command === 'hub-manifest') {
+    const {
+      HUB_MANIFEST_MIN_BYTES,
+      HUB_MANIFEST_MAX_BYTES,
+      validateHubReleaseUrl,
+      buildHubManifest,
+    } = getPull();
+    const preUrlCheck = validateHubReleaseUrl(options['--release-url'], path.basename(file));
+    if (!preUrlCheck.ok) {
+      await emitResult({
+        status: 'rejected',
+        code: 'KDNA_HUB_MANIFEST_INVALID',
+        reason: preUrlCheck.reason,
+        message: preUrlCheck.message,
+        action_authorized: false,
+      }, r => renderRejectionHuman('hub-manifest', r, { noWrap }));
+      return 1;
+    }
+    let bytes;
+    try { bytes = await readAssetBytes(file, assertActive); }
+    catch {
+      assertActive();
+      await emitResult({
+        status: 'rejected',
+        code: 'KDNA_ASSET_INPUT_INVALID',
+        file,
+        reason: 'unreadable_or_symlink_or_over_limit',
+        action_authorized: false,
+      }, r => renderRejectionHuman('hub-manifest', r, { noWrap }));
+      return 1;
+    }
+    assertActive();
+    const protectionProbe = inspectProtectionProbe(bytes);
+    if (isProtectedBytes(bytes) || (protectionProbe.protected && protectionProbe.reason !== 'corrupt_manifest' && protectionProbe.reason !== 'unreadable_manifest')) {
+      await emitResult({
+        status: 'rejected',
+        code: 'KDNA_HUB_MANIFEST_INVALID',
+        reason: 'protected_container_refused',
+        message: 'KDNA Hub hosts public unprotected 0.6.0 .kdna assets only; unprotect this asset before generating a hub manifest.',
+        action_authorized: false,
+      }, r => renderRejectionHuman('hub-manifest', r, { noWrap }));
+      return 1;
+    }
+    if (bytes.length < HUB_MANIFEST_MIN_BYTES || bytes.length > HUB_MANIFEST_MAX_BYTES) {
+      await emitResult({
+        status: 'rejected',
+        code: 'KDNA_HUB_MANIFEST_INVALID',
+        reason: 'size_out_of_bounds',
+        message: `Container size (${bytes.length} bytes) must be within [${HUB_MANIFEST_MIN_BYTES}, ${HUB_MANIFEST_MAX_BYTES}] bytes (16 MiB Hub ceiling).`,
+        size_bytes: bytes.length,
+        min_bytes: HUB_MANIFEST_MIN_BYTES,
+        max_bytes: HUB_MANIFEST_MAX_BYTES,
+        action_authorized: false,
+      }, r => renderRejectionHuman('hub-manifest', r, { noWrap }));
+      return 1;
+    }
+    // Admit the exact in-memory bytes buffer already hashed/checked above (zero TOCTOU).
+    const wholeReq = admitSectionRequest({
+      request_id: 'cli:' + randomUUID(),
+      tuple: binding.tuple,
+      budget_bytes: 100000000,
+      mode: 'whole_asset',
+      selection: null,
+      handle: null,
+    });
+    const admission = await admitSectionBytesNode(
+      bytes,
+      wholeReq,
+      createNativeSectionByteReadAuthority(() => { assertActive(); return true; }),
+    );
+    assertActive();
+    if (admission.status !== 'accepted') {
+      await emitResult({
+        ...admission,
+        status: 'rejected',
+        code: admission.code ?? 'KDNA_HUB_MANIFEST_LINT_FAILED',
+        action_authorized: false,
+      }, r => renderRejectionHuman('hub-manifest', r, { noWrap }));
+      return 1;
+    }
+    const view = inspectWholeSectionSnapshot(admission.snapshot);
+    if (!view) {
+      await emitResult({
+        status: 'rejected',
+        reason: 'READ_SNAPSHOT_UNATTESTED',
+        action_authorized: false,
+      }, r => renderRejectionHuman('hub-manifest', r, { noWrap }));
+      return 1;
+    }
+    let outerManifest = null;
+    try {
+      const entries = readZipEntryTable(bytes);
+      const mEntry = entries?.get('kdna.json');
+      if (mEntry?.decoded) outerManifest = JSON.parse(mEntry.decoded.toString('utf8'));
+    } catch { outerManifest = null; }
+    const nodes = Array.isArray(view.ir?.nodes) ? view.ir.nodes : [];
+    const decl = nodes.find(n => n.role === 'asset_declaration')?.value ?? {};
+    const syntheticInput = {
+      manifest: {
+        asset_id: view.asset?.asset_id ?? outerManifest?.asset_id ?? null,
+        version: view.asset?.asset_version ?? outerManifest?.version ?? null,
+        title: outerManifest?.title ?? decl.title ?? null,
+        languages: view.asset?.languages ?? outerManifest?.languages ?? [],
+        lineage: Array.isArray(outerManifest?.lineage) ? outerManifest.lineage : [],
+        updated_at: outerManifest?.updated_at ?? null,
+      },
+      payload: {
+        declarations: decl.declarations ?? {},
+        conditions: nodes.filter(n => n.role === 'condition' && n.value).map(n => n.value),
+        exceptions: Array.isArray(decl.exceptions) ? decl.exceptions : [],
+        sources: nodes.filter(n => n.role === 'source' && n.value).map(n => n.value),
+        source_uses: nodes.filter(n => n.role === 'source_use' && n.value).map(n => n.value),
+        relationships: Array.isArray(view.ir?.relationships) ? view.ir.relationships : [],
+        extensions: Array.isArray(decl.extensions) ? decl.extensions : [],
+        judgments: nodes.filter(n => n.role === 'judgment' && n.value).map(n => n.value),
+      },
+    };
+    const sys = systemWarnings(view.ir);
+    const rawAdvisories = computeAdvisories(syntheticInput, false);
+    const closure = analyzeClosureCascades(view.ir);
+    const built = buildHubManifest({
+      bytes,
+      filePath: file,
+      view,
+      outerManifest,
+      sysWarnings: sys,
+      closure,
+      craftAdvisories: rawAdvisories,
+      cliVersion: require('../package.json').version,
+      owner: options['--owner'],
+      slug: options['--slug'],
+      releaseUrl: options['--release-url'],
+      lang: options['--lang'] ?? null,
+      category: options['--category'] ?? 'personal-taste',
+      repoUrl: options['--repo-url'] ?? null,
+      license: options['--license'] ?? null,
+      author: options['--author'] ?? null,
+      tags: options['--tags'] ?? null,
+      releaseState: options['--release-state'] ?? 'live',
+      nowMs: now(),
+      nowIso: options['--now'] ?? null,
+    });
+    if (!built.ok) {
+      await emitResult(built, r => renderRejectionHuman('hub-manifest', r, { noWrap }));
+      return 1;
+    }
+    const effOut = options['--out'] ?? options['--output'];
+    if (effOut !== undefined) {
+      const manifestBytes = Buffer.from(JSON.stringify(built.entry, null, 2) + '\n', 'utf8');
+      try {
+        await saveNewAsset(effOut, manifestBytes, assertActive, { mode: 0o644 });
+      } catch (error) {
+        assertActive();
+        await emitResult({
+          status: 'save_failed',
+          code: error?.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED',
+          output: effOut,
+          action_authorized: false,
+        }, r => renderRejectionHuman('hub-manifest', r, { noWrap }));
+        return 1;
+      }
+      assertActive();
+      const savedObj = {
+        status: 'saved',
+        schema_version: built.entry.schema_version,
+        output: {
+          file: effOut,
+          bytes: manifestBytes.length,
+          sha256: createHash('sha256').update(manifestBytes).digest('hex'),
+          mode: '0644',
+        },
+        asset: {
+          owner: built.entry.owner,
+          slug: built.entry.slug,
+          asset_id: built.metrics.asset_id,
+          ...(built.metrics.asset_uid ? { asset_uid: built.metrics.asset_uid } : {}),
+          version: built.metrics.version,
+          sha256: built.metrics.sha256,
+          size_bytes: built.metrics.size_bytes,
+        },
+        metrics: built.metrics,
+        manifest: built.entry,
+        action_authorized: false,
+      };
+      await emitResult(savedObj, renderHubManifestHuman);
+      return 0;
+    }
+    if (humanOutput) {
+      await write(renderHubManifestHuman({ status: 'generated', metrics: built.metrics, manifest: built.entry }, { noWrap }) + '\n');
+    } else {
+      await write(JSON.stringify(built.entry, null, 2) + '\n');
+    }
+    return 0;
+  }
   if (command === 'activate') {
     const isRestore = options['--restore'] !== undefined;
     const incomingFile = isRestore ? options['--restore'] : file;

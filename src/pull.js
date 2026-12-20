@@ -21,6 +21,7 @@ const {
   writeAtomicFile,
 } = require('./activate.js');
 const { isProtectedBytes } = require('./protect.js');
+const { SOURCE_PROVENANCE_DEFINITION, fromSemanticValue } = require('./draft.js');
 const binding = require('../public-contract-binding.json');
 
 let _sectionsNode = null;
@@ -1484,9 +1485,692 @@ async function pullAsset({
   }
 }
 
+const HUB_MANIFEST_SCHEMA = 'kdna.hub.entry/1';
+const HUB_MANIFEST_MIN_BYTES = 1024;
+const HUB_MANIFEST_MAX_BYTES = 16 * 1024 * 1024;
+const HUB_CATEGORIES = Object.freeze(new Set(['personal-taste', 'engineering-fde', 'curated-reference']));
+const HUB_RELEASE_STATES = Object.freeze(new Set(['live', 'staged']));
+const HUB_SUBMITTED_HOSTS = Object.freeze(new Set([
+  'github.com',
+  'objects.githubusercontent.com',
+  'raw.githubusercontent.com',
+  'dl.aikdna.com',
+]));
+const HUB_OWNER_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
+const HUB_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const HUB_ASSET_ID_RE = /^asset:[a-z0-9][a-z0-9._-]{1,80}$/;
+const HUB_SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
+const HUB_CLI_VER_RE = /^[0-9]+\.[0-9]+\.[0-9]+$/;
+const HUB_SPDX_RE = /^[A-Za-z0-9.-]+(?:\s+(?:OR|AND|WITH)\s+[A-Za-z0-9.-]+)*$/;
+const HUB_LANG_RE = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
+const HUB_FILENAME_RE = /^[A-Za-z0-9._-]+\.kdna$/;
+const HUB_TAG_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const HUB_REPO_URL_RE = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const HUB_RELEASE_URL_RE = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:releases\/tag\/[^/\s]+|commit\/[0-9a-f]{40})$/;
+const HUB_GITHUB_SEG_RE = /^[A-Za-z0-9_.-]+$/;
+const HUB_COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+const HUB_FLOATING_REFS = new Set(['main', 'master', 'head', 'latest']);
+const HUB_PROHIBITED_PHRASE_RE = /\bcertified by aikdna\b|\bofficially endorsed\b|\bKDNA ID\b|AIKDNA\s*官方认证/i;
+const HUB_ATTRIBUTION_ROLES = new Set(['primary-public-source', 'reference-standard', 'empirical-dataset']);
+
+function clipHubText(raw, maxLen) {
+  if (typeof raw !== 'string') return '';
+  const collapsed = raw.replace(/\r?\n+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  let cut = collapsed.slice(0, maxLen - 1);
+  if (cut.length > 0) {
+    const lastCode = cut.charCodeAt(cut.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) cut = cut.slice(0, -1);
+  }
+  return `${cut.trimEnd()}…`;
+}
+
+function normalizeSpdxLicense(raw) {
+  if (typeof raw !== 'string') return null;
+  let value = raw.trim().replace(/\s+/g, ' ');
+  if (!value) return null;
+  const ccMatch = /^CC[\s-]+BY(?:[\s-]+(SA|NC|ND|NC-SA|NC-ND))?[\s-]+(\d+\.\d+)$/i.exec(value);
+  if (ccMatch) {
+    const variant = ccMatch[1] ? `-${ccMatch[1].toUpperCase()}` : '';
+    value = `CC-BY${variant}-${ccMatch[2]}`;
+  } else {
+    const cc0Match = /^CC[\s-]?0[\s-]+(\d+\.\d+)$/i.exec(value);
+    if (cc0Match) {
+      value = `CC0-${cc0Match[1]}`;
+    } else {
+      const apacheMatch = /^Apache[\s-]+(\d+\.\d+)$/i.exec(value);
+      if (apacheMatch) value = `Apache-${apacheMatch[1]}`;
+    }
+  }
+  if (value.length < 2 || value.length > 64 || !HUB_SPDX_RE.test(value)) return null;
+  return value;
+}
+
+function normalizeHubLang(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (HUB_LANG_RE.test(trimmed)) return trimmed;
+  const parts = trimmed.split(/[-_]/).filter(Boolean);
+  if (parts.length === 0) return null;
+  parts[0] = parts[0].toLowerCase();
+  const candidate = parts.join('-');
+  return HUB_LANG_RE.test(candidate) ? candidate : null;
+}
+
+function normalizeHubTag(raw) {
+  if (typeof raw !== 'string') return null;
+  const lowered = raw.trim().toLowerCase()
+    .replace(/[\s_./]+/g, '-')
+    .replace(/[^a-z0-9-]+/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!lowered) return null;
+  const bounded = lowered.slice(0, 32).replace(/-+$/g, '');
+  return HUB_TAG_RE.test(bounded) ? bounded : null;
+}
+
+function validateHubReleaseUrl(rawUrl, fallbackFilename = null) {
+  if (typeof rawUrl !== 'string' || rawUrl.length < 12 || rawUrl.length > MAX_URL_LENGTH || /[\x00-\x20\x7f]/.test(rawUrl)) {
+    return { ok: false, reason: 'invalid_release_url', message: '--release-url must be a valid immutable HTTPS URL.' };
+  }
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return { ok: false, reason: 'malformed_release_url', message: `Malformed --release-url: ${rawUrl}` };
+  }
+  if (u.protocol !== 'https:') {
+    return { ok: false, reason: 'insecure_protocol', message: `Disallowed protocol (${u.protocol}); HTTPS is required for --release-url.` };
+  }
+  if (u.username || u.password) {
+    return { ok: false, reason: 'credentials_forbidden', message: 'Credentials in --release-url are forbidden.' };
+  }
+  if (u.port && u.port !== '443') {
+    return { ok: false, reason: 'non_standard_port', message: `Non-standard port (${u.port}) is forbidden in --release-url.` };
+  }
+  if (u.hash) {
+    return { ok: false, reason: 'fragment_forbidden', message: 'URL fragment (#...) is not allowed in --release-url.' };
+  }
+  const host = u.hostname.toLowerCase();
+  if (!HUB_SUBMITTED_HOSTS.has(host)) {
+    return {
+      ok: false,
+      reason: 'host_not_allowed',
+      message: `Host "${host}" is not in the KDNA Hub allowlist (${[...HUB_SUBMITTED_HOSTS].join(', ')}).`,
+    };
+  }
+  const lowerPath = u.pathname.toLowerCase();
+  if (lowerPath.includes('%2e') || lowerPath.includes('%2f') || lowerPath.includes('%5c') || lowerPath.includes('/refs/heads/')) {
+    return { ok: false, reason: 'unsafe_url_path', message: 'Path traversal, encoded separators, or floating /refs/heads/ URLs are rejected.' };
+  }
+  const segs = u.pathname.split('/').slice(1);
+  if (segs.length === 0 || segs.some(s => s === '' || s === '.' || s === '..')) {
+    return { ok: false, reason: 'unsafe_url_path', message: 'URL path contains empty or traversal segments.' };
+  }
+  if (segs.some(s => HUB_FLOATING_REFS.has(s.toLowerCase()))) {
+    return {
+      ok: false,
+      reason: 'floating_ref_rejected',
+      message: 'Floating ref URL (main/master/HEAD/latest) rejected; pin an immutable release tag, 40-char commit SHA, or versioned dl.aikdna.com path.',
+    };
+  }
+  const validFallback = typeof fallbackFilename === 'string' && HUB_FILENAME_RE.test(fallbackFilename) ? fallbackFilename : null;
+
+  if (host === 'github.com') {
+    if (u.search) {
+      return { ok: false, reason: 'query_forbidden', message: 'Query parameters are not allowed on github.com release URLs.' };
+    }
+    if (segs.length < 2 || !HUB_GITHUB_SEG_RE.test(segs[0]) || !HUB_GITHUB_SEG_RE.test(segs[1])) {
+      return { ok: false, reason: 'invalid_github_repo', message: 'Invalid GitHub owner/repository segment in --release-url.' };
+    }
+    const repoUrl = `https://github.com/${segs[0]}/${segs[1]}`;
+    if (segs.length === 6 && segs[2] === 'releases' && segs[3] === 'download' && HUB_FILENAME_RE.test(segs[5])) {
+      const tag = segs[4];
+      const relUrl = `${repoUrl}/releases/tag/${tag}`;
+      if (!HUB_RELEASE_URL_RE.test(relUrl)) {
+        return { ok: false, reason: 'invalid_release_tag', message: `Invalid GitHub release tag "${tag}" in --release-url.` };
+      }
+      return {
+        ok: true,
+        downloadUrl: `${repoUrl}/releases/download/${tag}/${segs[5]}`,
+        repositoryUrl: repoUrl,
+        releaseUrl: relUrl,
+        filename: segs[5],
+      };
+    }
+    if (segs.length === 5 && segs[2] === 'releases' && segs[3] === 'tag') {
+      if (!validFallback) {
+        return {
+          ok: false,
+          reason: 'invalid_edition_filename',
+          message: `Local filename "${fallbackFilename ?? ''}" must match ^[A-Za-z0-9._-]+\\.kdna$ when passing a GitHub /releases/tag/ URL.`,
+        };
+      }
+      const tag = segs[4];
+      const relUrl = `${repoUrl}/releases/tag/${tag}`;
+      if (!HUB_RELEASE_URL_RE.test(relUrl)) {
+        return { ok: false, reason: 'invalid_release_tag', message: `Invalid GitHub release tag "${tag}" in --release-url.` };
+      }
+      return {
+        ok: true,
+        downloadUrl: `${repoUrl}/releases/download/${tag}/${validFallback}`,
+        repositoryUrl: repoUrl,
+        releaseUrl: relUrl,
+        filename: validFallback,
+      };
+    }
+    if (segs.length >= 5 && segs[2] === 'raw' && HUB_COMMIT_SHA_RE.test(segs[3])) {
+      const last = segs[segs.length - 1];
+      if (!HUB_FILENAME_RE.test(last)) {
+        return { ok: false, reason: 'invalid_edition_filename', message: `Artifact filename "${last}" in --release-url must match ^[A-Za-z0-9._-]+\\.kdna$.` };
+      }
+      return {
+        ok: true,
+        downloadUrl: u.href,
+        repositoryUrl: repoUrl,
+        releaseUrl: `${repoUrl}/commit/${segs[3]}`,
+        filename: last,
+      };
+    }
+    if (segs.length === 4 && segs[2] === 'commit' && HUB_COMMIT_SHA_RE.test(segs[3])) {
+      if (!validFallback) {
+        return {
+          ok: false,
+          reason: 'invalid_edition_filename',
+          message: `Local filename "${fallbackFilename ?? ''}" must match ^[A-Za-z0-9._-]+\\.kdna$ when passing a GitHub /commit/ URL.`,
+        };
+      }
+      return {
+        ok: true,
+        downloadUrl: `${repoUrl}/raw/${segs[3]}/${validFallback}`,
+        repositoryUrl: repoUrl,
+        releaseUrl: `${repoUrl}/commit/${segs[3]}`,
+        filename: validFallback,
+      };
+    }
+    return {
+      ok: false,
+      reason: 'unsupported_github_url',
+      message: 'github.com --release-url must be /releases/download/<tag>/<file>.kdna, /releases/tag/<tag>, /raw/<40-hex-sha>/<path>.kdna, or /commit/<40-hex-sha>.',
+    };
+  }
+
+  if (host === 'raw.githubusercontent.com') {
+    if (u.search) {
+      return { ok: false, reason: 'query_forbidden', message: 'Query parameters are not allowed on raw.githubusercontent.com URLs.' };
+    }
+    if (
+      segs.length < 4
+      || !HUB_GITHUB_SEG_RE.test(segs[0])
+      || !HUB_GITHUB_SEG_RE.test(segs[1])
+      || !HUB_COMMIT_SHA_RE.test(segs[2])
+      || !HUB_FILENAME_RE.test(segs[segs.length - 1])
+    ) {
+      return {
+        ok: false,
+        reason: 'invalid_raw_github_url',
+        message: 'raw.githubusercontent.com --release-url must pin a 40-char lowercase commit SHA and end with a valid .kdna filename.',
+      };
+    }
+    const repoUrl = `https://github.com/${segs[0]}/${segs[1]}`;
+    return {
+      ok: true,
+      downloadUrl: u.href,
+      repositoryUrl: repoUrl,
+      releaseUrl: `${repoUrl}/commit/${segs[2]}`,
+      filename: segs[segs.length - 1],
+    };
+  }
+
+  if (host === 'dl.aikdna.com') {
+    if (u.search) {
+      return { ok: false, reason: 'query_forbidden', message: 'Query parameters are not allowed on dl.aikdna.com URLs.' };
+    }
+    const prefixOk = segs[0] === 'whitepaper' || segs[0] === 'exemplars' || segs[0] === 'work';
+    const threeSegOk = segs.length === 3 && HUB_CLI_VER_RE.test(segs[1]) && HUB_FILENAME_RE.test(segs[2]);
+    const fourSegOk = segs.length === 4 && /^[a-z0-9-]+$/.test(segs[1]) && HUB_CLI_VER_RE.test(segs[2]) && HUB_FILENAME_RE.test(segs[3]);
+    if (!prefixOk || (!threeSegOk && !fourSegOk)) {
+      return {
+        ok: false,
+        reason: 'invalid_dl_url',
+        message: 'dl.aikdna.com --release-url must be https://dl.aikdna.com/(whitepaper|exemplars|work)/[<slug>/]<x.y.z>/<file>.kdna.',
+      };
+    }
+    return {
+      ok: true,
+      downloadUrl: u.href,
+      repositoryUrl: null,
+      releaseUrl: null,
+      filename: segs[segs.length - 1],
+    };
+  }
+
+  // objects.githubusercontent.com
+  const last = segs[segs.length - 1];
+  if (!u.pathname.endsWith('.kdna') && !u.pathname.includes('/github-production-release-asset-')) {
+    return {
+      ok: false,
+      reason: 'invalid_objects_url',
+      message: 'objects.githubusercontent.com --release-url must reference a .kdna release asset.',
+    };
+  }
+  const filename = HUB_FILENAME_RE.test(last) ? last : validFallback;
+  if (!filename) {
+    return {
+      ok: false,
+      reason: 'invalid_edition_filename',
+      message: 'Unable to derive a valid ^[A-Za-z0-9._-]+\\.kdna$ edition filename from --release-url or local file path.',
+    };
+  }
+  return {
+    ok: true,
+    downloadUrl: u.href,
+    repositoryUrl: null,
+    releaseUrl: null,
+    filename,
+  };
+}
+
+function extractHttpsUrlFromText(text) {
+  if (typeof text !== 'string') return null;
+  const idx = text.indexOf('https://');
+  if (idx < 0) return null;
+  let end = idx + 8;
+  while (end < text.length && !/[\s)<>"'`]/.test(text[end])) end += 1;
+  let candidate = text.slice(idx, end);
+  while (candidate.length > 8 && /[.,;:!?]$/.test(candidate)) candidate = candidate.slice(0, -1);
+  return candidate.length > 8 ? candidate : null;
+}
+
+function extractHubProvenanceSources(nodes, decl) {
+  const byUrl = new Map();
+  const pushSource = (title, url, role) => {
+    if (typeof url !== 'string' || !/^https:\/\/\S+$/.test(url.trim())) return;
+    const cleanUrl = url.trim();
+    try {
+      const parsed = new URL(cleanUrl);
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return;
+    } catch { return; }
+    if (byUrl.has(cleanUrl)) return;
+    const cleanTitle = clipHubText(typeof title === 'string' && title.trim() ? title : cleanUrl, 160);
+    if (cleanTitle.length < 2) return;
+    const normRole = HUB_ATTRIBUTION_ROLES.has(role) ? role : 'primary-public-source';
+    byUrl.set(cleanUrl, { title: cleanTitle, url: cleanUrl, attribution_role: normRole });
+  };
+  const provBySourceId = new Map();
+  for (const ext of (Array.isArray(decl?.extensions) ? decl.extensions : [])) {
+    if (!ext || typeof ext !== 'object' || ext.definition !== SOURCE_PROVENANCE_DEFINITION) continue;
+    const decoded = fromSemanticValue(ext.value);
+    if (decoded && typeof decoded === 'object' && Array.isArray(decoded.sources)) {
+      for (const row of decoded.sources) {
+        if (!row || typeof row !== 'object') continue;
+        if (typeof row.source_id === 'string' && row.source_id) provBySourceId.set(row.source_id, row);
+        pushSource(
+          row.title ?? row.name ?? row.source_id,
+          row.url ?? row.uri ?? row.locator ?? row.lineage?.url ?? row.lineage?.uri ?? extractHttpsUrlFromText(row.anchor),
+          row.attribution_role,
+        );
+      }
+    }
+  }
+  for (const node of (Array.isArray(nodes) ? nodes : [])) {
+    if (node?.role !== 'source' || !node.value || typeof node.value !== 'object') continue;
+    const src = node.value;
+    const prov = typeof src.id === 'string' ? provBySourceId.get(src.id) : null;
+    const title = src.title ?? src.name ?? prov?.title ?? src.identity ?? src.id;
+    const url = src.uri
+      ?? src.locator
+      ?? prov?.url
+      ?? prov?.uri
+      ?? prov?.lineage?.url
+      ?? prov?.lineage?.uri
+      ?? extractHttpsUrlFromText(src.identity);
+    const role = prov?.attribution_role ?? (src.kind === 'standard' ? 'reference-standard' : (src.kind === 'dataset' ? 'empirical-dataset' : 'primary-public-source'));
+    pushSource(title, url, role);
+  }
+  return [...byUrl.values()];
+}
+
+function buildHubManifest({
+  bytes,
+  filePath,
+  view,
+  outerManifest = null,
+  sysWarnings = null,
+  closure = null,
+  craftAdvisories = [],
+  cliVersion,
+  owner,
+  slug,
+  releaseUrl,
+  lang = null,
+  category = 'personal-taste',
+  repoUrl = null,
+  license = null,
+  author = null,
+  tags = null,
+  releaseState = 'live',
+  nowMs = Date.now(),
+  nowIso = null,
+}) {
+  const fail = (code, reason, message, extra = {}) => ({
+    ok: false,
+    status: 'rejected',
+    code,
+    reason,
+    message,
+    ...extra,
+    action_authorized: false,
+  });
+
+  if (!Buffer.isBuffer(bytes)) {
+    return fail('KDNA_HUB_MANIFEST_INVALID', 'missing_bytes', 'Container bytes are required.');
+  }
+  if (isProtectedBytes(bytes)) {
+    return fail(
+      'KDNA_HUB_MANIFEST_INVALID',
+      'protected_container_refused',
+      'KDNA Hub hosts public unprotected 0.6.0 .kdna assets only; unprotect this asset before generating a hub manifest.',
+    );
+  }
+  if (bytes.length < HUB_MANIFEST_MIN_BYTES || bytes.length > HUB_MANIFEST_MAX_BYTES) {
+    return fail(
+      'KDNA_HUB_MANIFEST_INVALID',
+      'size_out_of_bounds',
+      `Container size (${bytes.length} bytes) must be within [${HUB_MANIFEST_MIN_BYTES}, ${HUB_MANIFEST_MAX_BYTES}] bytes (16 MiB Hub ceiling).`,
+      { size_bytes: bytes.length, min_bytes: HUB_MANIFEST_MIN_BYTES, max_bytes: HUB_MANIFEST_MAX_BYTES },
+    );
+  }
+  if (typeof owner !== 'string' || !HUB_OWNER_RE.test(owner)) {
+    return fail('KDNA_HUB_MANIFEST_INVALID', 'invalid_owner', `Invalid --owner "${owner ?? ''}" (must be lowercase GitHub username matching ^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$).`);
+  }
+  if (typeof slug !== 'string' || slug.length < 2 || slug.length > 64 || !HUB_SLUG_RE.test(slug)) {
+    return fail('KDNA_HUB_MANIFEST_INVALID', 'invalid_slug', `Invalid --slug "${slug ?? ''}" (must be 2..64 chars kebab-case matching ^[a-z0-9]+(?:-[a-z0-9]+)*$).`);
+  }
+  if (!HUB_CATEGORIES.has(category)) {
+    return fail('KDNA_HUB_MANIFEST_INVALID', 'invalid_category', `Invalid --category "${category}" (allowed: ${[...HUB_CATEGORIES].join(', ')}).`);
+  }
+  if (!HUB_RELEASE_STATES.has(releaseState)) {
+    return fail('KDNA_HUB_MANIFEST_INVALID', 'invalid_release_state', `Invalid --release-state "${releaseState}" (allowed: live, staged).`);
+  }
+
+  const fallbackFilename = typeof filePath === 'string' && filePath ? path.basename(filePath) : null;
+  const urlCheck = validateHubReleaseUrl(releaseUrl, fallbackFilename);
+  if (!urlCheck.ok) {
+    return fail('KDNA_HUB_MANIFEST_INVALID', urlCheck.reason, urlCheck.message);
+  }
+
+  const resolvedRepoUrl = repoUrl ?? urlCheck.repositoryUrl ?? `https://github.com/${owner}/${slug}`;
+  if (typeof resolvedRepoUrl !== 'string' || !HUB_REPO_URL_RE.test(resolvedRepoUrl) || resolvedRepoUrl.includes('..') || resolvedRepoUrl.toLowerCase().includes('%2e')) {
+    return fail('KDNA_HUB_MANIFEST_INVALID', 'invalid_repository_url', `Invalid repository_url "${resolvedRepoUrl}" (expected https://github.com/<owner>/<repo>).`);
+  }
+
+  if (outerManifest?.container_version && outerManifest.container_version !== '0.6.0') {
+    return fail('KDNA_HUB_MANIFEST_INVALID', 'unsupported_container_version', `KDNA Hub requires Container 0.6.0 (observed "${outerManifest.container_version}").`);
+  }
+
+  const nodes = Array.isArray(view?.ir?.nodes) ? view.ir.nodes : [];
+  const decl = nodes.find(n => n?.role === 'asset_declaration')?.value ?? {};
+  const actors = nodes.filter(n => n?.role === 'actor' && n.value).map(n => n.value);
+  const relationships = Array.isArray(view?.ir?.relationships) ? view.ir.relationships : [];
+  const catalog = Array.isArray(view?.ir?.catalog) ? view.ir.catalog : [];
+
+  const assetId = view?.asset?.asset_id ?? outerManifest?.asset_id ?? decl?.asset_id ?? null;
+  if (typeof assetId !== 'string' || !HUB_ASSET_ID_RE.test(assetId)) {
+    return fail('KDNA_HUB_MANIFEST_INVALID', 'invalid_asset_id', `Container asset_id "${assetId ?? ''}" does not satisfy KDNA Hub pattern ^asset:[a-z0-9][a-z0-9._-]{1,80}$.`);
+  }
+  const version = view?.asset?.asset_version ?? outerManifest?.version ?? decl?.version ?? null;
+  if (typeof version !== 'string' || !HUB_SEMVER_RE.test(version)) {
+    return fail('KDNA_HUB_MANIFEST_INVALID', 'invalid_version', `Container version "${version ?? ''}" must be valid SemVer.`);
+  }
+  const assetUid = outerManifest?.asset_uid ?? decl?.asset_uid ?? null;
+
+  const judgmentCount = catalog.length;
+  const relationCount = relationships.length;
+  const conflictCount = relationships.filter(r => (r?.kind?.term ?? r?.kind) === 'conflict').length;
+  const sysWarnCount = Number.isInteger(sysWarnings?.warning_count) ? sysWarnings.warning_count : 0;
+  const closureStatus = closure?.status ?? 'unknown';
+  const maxClosure = closure?.max_closure_judgment_count;
+  const maxCatalogRatio = closure?.max_catalog_ratio;
+  const craftAdvisoryCount = Array.isArray(craftAdvisories) ? craftAdvisories.length : 0;
+
+  if (judgmentCount < 1) {
+    return fail('KDNA_HUB_MANIFEST_LINT_FAILED', 'no_judgments', 'Container must contain at least 1 judgment for KDNA Hub.');
+  }
+  if (sysWarnCount > 0 || closureStatus !== 'clean') {
+    return fail(
+      'KDNA_HUB_MANIFEST_LINT_FAILED',
+      sysWarnCount > 0 ? 'system_warnings_present' : 'closure_not_clean',
+      `KDNA Hub requires 0 system warnings and closure_status === "clean" (observed system_warning_count=${sysWarnCount}, closure_status="${closureStatus}"). Run \`kdna lint <asset.kdna> --closure --format human\` to inspect.`,
+      {
+        system_warning_count: sysWarnCount,
+        closure_status: closureStatus,
+        system_warnings: sysWarnings?.warnings ?? [],
+        cascade_warnings: closure?.cascade_warnings ?? [],
+      },
+    );
+  }
+  if (!Number.isInteger(maxClosure) || maxClosure < 1 || maxClosure > judgmentCount || typeof maxCatalogRatio !== 'number' || maxCatalogRatio < 0 || maxCatalogRatio > 1) {
+    return fail('KDNA_HUB_MANIFEST_LINT_FAILED', 'invalid_closure_metrics', 'Unable to compute valid closure metrics for this container.');
+  }
+
+  const rawCliVer = typeof cliVersion === 'string' ? cliVersion.trim().replace(/-.*$/, '') : '';
+  if (!HUB_CLI_VER_RE.test(rawCliVer)) {
+    return fail('KDNA_HUB_MANIFEST_INVALID', 'invalid_cli_version', `Invalid CLI version "${cliVersion ?? ''}".`);
+  }
+
+  let verifiedAt;
+  if (nowIso !== null && nowIso !== undefined) {
+    if (typeof nowIso !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(nowIso) || !Number.isFinite(Date.parse(nowIso))) {
+      return fail('KDNA_HUB_MANIFEST_INVALID', 'invalid_now_timestamp', '--now must be a valid ISO-8601 UTC timestamp (e.g. 2026-12-20T00:00:00Z).');
+    }
+    verifiedAt = `${new Date(Date.parse(nowIso)).toISOString().slice(0, 19)}Z`;
+  } else {
+    verifiedAt = `${new Date(nowMs).toISOString().slice(0, 19)}Z`;
+  }
+
+  const containerLang = (Array.isArray(view?.asset?.languages) && view.asset.languages[0])
+    || (Array.isArray(outerManifest?.languages) && outerManifest.languages[0])
+    || (Array.isArray(decl?.languages) && decl.languages[0])
+    || 'en';
+  const editionLang = lang !== null && lang !== undefined
+    ? (HUB_LANG_RE.test(lang) ? lang : null)
+    : (normalizeHubLang(containerLang) ?? 'en');
+  if (!editionLang) {
+    return fail('KDNA_HUB_MANIFEST_INVALID', 'invalid_lang', `Invalid --lang "${lang}" (must match ^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$).`);
+  }
+  const langKey = editionLang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+
+  const rawLicense = license
+    ?? outerManifest?.license?.identifier
+    ?? (typeof outerManifest?.license === 'string' ? outerManifest.license : null)
+    ?? decl?.license?.identifier
+    ?? (typeof decl?.license === 'string' ? decl.license : null)
+    ?? 'CC-BY-4.0';
+  const normalizedLicense = normalizeSpdxLicense(rawLicense);
+  if (!normalizedLicense) {
+    return fail(
+      'KDNA_HUB_MANIFEST_INVALID',
+      'invalid_license',
+      `License "${rawLicense}" is not a valid SPDX identifier/expression; pass --license <SPDX> (e.g. Apache-2.0, MIT, CC-BY-4.0).`,
+    );
+  }
+
+  const extractPlainText = v => {
+    if (typeof v === 'string' && v.trim()) return v.trim();
+    if (v && typeof v === 'object') {
+      if (typeof v.statement === 'string' && v.statement.trim()) return v.statement.trim();
+      if (typeof v.value === 'string' && v.value.trim()) return v.value.trim();
+    }
+    return null;
+  };
+  const rawTitle = extractPlainText(outerManifest?.title) ?? extractPlainText(decl?.title);
+  const titleText = rawTitle ? clipHubText(rawTitle, 120) : '';
+  if (titleText.length < 2) {
+    return fail('KDNA_HUB_MANIFEST_INVALID', 'missing_or_short_title', 'Container title must be at least 2 characters for KDNA Hub.');
+  }
+  const rawSummary = extractPlainText(outerManifest?.summary)
+    ?? extractPlainText(decl?.summary)
+    ?? extractPlainText(outerManifest?.description)
+    ?? extractPlainText(decl?.scope);
+  const summaryText = rawSummary ? clipHubText(rawSummary, 400) : '';
+  if (summaryText.length < 10) {
+    return fail('KDNA_HUB_MANIFEST_INVALID', 'missing_or_short_summary', 'Container summary must be at least 10 characters for KDNA Hub.');
+  }
+
+  const hqRaw = decl?.declarations?.highest_question;
+  const rawHq = (hqRaw && typeof hqRaw === 'object' && hqRaw.state === 'provided')
+    ? extractPlainText(hqRaw.value)
+    : extractPlainText(hqRaw);
+  const hqText = rawHq ? clipHubText(rawHq, 500) : null;
+  const highestQuestionObj = hqText && hqText.length >= 10 ? { [langKey]: hqText } : null;
+
+  const textBlob = [titleText, summaryText, hqText].filter(Boolean).join(' ');
+  if (HUB_PROHIBITED_PHRASE_RE.test(textBlob)) {
+    return fail(
+      'KDNA_HUB_MANIFEST_INVALID',
+      'prohibited_policy_phrasing',
+      'Non-endorsement / brand naming policy violation: prohibited endorsement phrase or retired "KDNA ID" brand detected in container metadata.',
+    );
+  }
+
+  const rawAuthor = author
+    ?? (typeof outerManifest?.creator === 'string' ? outerManifest.creator : outerManifest?.creator?.name)
+    ?? (typeof decl?.creator === 'string' ? decl.creator : decl?.creator?.name)
+    ?? extractPlainText(actors[0]?.name)
+    ?? owner;
+  const authorName = clipHubText(String(rawAuthor || owner), 100);
+  if (authorName.length < 1) {
+    return fail('KDNA_HUB_MANIFEST_INVALID', 'invalid_author', 'Author name must be non-empty.');
+  }
+
+  let resolvedTags = [];
+  if (tags !== null && tags !== undefined) {
+    const rawList = Array.isArray(tags) ? tags : String(tags).split(',');
+    const seen = new Set();
+    for (const item of rawList) {
+      const trimmed = String(item).trim();
+      if (!HUB_TAG_RE.test(trimmed)) {
+        return fail('KDNA_HUB_MANIFEST_INVALID', 'invalid_tag', `Invalid tag "${trimmed}" (must match ^[a-z0-9][a-z0-9-]{0,31}$).`);
+      }
+      if (seen.has(trimmed)) {
+        return fail('KDNA_HUB_MANIFEST_INVALID', 'duplicate_tag', `Duplicate tag "${trimmed}" in --tags.`);
+      }
+      seen.add(trimmed);
+      resolvedTags.push(trimmed);
+    }
+    if (resolvedTags.length < 1 || resolvedTags.length > 8) {
+      return fail('KDNA_HUB_MANIFEST_INVALID', 'invalid_tag_count', '--tags must contain between 1 and 8 unique tags.');
+    }
+  } else {
+    const seen = new Set();
+    const rawKeywords = Array.isArray(outerManifest?.keywords) ? outerManifest.keywords : [];
+    for (const kw of rawKeywords) {
+      const norm = normalizeHubTag(kw);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        resolvedTags.push(norm);
+        if (resolvedTags.length >= 8) break;
+      }
+    }
+    if (resolvedTags.length === 0) {
+      const fallbackTag = normalizeHubTag(slug) ?? category;
+      resolvedTags.push(fallbackTag);
+    }
+  }
+
+  const provenanceSources = extractHubProvenanceSources(nodes, decl);
+  if (category === 'curated-reference' && provenanceSources.length === 0) {
+    return fail(
+      'KDNA_HUB_MANIFEST_INVALID',
+      'provenance_sources_required',
+      'Category "curated-reference" requires at least one public https:// source in the .kdna container (dual-layer provenance).',
+    );
+  }
+
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const entry = {
+    schema_version: HUB_MANIFEST_SCHEMA,
+    owner,
+    slug,
+    asset_id: assetId,
+    version,
+    status: 'active',
+    release_state: releaseState,
+    takedown_note: null,
+    license: normalizedLicense,
+    category,
+    trust_tier: 'structure-verified',
+    author: {
+      name: authorName,
+      github: owner,
+    },
+    repository_url: resolvedRepoUrl,
+    ...(urlCheck.releaseUrl ? { release_url: urlCheck.releaseUrl } : {}),
+    title: { [langKey]: titleText },
+    summary: { [langKey]: summaryText },
+    ...(highestQuestionObj ? { highest_question: highestQuestionObj } : {}),
+    tags: resolvedTags,
+    ...(provenanceSources.length > 0 ? { provenance_sources: provenanceSources } : {}),
+    editions: [
+      {
+        lang: editionLang,
+        filename: urlCheck.filename,
+        url: urlCheck.downloadUrl,
+        sha256,
+        size_bytes: bytes.length,
+      },
+    ],
+    verified_metrics: {
+      container_version: '0.6.0',
+      judgment_count: judgmentCount,
+      max_closure_judgment_count: maxClosure,
+      max_catalog_ratio: maxCatalogRatio,
+      closure_status: 'clean',
+      error_count: 0,
+      system_warning_count: 0,
+      craft_advisory_count: craftAdvisoryCount,
+      cli_version: rawCliVer,
+      verified_at: verifiedAt,
+    },
+  };
+
+  return {
+    ok: true,
+    entry,
+    metrics: {
+      asset_id: assetId,
+      asset_uid: assetUid,
+      version,
+      sha256,
+      size_bytes: bytes.length,
+      judgment_count: judgmentCount,
+      relation_count: relationCount,
+      conflict_count: conflictCount,
+      max_closure_judgment_count: maxClosure,
+      max_catalog_ratio: maxCatalogRatio,
+      closure_status: 'clean',
+      error_count: 0,
+      system_warning_count: 0,
+      craft_advisory_count: craftAdvisoryCount,
+      highest_question: hqText,
+    },
+  };
+}
+
 module.exports = {
   DEFAULT_INDEX_URL,
   DEFAULT_HUB_ALLOWED_HOSTS,
+  HUB_MANIFEST_SCHEMA,
+  HUB_MANIFEST_MIN_BYTES,
+  HUB_MANIFEST_MAX_BYTES,
+  HUB_CATEGORIES,
+  HUB_RELEASE_STATES,
+  HUB_OWNER_RE,
+  HUB_SLUG_RE,
+  HUB_LANG_RE,
+  HUB_REPO_URL_RE,
   parsePullTarget,
   validatePullTransportUrl,
   classifyResolvedIpAddress,
@@ -1494,4 +2178,7 @@ module.exports = {
   createPinnedLookup,
   resolveHubAsset,
   pullAsset,
+  normalizeSpdxLicense,
+  validateHubReleaseUrl,
+  buildHubManifest,
 };

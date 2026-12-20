@@ -69,7 +69,7 @@ To explore a complete reference work, pull or download ***AIKDNA Whitepaper* `2.
 
 ## Operations & Explicit Permissions
 
-Passwords are read only from `--password-env <var>`, `--password-keychain <service[:account]>`, `--password-cmd <cmd>` (direct `execFileSync` with `shell: false`), `--password-prompt` (hidden TTY), `--password-file`, or an inherited descriptor (`--password-fd`, `>=3`)—never from command-line arguments. Every operation requires an explicit file path (zero implicit directory scanning or auto-discovery), and `--allow-read`, `--allow-create`, and `--allow-source` remain permanently accepted as compatibility aliases. Run `kdna --help` for the 8 core commands or `kdna help --all` for all 29 commands:
+Passwords are read only from `--password-env <var>`, `--password-keychain <service[:account]>`, `--password-cmd <cmd>` (direct `execFileSync` with `shell: false`), `--password-prompt` (hidden TTY), `--password-file`, or an inherited descriptor (`--password-fd`, `>=3`)—never from command-line arguments. Every operation requires an explicit file path (zero implicit directory scanning or auto-discovery), and `--allow-read`, `--allow-create`, and `--allow-source` remain permanently accepted as compatibility aliases. Run `kdna --help` for the 8 core commands or `kdna help --all` for all 30 commands:
 
 | Operation | Command | Explicit Permission |
 | --- | --- | --- |
@@ -77,7 +77,7 @@ Passwords are read only from `--password-env <var>`, `--password-keychain <servi
 | Pack a native `0.6.0` `.kdna` work | `create` | `--allow-create` (atomic no-replace save; optional `--compression none\|rfc0024-tier0\|rfc0024-tier1`) |
 | Encrypt or decrypt payload locally with a password | `protect`, `unprotect` | `--password-env`, `--password-prompt`, `--password-file`, or `--password-fd` |
 | Inspect metadata, validate integrity, and lint closures | `inspect` (`--metadata`), `validate`, `lint` (`asset.kdna`) | Explicit file path (`--allow-read` on `lint` to disclose prose advisories; password source if protected) |
-| Pull verified public `.kdna` assets from a hub index | `pull` (`<owner/slug \| slug>`) | Account-free HTTPS (`--index-url` for custom/local hubs; verifies SHA-256 + Core admission) |
+| Pull verified assets or generate Hub PR manifests | `pull` (`<owner/slug \| slug>`), `hub-manifest` | Account-free HTTPS (`pull` verifies SHA-256 + Core admission; `hub-manifest` computes exact `kdna.hub.entry/1` metrics offline) |
 | Run deterministic regression & brake-closure suite | `test` (`--suite <suite.json>`) | `--allow-read` (plus password source if protected) |
 | Resolve multi-layer policy & team `.kdna` stacks | `resolve` (`--layer <role>:<path.kdna>` \| `--lock <kdna.lock>`) | `--allow-read` (explicit file paths only; `--hard-floor <role>` fails closed on conflicts) |
 | Configure local Git semantic diff driver | `git-setup` | Local `.git/config` + `.gitattributes` by default (`--global` opt-in) |
