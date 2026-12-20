@@ -843,6 +843,32 @@ test('raw-ore adapters: ChatGPT/Claude exports, Claude Code & Codex JSONL, headi
     assert.equal(codexRes.json.draft.sources[0].source_kind, 'codex_session');
     assert.equal(codexRes.json.draft.sources[0].anchor, 'codex-session.jsonl#L3');
 
+    // 3c. Truncated/crashed trailing JSONL line MUST NOT fall through to parseDocumentRedlines or leak assistant prose!
+    const truncJsonlPath = path.join(dir, 'truncated-live-session.jsonl');
+    fs.writeFileSync(truncJsonlPath, [
+      JSON.stringify({ type: 'user', uuid: 'tr-u1', sessionId: 'sess-trunc', timestamp: '2026-12-15T12:00:00Z', message: { role: 'user', content: 'Never commit unredacted credentials to version control.' } }),
+      JSON.stringify({ type: 'assistant', uuid: 'tr-a1', sessionId: 'sess-trunc', message: { role: 'assistant', content: [{ type: 'text', text: 'SECRET_ASSISTANT_PROSE_MUST_NOT_LEAK_ON_TRUNCATED_JSONL' }] } }),
+      '{"type":"progress","partial":tru',
+    ].join('\n'));
+    const truncRes = await invoke(['extract-trace', '--input', truncJsonlPath, '--now', '2026-12-20T00:00:00Z']);
+    assert.equal(truncRes.code, 0, truncRes.text);
+    assert.equal(truncRes.json.traces.length, 1);
+    assert.equal(truncRes.text.includes('SECRET_ASSISTANT_PROSE_MUST_NOT_LEAK_ON_TRUNCATED_JSONL'), false, 'truncated JSONL must never leak assistant prose');
+    assert.doesNotMatch(truncRes.json.draft.judgments[0].statement, /^\{"type":/, 'truncated JSONL must never emit raw JSON as a judgment');
+    assert.equal(truncRes.json.draft.sources[0].source_kind, 'claude_code_session');
+    assert.equal(truncRes.json.draft.sources[0].anchor, 'truncated-live-session.jsonl#L1:tr-u1');
+
+    // 3d. Assistant-only + truncated JSONL fails closed with KDNA_TRACE_NO_PURE_TEXT_TRACES and zero assistant leakage
+    const assistOnlyTruncPath = path.join(dir, 'assistant-only-truncated.jsonl');
+    fs.writeFileSync(assistOnlyTruncPath, [
+      JSON.stringify({ type: 'assistant', uuid: 'ao-a1', message: { role: 'assistant', content: 'ASSISTANT_ONLY_SECRET_LEAK_GUARD' } }),
+      '{"type":"progress","cut":tru',
+    ].join('\n'));
+    const aoRes = await invoke(['extract-trace', '--input', assistOnlyTruncPath, '--now', '2026-12-20T00:00:00Z']);
+    assert.equal(aoRes.code, 1, aoRes.text);
+    assert.equal(aoRes.json.code, 'KDNA_TRACE_NO_PURE_TEXT_TRACES');
+    assert.equal(aoRes.text.includes('ASSISTANT_ONLY_SECRET_LEAK_GUARD'), false);
+
     // 4. Heading-split Markdown (# / ## / ### without `---` dividers, respecting fenced code blocks!)
     const headingMdPath = path.join(dir, 'engineering-rules.md');
     fs.writeFileSync(headingMdPath, [
