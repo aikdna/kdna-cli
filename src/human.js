@@ -1210,7 +1210,10 @@ function renderInspect(result) {
 function renderValidate(result) {
   if (!isObject(result)) return fallback('validate: unexpected result', result);
   if (result.status !== 'accepted') return renderRejection('validate', result);
-  const out = [`Valid: yes (status ${result.status}, format_valid ${result.format_valid === true})`];
+  const out = [
+    `Valid: yes (status ${result.status}, format_valid ${result.format_valid === true})`,
+    'Tier: FORMAT_VALID (container & digests only — not a craft or human-approval badge)',
+  ];
   out.push(...statesBlock(result.states), ...diagnosticsBlock(result.diagnostics));
   if (result.system) out.push(...systemBlock(result.system));
   return out.join('\n') + '\n';
@@ -1277,6 +1280,10 @@ function renderCreate(result, options = {}) {
     const o = result.evidence.output;
     const parts = ['A', 'C', 'E'].filter(k => typeof o[k] === 'string').map(k => `${k} ${shortDigest(o[k])}`);
     if (parts.length) out.push('Digests: ' + parts.join('  '));
+  }
+  if (isObject(result.craft_check)) {
+    const cc = result.craft_check;
+    out.push(`Craft check (CRAFT_CHECKED): ${String(cc.status ?? 'unknown').toUpperCase()} (${cc.error_count ?? 0} error(s), ${cc.warning_count ?? 0} warning(s)) — HUMAN_APPROVED requires named human review outside Runtime.`);
   }
   out.push(...statesBlock(result.states));
   return out.join('\n') + '\n';
@@ -1871,8 +1878,33 @@ function indexReasonsAndExamples(reasons, examples) {
   return { reasonsById, reasonsByJudgment, examplesByJudgment };
 }
 
-function renderCatalogEntries(catalog, sections, wrapOpts = {}) {
+function formatCatalogEntrySuffix(entry, routingSummary) {
+  const parts = [];
+  if (typeof entry?.when === 'string' && entry.when.trim()) parts.push(`[when: ${entry.when.trim()}]`);
+  const tags = [];
+  if (entry?.has_conflict === true) tags.push('[conflict]');
+  if (entry?.has_qualify === true) tags.push('[qualify]');
+  if (entry?.has_exception === true) tags.push('[exception]');
+  if (entry?.has_boundary === true && routingSummary?.all_have_boundary !== true) tags.push('[boundary]');
+  if (tags.length) parts.push(tags.join(' '));
+  return parts.length ? '  ' + parts.join(' ') : '';
+}
+
+function renderCatalogEntries(catalog, sections, wrapOpts = {}, routingSummary = null) {
   const out = [`Catalog (${pluralJudgments(catalog.length)})`];
+  if (isObject(routingSummary)) {
+    const summaryParts = [];
+    if (routingSummary.all_have_boundary === true) summaryParts.push('all judgments declare boundaries');
+    if (isObject(routingSummary.counts)) {
+      const c = routingSummary.counts;
+      const countBits = ['conflict', 'qualify', 'exception', 'boundary']
+        .filter(k => Number.isInteger(c[k]) && c[k] > 0 && !(k === 'boundary' && routingSummary.all_have_boundary === true))
+        .map(k => `${k}=${c[k]}`);
+      if (countBits.length) summaryParts.push(countBits.join(', '));
+    }
+    if (summaryParts.length) out.push(`  Routing: ${summaryParts.join('; ')}`);
+  }
+  const formatLine = (indent, entry) => `${indent}- ${entry?.judgment_id ?? '?'}  ${entry?.focus ?? ''}${formatCatalogEntrySuffix(entry, routingSummary)}`.trimEnd();
   if (Array.isArray(sections) && sections.length > 0) {
     const byId = new Map(catalog.map(e => [e?.judgment_id, e]));
     const shown = new Set();
@@ -1883,17 +1915,17 @@ function renderCatalogEntries(catalog, sections, wrapOpts = {}) {
       out.push(wrap(head, '', WIDTH, wrapOpts));
       for (const entry of members) {
         shown.add(entry.judgment_id);
-        out.push(`    - ${entry?.judgment_id ?? '?'}  ${entry?.focus ?? ''}`.trimEnd());
+        out.push(formatLine('    ', entry));
       }
     }
     const remaining = catalog.filter(e => !shown.has(e?.judgment_id));
     if (remaining.length) {
       out.push('  [Other]');
-      for (const entry of remaining) out.push(`    - ${entry?.judgment_id ?? '?'}  ${entry?.focus ?? ''}`.trimEnd());
+      for (const entry of remaining) out.push(formatLine('    ', entry));
     }
     return out;
   }
-  for (const entry of catalog) out.push(`  - ${entry?.judgment_id ?? '?'}  ${entry?.focus ?? ''}`.trimEnd());
+  for (const entry of catalog) out.push(formatLine('  ', entry));
   return out;
 }
 
@@ -1984,7 +2016,7 @@ function renderMultiCatalog(result, options = {}) {
       out.push(wrap('Highest question: ' + item.highest_question, '  ', WIDTH, wrapOpts));
     }
     if (Array.isArray(item.catalog)) {
-      out.push(...renderCatalogEntries(item.catalog, item.sections ?? [], wrapOpts).map(l => '  ' + l));
+      out.push(...renderCatalogEntries(item.catalog, item.sections ?? [], wrapOpts, item.catalog_routing_summary ?? null).map(l => '  ' + l));
     }
     out.push(...renderDeferredSummaryBlock(item.deferred_summary, item.deferred_counts, wrapOpts));
   }
@@ -2051,7 +2083,7 @@ function renderOverview(result, options = {}) {
     }
   }
   if (Array.isArray(result.catalog)) {
-    out.push('', ...renderCatalogEntries(result.catalog, result.sections ?? [], wrapOpts));
+    out.push('', ...renderCatalogEntries(result.catalog, result.sections ?? [], wrapOpts, result.catalog_routing_summary ?? null));
   }
   if (Array.isArray(result.revisions) && result.revisions.length) {
     out.push('', `Revisions (${result.revisions.length}):`);
@@ -2217,7 +2249,7 @@ function renderRead(result, options = {}) {
       if (typeof resolvedHighestQuestion === 'string' && resolvedHighestQuestion) {
         out.push(wrap('Highest question: ' + resolvedHighestQuestion, '', WIDTH, wrapOpts));
       }
-      out.push(...renderCatalogEntries(c.catalog, sections, wrapOpts));
+      out.push(...renderCatalogEntries(c.catalog, sections, wrapOpts, c.catalog_routing_summary ?? null));
     }
     const judgments = Array.isArray(c.judgments) ? c.judgments : [];
     const related = Array.isArray(c.related_judgments) ? c.related_judgments : [];
@@ -2323,7 +2355,7 @@ function renderRead(result, options = {}) {
       if (typeof resolvedHighestQuestion === 'string' && resolvedHighestQuestion) {
         out.push(wrap('Highest question: ' + resolvedHighestQuestion, '', WIDTH, wrapOpts));
       }
-      out.push(...renderCatalogEntries(content.catalog, sections, wrapOpts));
+      out.push(...renderCatalogEntries(content.catalog, sections, wrapOpts, content.catalog_routing_summary ?? ctx.catalogRoutingSummary ?? null));
     }
     if (closure.selectedJudgments.length || ids.length) {
       if (closure.declaration?.title) out.push('Title: ' + closure.declaration.title);
@@ -2461,7 +2493,18 @@ function compactReadResult(projected, options = {}) {
     out.judgments = judgments;
   } else if (Array.isArray(content.catalog)) {
     if (typeof hq === 'string' && hq) out.highest_question = hq;
-    out.catalog = content.catalog.map(entry => ({ judgment_id: entry?.judgment_id, focus: entry?.focus ?? null }));
+    const hintMap = isObject(options.routingHints) ? options.routingHints : (isObject(ctx.catalogRoutingHints) ? ctx.catalogRoutingHints : null);
+    out.catalog = content.catalog.map(entry => {
+      const h = hintMap && entry?.judgment_id ? hintMap[entry.judgment_id] : null;
+      const row = { judgment_id: entry?.judgment_id, focus: entry?.focus ?? null };
+      for (const key of ['when', 'section', 'has_conflict', 'has_qualify', 'has_boundary', 'has_exception']) {
+        if (entry?.[key] !== undefined) row[key] = entry[key];
+        else if (h?.[key] !== undefined) row[key] = h[key];
+      }
+      return row;
+    });
+    const routingSummary = content.catalog_routing_summary ?? ctx.catalogRoutingSummary ?? null;
+    if (isObject(routingSummary)) out.catalog_routing_summary = routingSummary;
   }
   if (sections.length) out.sections = sections;
   if (relatedJudgments.length) out.related_judgments = relatedJudgments;
@@ -2528,6 +2571,12 @@ function renderValidateInput(result) {
       for (const adv of advisories) {
         out.push(`  * [${adv?.code ?? '?'}] ${adv?.path ?? '?'}: ${adv?.message ?? ''}`.trimEnd());
       }
+    }
+    if (isObject(result.craft_check)) {
+      const cc = result.craft_check;
+      out.push(`CRAFT_CHECKED: ${String(cc.status ?? 'unknown').toUpperCase()} (${cc.error_count ?? 0} error(s), ${cc.warning_count ?? 0} warning(s)) — HUMAN_APPROVED: not_evaluated`);
+      for (const err of cc.errors ?? []) out.push(`  ! [${err.rule_id ?? err.code}] ${err.field ?? '/'}: ${err.message ?? ''}`.trimEnd());
+      for (const warn of cc.warnings ?? []) out.push(`  * [${warn.rule_id ?? warn.code}] ${warn.field ?? '/'}: ${warn.message ?? ''}`.trimEnd());
     }
     return out.join('\n') + '\n';
   }
@@ -3148,11 +3197,21 @@ function renderLint(report, options = {}) {
   const lines = [];
   const targetLabel = `${report.target_kind ?? 'asset'}${report.asset?.asset_id ? ` (${report.asset.asset_id}@${report.asset.asset_version ?? '?'})` : ''}`;
   lines.push(`KDNA Lint [${report.status.toUpperCase()}] — ${targetLabel} (${pluralJudgments(report.judgment_count ?? 0)})`);
+  if (isObject(report.tiers)) {
+    const t = report.tiers;
+    lines.push(`  Tiers: FORMAT_VALID=${t.FORMAT_VALID === true ? 'passed' : String(t.FORMAT_VALID)} | CRAFT_CHECKED=${t.CRAFT_CHECKED ?? 'not_evaluated'} | HUMAN_APPROVED=${t.HUMAN_APPROVED ?? 'not_evaluated'} (requires named human review outside Runtime)`);
+  }
   if (Array.isArray(report.errors) && report.errors.length > 0) {
-    lines.push(`  Tier A · Errors (${report.errors.length}):`);
+    lines.push(`  Blocking Errors (${report.errors.length}):`);
     for (const err of report.errors) {
       lines.push(wrap(`- [${err.code ?? 'error'}] ${err.field || '/'}: ${err.message ?? ''}`, '    ', WIDTH, wrapOpts));
       if (err.hint) lines.push(wrap(`Hint: ${err.hint}`, '      ', WIDTH, wrapOpts));
+    }
+  }
+  if (isObject(report.craft_check) && Array.isArray(report.craft_check.warnings) && report.craft_check.warnings.length > 0) {
+    lines.push(`  CRAFT_CHECKED · Warnings (${report.craft_check.warnings.length}):`);
+    for (const cw of report.craft_check.warnings) {
+      lines.push(wrap(`- [${cw.code ?? cw.rule_id}] ${cw.field || '/'}: ${cw.message ?? ''}`, '    ', WIDTH, wrapOpts));
     }
   }
   const sysList = report.system_warnings?.warnings ?? [];

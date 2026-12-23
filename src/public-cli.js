@@ -11,7 +11,7 @@ const {
 } = require('./draft.js');
 const {
   systemWarnings, affectedByChange, analyzeClosureCascades, scanStalenessSpans,
-  runTraceCheck,
+  runTraceCheck, evaluateCraftChecks, QUALITY_CONTRACT,
 } = require('./lint-core.js');
 const {
   validateAttributionTrace, validateProposalEnvelope, compileProposalsFromAttribution,
@@ -187,14 +187,14 @@ const COMMAND_HELP = {
   ],
   lint: [
     'kdna lint <file.kdna | draft.json | authored.json> [--closure|--no-closure] [--trace-check]',
-    '  [--staleness [--as-of <YYYY-MM-DD>] [--stale-after-days <N>]]',
+    '  [--staleness [--as-of <YYYY-MM-DD>] [--stale-after-days <N>]] [--format-only]',
     '  [--fail-on error|system|advisory] [--allow-read] [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
-    '  Unified read-only health check: Tier A structural errors (exit 1), Tier B 5-class system-integrity',
-    '  graph warnings + weighted craft advisories + single-snapshot mandatory closure floor & BFS cascade',
-    '  bridge-edge attribution (default exit 0 unless --fail-on system|advisory), opt-in --trace-check',
-    '  static native 0.6.0 example/craft/open-question checks (zero LLM calls), and opt-in Tier C',
-    '  --staleness span locators (exit 0, zero synthetic diffs). Never quotes .kdna prose without --allow-read.',
+    '  Three-tier read-only check: FORMAT_VALID (container/digests/schema), CRAFT_CHECKED (8 deterministic',
+    '  prose/semantic rules, exit 1 on blocking errors unless --format-only), and HUMAN_APPROVED (always',
+    '  not_evaluated — requires named human review outside Runtime). Also runs Tier B 5-class system-integrity',
+    '  graph warnings, mandatory closure cascade analysis, opt-in --trace-check, and opt-in Tier C',
+    '  --staleness span locators. Never quotes .kdna prose without --allow-read.',
   ],
   create: [
     'kdna create --draft <draft.json> --output <new-asset.kdna> [--compression none|rfc0024-tier0|rfc0024-tier1] [--allow-compressed-protected] [--format json|human] [--no-checksums]',
@@ -625,7 +625,7 @@ function parse(argv, stdoutIsTTY = false) {
     '--global', '--no-gitattributes', '--dry-run', '--git-external-diff',
     '--json', '--session', '--all',
     '--system', '--compact', '--example', '--verbose', '--metadata',
-    '--closure', '--no-closure', '--staleness', '--trace-check',
+    '--closure', '--no-closure', '--staleness', '--trace-check', '--format-only',
     '--no-wrap', '--no-checksums', '--list',
     '--password-prompt', '--left-password-prompt', '--right-password-prompt',
   ]);
@@ -758,7 +758,7 @@ function parse(argv, stdoutIsTTY = false) {
   const allowed = command === 'init' ? ['--output', '--mode', '--template', '--lang', '--example', '--json']
     : command === 'compile' ? ['--output', '--format', '--no-wrap', '--json']
     : command === 'validate-input' ? ['--format', '--no-wrap', '--json']
-    : command === 'lint' ? ['--closure', '--no-closure', '--trace-check', '--staleness', '--as-of', '--stale-after-days', '--fail-on', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
+    : command === 'lint' ? ['--closure', '--no-closure', '--trace-check', '--staleness', '--as-of', '--stale-after-days', '--fail-on', '--format-only', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'create' ? ['--output', '--allow-create', '--allow-compressed-protected', '--json', '--draft', '--compression', '--format', '--no-wrap', '--no-checksums']
     : command === 'export-draft' ? ['--output', '--allow-lossy', '--allow-source', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'draft-patch' ? ['--patch', '--output', '--auto-lineage', '--in-place', '--format', '--no-wrap', '--json']
@@ -2597,7 +2597,22 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const loaded = await readJson(file);
     if (loaded.error) return loaded.error;
     const checked = await validateWithCore(loaded.value);
-    const payload = { ...checked, action_authorized: false, creation_accepted: false };
+    const unwrapped = loaded.value?.status === 'source_opened' && loaded.value?.edits ? loaded.value.edits : loaded.value;
+    const craftCheck = checked.status === 'valid' ? evaluateCraftChecks(unwrapped, { allowRead: true }) : null;
+    const tiers = checked.status === 'valid'
+      ? {
+          FORMAT_VALID: true,
+          CRAFT_CHECKED: craftCheck.error_count === 0 ? 'passed' : 'failed',
+          HUMAN_APPROVED: 'not_evaluated',
+        }
+      : { FORMAT_VALID: false, CRAFT_CHECKED: 'not_evaluated', HUMAN_APPROVED: 'not_evaluated' };
+    const payload = {
+      ...checked,
+      tiers,
+      ...(craftCheck ? { craft_check: craftCheck } : {}),
+      action_authorized: false,
+      creation_accepted: false,
+    };
     if (resolveHumanDefault(options, stdoutIsTTY)) await write(renderValidateInputHuman(payload));
     else await emit(payload);
     return checked.status === 'valid' ? 0 : 1;
@@ -2609,6 +2624,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       else await emit(obj);
     };
     let input;
+    let draftCraftCheck = null;
     if (options['--draft'] !== undefined) {
       const loaded = await readJson(options['--draft']);
       if (loaded.error) return loaded.error;
@@ -2619,6 +2635,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         await emitCreate({ status: 'rejected', code: 'KDNA_DRAFT_INVALID', diagnostics: checked.diagnostics, action_authorized: false, creation_accepted: false });
         return 1;
       }
+      draftCraftCheck = evaluateCraftChecks(loaded.value, { allowRead: true });
       try { input = compileDraft(loaded.value); }
       catch (error) {
         if (error?.message !== 'KDNA_DRAFT_INVALID') throw error;
@@ -2746,6 +2763,23 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       ...(checksumsInfo ? { checksums: checksumsInfo } : {}),
       evidence: produced.evidence,
       states: independentStates(),
+      ...(draftCraftCheck ? {
+        tiers: {
+          FORMAT_VALID: true,
+          CRAFT_CHECKED: draftCraftCheck.error_count === 0 ? 'passed' : 'failed',
+          HUMAN_APPROVED: 'not_evaluated',
+        },
+        craft_check: {
+          tier: draftCraftCheck.tier,
+          contract: draftCraftCheck.contract,
+          contract_version: draftCraftCheck.contract_version,
+          status: draftCraftCheck.status,
+          error_count: draftCraftCheck.error_count,
+          warning_count: draftCraftCheck.warning_count,
+          errors: draftCraftCheck.errors.slice(0, 20),
+          warnings: draftCraftCheck.warnings.slice(0, 20),
+        },
+      } : {}),
       action_authorized: false,
       creation_accepted: false,
       adoption: 'not_observed',
@@ -3832,6 +3866,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const runClosure = options['--no-closure'] !== true;
     const runStaleness = options['--staleness'] === true;
     const runTrace = options['--trace-check'] === true;
+    const formatOnly = options['--format-only'] === true;
     const failOn = options['--fail-on'] ?? 'error';
     const allowReadLint = options['--allow-read'] === true;
     const staleAfterDays = options['--stale-after-days'] !== undefined ? Number(options['--stale-after-days']) : 365;
@@ -3926,20 +3961,38 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       const safeAdvisories = allowReadLint
         ? rawAdvisories
         : rawAdvisories.map(a => ({ code: a.code, path: a.path }));
+      const extraExceptions = nodes.filter(n => n.role === 'exception' && n.value).map(n => n.value);
+      const extraRelationships = nodes.filter(n => n.role === 'relationship' && n.value).map(n => n.value);
+      const extraReasons = nodes.filter(n => n.role === 'reason' && n.value).map(n => n.value);
+      const craftCheck = formatOnly ? null : evaluateCraftChecks(syntheticInput, {
+        allowRead: allowReadLint,
+        extraExceptions,
+        extraRelationships,
+        extraReasons,
+      });
       const closure = runClosure ? analyzeClosureCascades(view.ir) : null;
       const traceCheck = runTrace ? runTraceCheck(view.ir, { allowRead: allowReadLint }) : null;
-      const containerErrors = traceCheck ? traceCheck.errors : [];
+      const containerErrors = [
+        ...(traceCheck ? traceCheck.errors : []),
+        ...(craftCheck ? craftCheck.errors : []),
+      ];
+      const allCraftAdvisories = craftCheck ? [...safeAdvisories, ...craftCheck.warnings] : safeAdvisories;
       const staleness = runStaleness
         ? scanStalenessSpans(
             { manifest: syntheticInput.manifest, ir: view.ir },
             { asOf, staleAfterDays, allowRead: allowReadLint },
           )
         : null;
-      const exitCode = decideLintExit(containerErrors, sys, closure, safeAdvisories, traceCheck);
-      const hasWarnings = sys.warning_count > 0 || safeAdvisories.length > 0 || (closure?.cascade_warnings?.length ?? 0) > 0 || (traceCheck?.warning_count ?? 0) > 0;
+      const exitCode = decideLintExit(containerErrors, sys, closure, allCraftAdvisories, traceCheck);
+      const hasWarnings = sys.warning_count > 0 || allCraftAdvisories.length > 0 || (closure?.cascade_warnings?.length ?? 0) > 0 || (traceCheck?.warning_count ?? 0) > 0;
       const report = {
         format: 'kdna.lint/1',
         status: containerErrors.length > 0 ? 'errors' : (hasWarnings ? 'warnings' : 'clean'),
+        tiers: {
+          FORMAT_VALID: true,
+          CRAFT_CHECKED: formatOnly ? 'skipped' : (craftCheck.error_count === 0 ? 'passed' : 'failed'),
+          HUMAN_APPROVED: 'not_evaluated',
+        },
         target_kind: 'container',
         asset: {
           asset_id: view.asset?.asset_id ?? null,
@@ -3948,9 +4001,11 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         },
         judgment_count: Array.isArray(view.ir?.catalog) ? view.ir.catalog.length : 0,
         fail_on: failOn,
+        format_only: formatOnly,
         threshold_exceeded: exitCode !== 0,
         read_disclosed: allowReadLint,
         errors: containerErrors,
+        ...(craftCheck ? { craft_check: craftCheck } : {}),
         system_warnings: sys,
         craft_advisories: safeAdvisories,
         ...(runClosure ? { closure } : {}),
@@ -3991,17 +4046,27 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const compiled = unwrapped?.format === DRAFT_FORMAT ? compileDraft(unwrapped) : unwrapped;
     const sys = systemWarnings(compiled.payload);
     const advisories = checked.advisories ?? [];
+    const craftCheck = formatOnly ? null : evaluateCraftChecks(unwrapped, { allowRead: true });
     const closure = runClosure ? analyzeClosureCascades(compiled.payload) : null;
     const traceCheck = runTrace ? runTraceCheck(unwrapped, { allowRead: true }) : null;
-    const draftErrors = traceCheck ? traceCheck.errors : [];
+    const draftErrors = [
+      ...(traceCheck ? traceCheck.errors : []),
+      ...(craftCheck ? craftCheck.errors : []),
+    ];
+    const allDraftAdvisories = craftCheck ? [...advisories, ...craftCheck.warnings] : advisories;
     const staleness = runStaleness
       ? scanStalenessSpans(unwrapped, { asOf, staleAfterDays, allowRead: true })
       : null;
-    const exitCode = decideLintExit(draftErrors, sys, closure, advisories, traceCheck);
-    const hasWarnings = sys.warning_count > 0 || advisories.length > 0 || (closure?.cascade_warnings?.length ?? 0) > 0 || (traceCheck?.warning_count ?? 0) > 0;
+    const exitCode = decideLintExit(draftErrors, sys, closure, allDraftAdvisories, traceCheck);
+    const hasWarnings = sys.warning_count > 0 || allDraftAdvisories.length > 0 || (closure?.cascade_warnings?.length ?? 0) > 0 || (traceCheck?.warning_count ?? 0) > 0;
     const report = {
       format: 'kdna.lint/1',
       status: draftErrors.length > 0 ? 'errors' : (hasWarnings ? 'warnings' : 'clean'),
+      tiers: {
+        FORMAT_VALID: true,
+        CRAFT_CHECKED: formatOnly ? 'skipped' : (craftCheck.error_count === 0 ? 'passed' : 'failed'),
+        HUMAN_APPROVED: 'not_evaluated',
+      },
       target_kind: checked.input_kind ?? 'draft',
       asset: {
         asset_id: compiled.manifest?.asset_id ?? null,
@@ -4009,8 +4074,10 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       },
       judgment_count: checked.judgment_count ?? 0,
       fail_on: failOn,
+      format_only: formatOnly,
       threshold_exceeded: exitCode !== 0,
       errors: draftErrors,
+      ...(craftCheck ? { craft_check: craftCheck } : {}),
       system_warnings: sys,
       craft_advisories: advisories,
       ...(runClosure ? { closure } : {}),
@@ -4027,7 +4094,16 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     if (admission.status !== 'accepted') { await emitResult(admission, result => renderRejectionHuman(command, result, { noWrap })); return 1; }
     const view = viewOf(admission);
     if (!view) { await emitResult({ status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' }, result => renderRejectionHuman(command, result, { noWrap })); return 1; }
-    const result = { status: 'accepted', format_valid: true, states: { ...independentStates(), core: 'valid', interpretation: 'complete' }, diagnostics: [] };
+    const result = {
+      status: 'accepted',
+      format_valid: true,
+      ...(command === 'validate' ? {
+        tier: 'FORMAT_VALID',
+        tiers: { FORMAT_VALID: true, CRAFT_CHECKED: 'not_evaluated', HUMAN_APPROVED: 'not_evaluated' },
+      } : {}),
+      states: { ...independentStates(), core: 'valid', interpretation: 'complete' },
+      diagnostics: [],
+    };
     if (command === 'inspect' && admission.protectedAdmission) {
       Object.assign(result, { tuple: view.tuple, asset: view.asset, digests: view.digests, ir_digest: view.ir_digest, judgment_count: view.ir.catalog.length, runtime_entry_names: view.runtime_entry_names,
         protection: { status: 'unlocked', profile: 'password', encrypted_entries: ['payload.kdnab'] } });
@@ -4124,6 +4200,13 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     }
     const defSum = summarizeDeferredFromIndex(assetIndex, expansionHandles, deliveredExamples);
     if (defSum) ctx.deferredSummary = defSum;
+    if (rawContent?.catalog_routing_summary && typeof rawContent.catalog_routing_summary === 'object') {
+      ctx.catalogRoutingSummary = rawContent.catalog_routing_summary;
+    }
+    if (compactView && typeof compactView.getCatalogRoutingHints === 'function') {
+      const rHints = compactView.getCatalogRoutingHints(rawResult);
+      if (rHints && typeof rHints === 'object') ctx.catalogRoutingHints = rHints;
+    }
     return ctx;
   }
 
@@ -4698,6 +4781,23 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         }
         const ctx = buildReadRenderContext(res.raw, slot.view);
         const content = res.result?.content ?? res.result?.envelope?.content ?? {};
+        let compactCat = null;
+        if (compactView && typeof compactView.compactReadResult === 'function') {
+          try { compactCat = compactView.compactReadResult(res.result, { context: ctx }); } catch { compactCat = null; }
+        }
+        const hintMap = ctx.catalogRoutingHints ?? (compactView && typeof compactView.getCatalogRoutingHints === 'function' ? compactView.getCatalogRoutingHints(res.result) : null);
+        const catalogRows = Array.isArray(compactCat?.catalog) && compactCat.catalog.length
+          ? compactCat.catalog
+          : (Array.isArray(content.catalog) ? content.catalog.map(e => {
+            const h = hintMap && e?.judgment_id ? hintMap[e.judgment_id] : null;
+            const row = { judgment_id: e.judgment_id, focus: e.focus ?? null };
+            for (const key of ['when', 'section', 'has_conflict', 'has_qualify', 'has_boundary', 'has_exception']) {
+              if (e?.[key] !== undefined) row[key] = e[key];
+              else if (h?.[key] !== undefined) row[key] = h[key];
+            }
+            return row;
+          }) : []);
+        const routingSummary = compactCat?.catalog_routing_summary ?? content.catalog_routing_summary ?? ctx.catalogRoutingSummary ?? null;
         const assetMeta = {
           ...(slot.view.asset ?? {}),
           ...(ctx.displayName ? { display_name: ctx.displayName } : {}),
@@ -4711,7 +4811,8 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           ...(observedDigest ? { artifact_digest: observedDigest } : {}),
           ...(ctx.highestQuestion ? { highest_question: ctx.highestQuestion } : {}),
           ...(ctx.sections?.length ? { sections: ctx.sections } : {}),
-          catalog: Array.isArray(content.catalog) ? content.catalog.map(e => ({ judgment_id: e.judgment_id, focus: e.focus ?? null })) : [],
+          ...(routingSummary ? { catalog_routing_summary: routingSummary } : {}),
+          catalog: catalogRows,
           ...(ctx.deferredSummary ? { deferred_summary: ctx.deferredSummary } : {}),
         });
       }

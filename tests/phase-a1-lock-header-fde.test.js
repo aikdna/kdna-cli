@@ -617,7 +617,7 @@ test('kdna draft-patch --auto-lineage --in-place atomically updates draft, popul
       version: '1.0.0',
       judgments: [{
         id: 'j:release',
-        focus: 'Production release canary gate',
+        focus: 'Should builds pass a canary verification gate before production promotion?',
         statement: 'Require canary verification before promoting builds to production.',
         applies_when: 'Promoting service releases.',
         boundaries: ['Does not block emergency incident-lead rollbacks.'],

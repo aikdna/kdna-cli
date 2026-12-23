@@ -1,6 +1,6 @@
 # `kdna.draft/1` Format Reference
 
-`kdna.draft/1` is the concise, human- and agent-friendly authoring format supported by `@aikdna/kdna-cli@0.47.12`. All authoring commands (`init`, `validate-input`, `compile`, `create --draft`, `export-draft`, `draft-patch`) run 100% offline with no online account required.
+`kdna.draft/1` is the concise, human- and agent-friendly authoring format supported by `@aikdna/kdna-cli@0.48.0`. All authoring commands (`init`, `validate-input`, `compile`, `create --draft`, `export-draft`, `draft-patch`) run 100% offline with no online account required.
 
 For the full compiled `0.6.0` creation JSON (`{manifest, payload, members}`) accepted by `kdna create <authored.json>`, see [Authoring field reference](./authoring-field-reference.md).
 
