@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.48.0
+
+- Binds exact live companion packages `@aikdna/kdna-core@0.38.0` and `@aikdna/kdna-read@0.14.0` (Container `0.6.0`, Step 1 `catalog` routing cues `when`/`section`/sparse brake flags, and slimmed `compactReadResult` closure payloads preserving the full RFC-0005 Tier-0 safety floor).
+- Ships single-source `schema/quality-contract.json` and blocking deterministic `CRAFT_CHECKED` checks in `kdna lint` (exiting non-zero on blocking craft defects while keeping `--format-only` explicit and never claiming `HUMAN_APPROVED`).
+- Preserves and renders Step 1 `catalog` routing cues (`when`, `section`, sparse brake markers, `catalog_routing_summary`) in `human` and JSON outputs, and stops truncating or injecting boilerplate in draft/trace helpers.
+
 ## 0.47.12
 
 - Binds exact live companion packages `@aikdna/kdna-core@0.37.18` and `@aikdna/kdna-read@0.13.12` (Container `0.6.0`, unified `16 MiB` container / `24 MiB` decoded payload ceilings, `REALITY_FIRST_PREAMBLE`, and `protected-host-crypto` slot bounds) under the 3-package exact-pin lockstep policy while preserving 100% backward compatibility on the `0.47.x` line (26-line slim default `--help`, 30 top-level commands under `kdna help --all`).

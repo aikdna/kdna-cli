@@ -86,7 +86,9 @@ test("--system warns on each system-integrity class without refusing the asset",
   const plain = await invoke(["validate", file]);
   assert.equal(plain.code, 0);
   assert.equal(Object.hasOwn(plain.row, "system"), false);
-  assert.deepEqual(Object.keys(plain.row).sort(), ["diagnostics", "format_valid", "states", "status"], "the unchanged validate shape");
+  assert.deepEqual(Object.keys(plain.row).sort(), ["diagnostics", "format_valid", "states", "status", "tier", "tiers"], "the format-only validate shape with explicit tier labels");
+  assert.equal(plain.row.tier, "FORMAT_VALID");
+  assert.deepEqual(plain.row.tiers, { FORMAT_VALID: true, CRAFT_CHECKED: "not_evaluated", HUMAN_APPROVED: "not_evaluated" });
   assert.equal(plain.row.status, "accepted");
 });
 

@@ -50,6 +50,7 @@ const SOURCE_FILES = Object.freeze([
   'NOTICE',
   'README.md',
   'public-contract-binding.json',
+  'schema/quality-contract.json',
   'src/cli.js',
   'src/public-cli.js',
   'src/authored-input.js',

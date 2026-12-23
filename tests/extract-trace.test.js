@@ -430,7 +430,10 @@ test('EN and ZH pure 0.6.0 .kdna compilation, validation, read, export-draft, AG
     assert.equal(valRes.code, 0, valRes.text);
     assert.equal(valRes.json.system.status, 'clean');
 
-    const lintRes = await invoke(['lint', outKdna, '--trace-check', '--allow-read']);
+    const lintBlocked = await invoke(['lint', outKdna, '--trace-check', '--allow-read']);
+    assert.equal(lintBlocked.code, 1, lintBlocked.text);
+    assert.equal(lintBlocked.json.tiers.CRAFT_CHECKED, 'failed');
+    const lintRes = await invoke(['lint', outKdna, '--format-only', '--trace-check', '--allow-read']);
     assert.equal(lintRes.code, 0, lintRes.text);
     assert.equal(lintRes.json.trace_check.status, 'clean');
     assert.equal(lintRes.json.trace_check.example_count, 1);
@@ -980,7 +983,10 @@ test('raw-ore adapters: ChatGPT/Claude exports, Claude Code & Codex JSONL, headi
     assert.equal(valSys.code, 0, valSys.text);
     assert.equal(valSys.json.system.status, 'clean');
 
-    const lintTc = await invoke(['lint', compiledKdnaPath, '--trace-check', '--allow-read']);
+    const lintBlocked = await invoke(['lint', compiledKdnaPath, '--trace-check', '--allow-read']);
+    assert.equal(lintBlocked.code, 1, lintBlocked.text);
+    assert.equal(lintBlocked.json.tiers.CRAFT_CHECKED, 'failed');
+    const lintTc = await invoke(['lint', compiledKdnaPath, '--format-only', '--trace-check', '--allow-read']);
     assert.equal(lintTc.code, 0, lintTc.text);
     assert.equal(lintTc.json.trace_check.status, 'clean');
 

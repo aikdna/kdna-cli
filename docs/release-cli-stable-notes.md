@@ -1,5 +1,11 @@
 # Stable CLI change notes
 
+## CLI 0.48.0
+
+- Binds exact live companion packages `@aikdna/kdna-core@0.38.0` and `@aikdna/kdna-read@0.14.0` (Container `0.6.0`, Step 1 `catalog` routing cues with word-boundary-safe Chinese `when` hints, and slimmed `compactReadResult` payloads preserving the RFC-0005 Tier-0 safety floor).
+- Embeds the single-source `schema/quality-contract.json` and upgrades `kdna lint` to enforce deterministic `CRAFT_CHECKED` craft gates (single question, no imperative question, calibrated focus length excluding punctuation/whitespace, no strawman binary, no duplicate/typo pairs, Q/A polarity consistency, register purity, and near-duplicate checks), returning non-zero on blocking errors.
+- Separates `FORMAT_VALID` (`kdna validate`), `CRAFT_CHECKED` (`kdna lint`), and out-of-band `HUMAN_APPROVED` reporting, and forwards/renders Step 1 `catalog` routing cues across `human` and JSON outputs.
+
 ## CLI 0.47.12
 
 - Binds exact live companion packages `@aikdna/kdna-core@0.37.18` and `@aikdna/kdna-read@0.13.12` (Container `0.6.0`, unified `16 MiB` container / `24 MiB` decoded payload ceilings, `REALITY_FIRST_PREAMBLE`, and `protected-host-crypto` slot bounds) while preserving 100% backward compatibility on the `0.47.x` line (26-line slim default `--help`, 30 top-level commands under `kdna help --all`).

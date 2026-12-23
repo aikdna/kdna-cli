@@ -48,7 +48,9 @@ const MIN_LOADER_VERSION_FLOOR = '0.37.11';
 const SLUG = /^[a-z0-9][a-z0-9._-]*$/;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
-const FOCUS_WEIGHTED_UNIT_LIMIT = 42;
+const QUALITY_CONTRACT = require('../schema/quality-contract.json');
+const FOCUS_LIMITS = QUALITY_CONTRACT.focus_limits;
+const FOCUS_WEIGHTED_UNIT_LIMIT = FOCUS_LIMITS.zh.error_above_units;
 const FOCUS_GRAPHEMES = typeof Intl === 'object' && typeof Intl.Segmenter === 'function'
   ? new Intl.Segmenter('zh', { granularity: 'grapheme' })
   : null;
@@ -398,7 +400,7 @@ function exampleDraft(mode, lang) {
       boundaries: '涉及直系亲属紧急事务或不可抗力履约危机时，停用本排期规则并优先处理现场。',
       judgments: [{
         id: 'decision:first-dilemma',
-        focus: '临时高曝光外部邀约与既定深度创作周期冲突时如何抉择',
+        focus: '临时外部邀约与深度创作周期冲突时，该优先保住哪一边？',
         statement: '只要新邀约会切碎本周核心深度创作时段且无法延期至下月，就礼貌婉拒或推荐他人，宁可放弃短期曝光也守住整块创作产出。',
         applies_when: '季度核心作品进入冲刺阶段、收到两周内需交付的演讲或客座评审邀请时。',
         boundaries: '当该邀约直接服务于当前核心作品的关键读者验证且准备耗时不超过半天时，可破例承接。',
@@ -421,7 +423,7 @@ function exampleDraft(mode, lang) {
       boundaries: 'Does not apply to family health emergencies or legally binding obligations.',
       judgments: [{
         id: 'decision:first-dilemma',
-        focus: 'Short-notice speaking invitation versus protected deep-work cycle',
+        focus: 'When a short-notice invitation interrupts deep work, which side gives way?',
         statement: 'Decline or refer out any short-notice invitation that fragments this week’s protected deep-work block unless it can move to next month.',
         applies_when: 'Evaluating new speaking, podcast, or advisory requests due within two weeks during an active writing or product build sprint.',
         boundaries: 'Yields when the event directly tests the current flagship work with core readers and takes under half a day to prepare.',
@@ -447,7 +449,7 @@ function exampleDraft(mode, lang) {
       boundaries: '不适用于仅作私人备忘的灵感草稿或虚构小说文本。',
       judgments: [{
         id: 'work:first-criterion',
-        focus: '核心论断发表前是否配有可核查的具体反例或适用边界',
+        focus: '长文的核心论断发表前，为什么必须附上具体反例或边界？',
         statement: '凡提出普适性方法论或强结论的长文，发表前必须在正文里写清至少一个真实失灵场景或明确的不适用边界，否则退回重写。',
         applies_when: '审阅准备公开发表的长篇方法论文章、经验复盘或行业评论终稿时。',
         boundaries: '纯粹记录个人一次性的旅行见闻或书评摘录无需强行补写失灵边界。',
@@ -478,7 +480,7 @@ function exampleDraft(mode, lang) {
       boundaries: 'Private field notes and creative fiction are outside this editorial standard.',
       judgments: [{
         id: 'work:first-criterion',
-        focus: 'Concrete counter-case or failure boundary alongside strong claims',
+        focus: 'Why must strong essay claims name at least one failure boundary?',
         statement: 'Return any prescriptive essay for revision until each major claim names at least one concrete context where it breaks down or stops applying.',
         applies_when: 'Doing final line and structural edits on publishable essays, playbooks, or industry critiques.',
         boundaries: 'Purely narrative travelogues or personal memoirs without prescriptive advice do not require a failure-boundary section.',
@@ -518,7 +520,7 @@ function exampleDraft(mode, lang) {
       }],
       judgments: [{
         id: 'research:first-position',
-        focus: '外部接口超时场景下的指数退避重试上限',
+        focus: '外部接口超时重试时，指数退避上限应该设在多少次？',
         statement: '对可重试的5xx或网络超时采用带抖动的指数退避，自动重试不超过3次，超限立即转入死信队列等待人工或批量重放。',
         applies_when: '异步消费者调用具备幂等键保护的外部HTTP接口并收到5xx或连接超时。',
         boundaries: '无幂等键保护的扣款或发券接口在确认下游状态前不得自动重放。',
@@ -554,7 +556,7 @@ function exampleDraft(mode, lang) {
       }],
       judgments: [{
         id: 'research:first-position',
-        focus: 'Capped jittered backoff before dead-letter isolation',
+        focus: 'How many jittered retries should run before dead-letter isolation?',
         statement: 'Cap automatic retries at three attempts with jittered exponential backoff on 5xx or timeout responses, then route immediately to the dead-letter queue.',
         applies_when: 'Outbound worker tasks carrying an idempotency key that receive HTTP 5xx or socket timeout errors.',
         boundaries: 'Stops immediately on HTTP 4xx responses or whenever an endpoint lacks idempotency-key deduplication.',
@@ -586,7 +588,7 @@ function exampleDraft(mode, lang) {
     boundaries: '不适用于客户指定风格指南的商业棚拍或严禁裁剪的新闻纪实供稿。',
     judgments: [{
       id: 'main:first',
-      focus: '街头选片时人物动作瞬间与背景干净度的取舍',
+      focus: '街头连拍选片时，动作瞬间与背景干净度该如何取舍？',
       statement: '宁可选一张主体神态与步伐自然、但角落略有杂物的画面，也不选姿态僵硬的「完美构图」空壳照片。',
       applies_when: '在街头连拍的五到十张相近帧里挑出一张留作个人作品集主图时。',
       boundaries: '当背景杂物正好穿过人物头部导致第一眼无法辨认主体时，放弃该帧。',
@@ -602,7 +604,7 @@ function exampleDraft(mode, lang) {
     boundaries: 'Does not apply to client-directed commercial shoots or photojournalism with strict no-crop rules.',
     judgments: [{
       id: 'main:first',
-      focus: 'Candid gesture versus spotless background in street culling',
+      focus: 'When culling street bursts, should candid gesture beat a spotless background?',
       statement: 'Keep the frame with an unguarded gesture and natural stride even if an edge carries mild clutter, over a stiffly posed frame with a sterile background.',
       applies_when: 'Selecting one keeper from a burst of five to ten candid street frames for a personal portfolio.',
       boundaries: 'Drop the frame if background clutter cuts directly across the subject’s face and breaks instant readability.',
@@ -647,7 +649,7 @@ function graphTemplateDraft(lang, example) {
       judgments: [
         {
           id: 'j:release-canary',
-          focus: '常规生产变更是否必须完成金丝雀观察窗口后再全量放行',
+          focus: '常规生产变更全量放行前，是否必须先过金丝雀观察窗口？',
           statement: '常规生产变更须先在 5% 金丝雀流量观察至少 15 分钟且错误率不升反降，方可放量至 100%。',
           applies_when: '非应急状态下向生产集群推送后端服务或配置变更。',
           boundaries: '仅约束面向外部流量的在线服务，不阻塞离线只读报表脚本更新。',
@@ -671,7 +673,7 @@ function graphTemplateDraft(lang, example) {
         },
         {
           id: 'j:evidence-gate',
-          focus: '变更放行前必须核验哪些客观证据而非口头自报',
+          focus: '变更放行前必须核验哪些客观证据，而不是口头自报？',
           statement: '放行决策必须对照同一提交 SHA 的自动化回归结果与可回滚版本摘要，拒绝使用过期构建或脏工作树回执。',
           applies_when: '准备在评审或 CI 中签发生产发布放行信号时。',
           boundaries: '不要求在草稿探索阶段反复生成完整发布包。',
@@ -686,7 +688,7 @@ function graphTemplateDraft(lang, example) {
         },
         {
           id: 'j:incident-brake',
-          focus: '活跃高危事故期间为何直接淘汰一切非止血常规发布',
+          focus: '活跃高危事故期间，为什么必须冻结非止血的常规发布？',
           statement: '只要核心链路存在未闭环的 SEV-1 事故告警，一律立即冻结所有非止血常规发布，优先恢复服务与止损。',
           applies_when: '监控看板存在活跃 SEV-1 事故或核心错误预算已耗尽时。',
           boundaries: { statement: '经事故总指挥书面确认的定向止血回滚补丁除外，但不得夹带无关功能提交。', effect: 'limit' },
@@ -750,7 +752,7 @@ function graphTemplateDraft(lang, example) {
       judgments: [
         {
           id: 'j:release-canary',
-          focus: 'Mandatory canary soak before full production promotion',
+          focus: 'Should routine production changes soak in a canary before full rollout?',
           statement: 'Hold routine production promotions at a 5% canary slice for at least 15 minutes with flat or lower error rates before promoting to 100%.',
           applies_when: 'Promoting routine backend or configuration changes to production clusters.',
           boundaries: 'Applies to externally reachable production services; offline read-only reporting scripts are outside this gate.',
@@ -774,7 +776,7 @@ function graphTemplateDraft(lang, example) {
         },
         {
           id: 'j:evidence-gate',
-          focus: 'Commit-bound evidence required before issuing a release sign-off',
+          focus: 'What commit-bound evidence is required before issuing a release sign-off?',
           statement: 'Require regression receipts bound to the exact clean-worktree commit SHA and rollback artifact digest before approving promotion.',
           applies_when: 'Reviewing or automating a production release go/no-go decision.',
           boundaries: 'Does not require full release artifacts during exploratory local prototyping.',
@@ -789,7 +791,7 @@ function graphTemplateDraft(lang, example) {
         },
         {
           id: 'j:incident-brake',
-          focus: 'Eliminating non-mitigation releases during active SEV-1 incidents',
+          focus: 'Why should non-mitigation releases freeze during an active SEV-1 incident?',
           statement: 'Freeze all non-mitigation routine deployments immediately whenever an unresolved SEV-1 incident is active.',
           applies_when: 'An active SEV-1 incident alert is open or core error budget is exhausted.',
           boundaries: { statement: 'Targeted rollback or mitigation patches approved by the incident commander remain permitted without bundled feature work.', effect: 'limit' },
@@ -2890,10 +2892,10 @@ function focusDisplayWidth(text) {
   return w;
 }
 
-// CJK=1 / ASCII-word=1 weighted focus length:
-// - Each visible non-Latin/non-digit grapheme (CJK character, emoji cluster) counts as 1 unit.
-// - Each contiguous Latin/digit/identifier word (`[A-Za-z0-9_.-]+`, e.g. `KDNA`, `Reader`, `0.6.0`) counts as 1 unit.
-// - Whitespace, control, ignorable code points, and standalone punctuation are skipped.
+// Single-source focus weighting aligned with `schema/quality-contract.json`:
+// - Exclude Chinese/English punctuation, whitespace, control, ignorable, and symbol characters.
+// - Each non-ASCII letter / CJK character counts as 1 weighted unit.
+// - Each contiguous ASCII word token (`[A-Za-z0-9]+` with internal `.`/`_`/`-` joins) counts as 1 weighted unit.
 function weightedFocusUnits(text) {
   const normalized = String(text || '').normalize('NFC');
   const segments = FOCUS_GRAPHEMES
@@ -2902,22 +2904,71 @@ function weightedFocusUnits(text) {
   let units = 0;
   let inAsciiWord = false;
   for (const segment of segments) {
-    if (!/[^\p{White_Space}\p{Default_Ignorable_Code_Point}\p{Control}\p{Punctuation}]/u.test(segment)) {
+    if (!/[^\p{White_Space}\p{Default_Ignorable_Code_Point}\p{Control}\p{Punctuation}\p{Symbol}]/u.test(segment)) {
       if (!/^[._-]+$/.test(segment)) inAsciiWord = false;
       continue;
     }
     const stripped = segment.replace(/[\p{Default_Ignorable_Code_Point}\p{Mark}]/gu, '');
-    if (/^[A-Za-z0-9_.-]+$/.test(stripped)) {
+    if (/^[A-Za-z0-9]+$/.test(stripped)) {
       if (!inAsciiWord) {
         units += 1;
         inAsciiWord = true;
       }
       continue;
     }
+    if (/^[\p{Letter}\p{Number}]/u.test(stripped)) {
+      inAsciiWord = false;
+      units += 1;
+      continue;
+    }
     inAsciiWord = false;
-    units += 1;
   }
   return units;
+}
+
+function countEnglishWords(text) {
+  const normalized = String(text || '').normalize('NFC');
+  const matches = normalized.match(/[A-Za-z0-9]+(?:['’.-][A-Za-z0-9]+)*/g);
+  return matches ? matches.length : 0;
+}
+
+function detectFocusLanguage(text, manifestLanguages) {
+  const normalized = String(text || '').normalize('NFC');
+  const cjkCount = (normalized.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu) || []).length;
+  if (cjkCount >= 2) return 'zh';
+  if (/[A-Za-z]/.test(normalized)) return 'en';
+  const langHint = Array.isArray(manifestLanguages) ? manifestLanguages[0] : manifestLanguages;
+  return /^zh\b/i.test(String(langHint || '')) ? 'zh' : 'en';
+}
+
+function evaluateFocusLength(text, manifestLanguages) {
+  const trimmed = String(text || '').normalize('NFC').trim();
+  const lang = detectFocusLanguage(trimmed, manifestLanguages);
+  const chars = [...trimmed].length;
+  const normBare = normalizeFocusText(trimmed);
+  const isVagueStub = Boolean(normBare) && FOCUS_LIMITS.vague_stubs.some(s => normalizeFocusText(s) === normBare);
+  if (lang === 'zh') {
+    const units = weightedFocusUnits(trimmed);
+    const lim = FOCUS_LIMITS.zh;
+    let level = 'ok';
+    let reason = null;
+    if (isVagueStub) { level = 'error'; reason = 'vague_stub'; }
+    else if (units < lim.min_units) { level = 'error'; reason = 'below_min_units'; }
+    else if (units > lim.error_above_units) { level = 'error'; reason = 'above_error_units'; }
+    else if (chars > lim.max_chars) { level = 'error'; reason = 'above_max_chars'; }
+    else if (units > lim.warning_above_units) { level = 'warning'; reason = 'above_warning_units'; }
+    return { lang, units, words: null, chars, level, reason, limits: lim };
+  }
+  const words = countEnglishWords(trimmed);
+  const lim = FOCUS_LIMITS.en;
+  let level = 'ok';
+  let reason = null;
+  if (isVagueStub) { level = 'error'; reason = 'vague_stub'; }
+  else if (words < lim.min_words) { level = 'error'; reason = 'below_min_words'; }
+  else if (words > lim.error_above_words) { level = 'error'; reason = 'above_error_words'; }
+  else if (chars > lim.error_above_chars) { level = 'error'; reason = 'above_error_chars'; }
+  else if (words > lim.warning_above_words || chars > lim.preferred_max_chars) { level = 'warning'; reason = words > lim.warning_above_words ? 'above_warning_words' : 'above_preferred_chars'; }
+  return { lang, units: words, words, chars, level, reason, limits: lim };
 }
 
 const COUNT_WORDS = Object.freeze({
@@ -3019,14 +3070,14 @@ function computeAdvisories(input, isDraft) {
       if (focus && (focusDisplayWidth(focus) < 12 || (assetTitleNorm && normalizeFocusText(focus) === assetTitleNorm))) {
         advisories.push({ code: 'vague_or_short_focus', path: `${p}.focus`, message: 'focus is very short or repeats the asset title; write a self-contained catalog question/topic so Agents reading only the catalog can pick it accurately.' });
       }
-      const focusUnits = focus ? weightedFocusUnits(focus) : 0;
-      if (focusUnits > FOCUS_WEIGHTED_UNIT_LIMIT) {
+      const focusLen = focus ? evaluateFocusLength(focus, [input.asset?.language]) : null;
+      if (focusLen && (focusLen.level === 'warning' || focusLen.reason === 'above_error_units' || focusLen.reason === 'above_max_chars' || focusLen.reason === 'above_error_words' || focusLen.reason === 'above_error_chars')) {
         advisories.push({
           code: 'long_focus',
           path: `${p}.focus`,
-          message: isChineseDraft
-            ? `目录题名含 ${focusUnits} 个语义单元（汉字按 1、英文词按 1），超过建议上限 ${FOCUS_WEIGHTED_UNIT_LIMIT}。建议缩为约 15–25 单元的自足问句，把背景与理由移入正文。`
-            : `focus spans ${focusUnits} weighted units (CJK char = 1, ASCII word = 1), above the ${FOCUS_WEIGHTED_UNIT_LIMIT}-unit limit; shorten to a crisp ~10-20 word question and move background rationale into statement.`,
+          message: focusLen.lang === 'zh'
+            ? `目录题名含 ${focusLen.units} 个权重单元 / ${focusLen.chars} 字符（标点与空白不计权重），超过提醒线 ${focusLen.limits.warning_above_units}（硬阻断线 ${focusLen.limits.error_above_units} 单元或 ${focusLen.limits.max_chars} 字符）。`
+            : `focus spans ${focusLen.words} words / ${focusLen.chars} chars, above warning threshold ${focusLen.limits.warning_above_words} words / ${focusLen.limits.preferred_max_chars} chars (hard error above ${focusLen.limits.error_above_words} words or ${focusLen.limits.error_above_chars} chars).`,
         });
       }
       if (focus && stmt && focus === stmt) {
@@ -3108,15 +3159,14 @@ function computeAdvisories(input, isDraft) {
     if (focus && (focusDisplayWidth(focus) < 12 || (assetTitleNorm && normalizeFocusText(focus) === assetTitleNorm))) {
       advisories.push({ code: 'vague_or_short_focus', path: `${p}/focus`, message: 'focus is very short or repeats the asset title; write a self-contained catalog question/topic so Agents reading only the catalog can pick it accurately.' });
     }
-    const focusUnits = focus ? weightedFocusUnits(focus) : 0;
-    if (focusUnits > FOCUS_WEIGHTED_UNIT_LIMIT) {
-      const isChineseFull = /^zh\b/i.test(String(input.manifest?.languages?.[0] || ''));
+    const focusLen = focus ? evaluateFocusLength(focus, input.manifest?.languages) : null;
+    if (focusLen && (focusLen.level === 'warning' || focusLen.reason === 'above_error_units' || focusLen.reason === 'above_max_chars' || focusLen.reason === 'above_error_words' || focusLen.reason === 'above_error_chars')) {
       advisories.push({
         code: 'long_focus',
         path: `${p}/focus`,
-        message: isChineseFull
-          ? `目录题名含 ${focusUnits} 个语义单元（汉字按 1、英文词按 1），超过建议上限 ${FOCUS_WEIGHTED_UNIT_LIMIT}。建议缩为约 15–25 单元的自足问句，把背景与理由移入正文。`
-          : `focus spans ${focusUnits} weighted units (CJK char = 1, ASCII word = 1), above the ${FOCUS_WEIGHTED_UNIT_LIMIT}-unit limit; shorten to a crisp ~10-20 word question and move background rationale into statement.`,
+        message: focusLen.lang === 'zh'
+          ? `目录题名含 ${focusLen.units} 个权重单元 / ${focusLen.chars} 字符（标点与空白不计权重），超过提醒线 ${focusLen.limits.warning_above_units}（硬阻断线 ${focusLen.limits.error_above_units} 单元或 ${focusLen.limits.max_chars} 字符）。`
+          : `focus spans ${focusLen.words} words / ${focusLen.chars} chars, above warning threshold ${focusLen.limits.warning_above_words} words / ${focusLen.limits.preferred_max_chars} chars (hard error above ${focusLen.limits.error_above_words} words or ${focusLen.limits.error_above_chars} chars).`,
       });
     }
     if (focus && stmt && focus === stmt) {
@@ -4315,6 +4365,7 @@ module.exports = {
   ROLE_ALIASES_ZH,
   CANONICAL_METHOD_ROLES,
   DUPLICATE_ROLE_FIX_HINT,
+  QUALITY_CONTRACT,
   FOCUS_WEIGHTED_UNIT_LIMIT,
   SOURCE_PROVENANCE_EXTENSION_ID,
   SOURCE_PROVENANCE_DEFINITION,
@@ -4325,6 +4376,9 @@ module.exports = {
   toSemanticValue,
   fromSemanticValue,
   weightedFocusUnits,
+  countEnglishWords,
+  detectFocusLanguage,
+  evaluateFocusLength,
   checkVersionPairAlignment,
   inspectMethodComponents,
   scaffoldDraft,

@@ -57,7 +57,7 @@ function makeBaseDraft(overrides = {}) {
     judgments: overrides.judgments ?? [
       {
         id: 'j:pii-gate',
-        focus: 'Redacting customer PII before calling external LLM APIs',
+        focus: 'How should customer PII be handled before calling external LLM APIs?',
         statement: 'Never transmit unredacted customer PII to external LLM endpoints; redact all identifiers before leaving the VPC.',
         applies_when: 'Preparing support ticket logs or user transcripts for external model calls.',
         boundaries: ['Never include "raw-ssn" or unmasked email addresses in outbound prompt payloads.'],
@@ -81,7 +81,7 @@ function makeBaseDraft(overrides = {}) {
       },
       {
         id: 'j:canary-gate',
-        focus: 'Canary rollout requirement before full production promotion',
+        focus: 'What canary soak is required before full production promotion?',
         statement: 'Require a 15-minute canary soak with error rate under 0.1% before full production rollout.',
         applies_when: 'Promoting service changes to production.',
         boundaries: ['Does not block documented SEV-1 rollback patches approved by incident lead.'],
@@ -95,7 +95,7 @@ function makeBaseDraft(overrides = {}) {
       },
       {
         id: 'j:retention-open',
-        focus: 'Retention window for sanitized debugging prompt logs',
+        focus: 'How long should sanitized debugging prompt logs be retained?',
         statement: 'Sanitized prompt log retention remains open pending security and reliability sign-off; defer to human leads.',
         applies_when: 'Configuring log retention for sanitized outbound prompts.',
         boundaries: ['Defer retention policy changes to security and reliability owners until settled.'],
@@ -116,6 +116,10 @@ test('pure-JS lint-core sandbox: runTraceCheck executes with zero node:* builtin
     const code = fs.readFileSync(resolved, 'utf8');
     const mod = { exports: {} };
     moduleCache.set(resolved, mod);
+    if (resolved.endsWith('.json')) {
+      mod.exports = JSON.parse(code);
+      return mod.exports;
+    }
     const localReq = (spec) => {
       if (spec.startsWith('./') || spec.startsWith('../')) {
         return loadPure(path.resolve(path.dirname(resolved), spec));
@@ -276,7 +280,7 @@ test('kdna lint --trace-check on pure 0.6.0 native craft: contradictions, degene
       judgments: [
         {
           id: 'j:pii-gate',
-          focus: 'Redacting customer PII before calling external LLM APIs',
+          focus: 'How should customer PII be handled before calling external LLM APIs?',
           statement: 'Never transmit unredacted customer PII to external LLM endpoints; redact all identifiers before leaving the VPC.',
           applies_when: 'Preparing support ticket logs or user transcripts for external model calls.',
           boundaries: ['Never include "raw-ssn" or unmasked email addresses in outbound prompt payloads.'],
@@ -303,7 +307,7 @@ test('kdna lint --trace-check on pure 0.6.0 native craft: contradictions, degene
         },
         {
           id: 'j:canary-gate',
-          focus: 'Canary rollout requirement before full production promotion',
+          focus: 'What canary soak is required before full production promotion?',
           statement: 'Require a 15-minute canary soak with error rate under 0.1% before full production rollout.',
           applies_when: 'Promoting service changes to production.',
           boundaries: ['Does not block documented SEV-1 rollback patches approved by incident lead.'],
@@ -363,14 +367,14 @@ test('kdna lint --trace-check on pure 0.6.0 native craft: contradictions, degene
       judgments: [
         {
           id: 'j:platitude',
-          focus: 'Writing clean maintainable software',
+          focus: 'How should teams write clean maintainable software?',
           statement: 'Write clean, clear, well-structured, maintainable code for every feature.',
           applies_when: 'Working on team repositories.',
           method: 'feeling',
         },
         {
           id: 'j:braked-by-native-example',
-          focus: 'Writing concise changelogs',
+          focus: 'How should teams write concise changelogs?',
           statement: 'Write crisp release notes grounded in observed behavior.',
           applies_when: 'Drafting release entries.',
           example: {
@@ -383,7 +387,7 @@ test('kdna lint --trace-check on pure 0.6.0 native craft: contradictions, degene
         },
         {
           id: 'j:stray-open-marker',
-          focus: 'Log retention policy for support transcripts',
+          focus: 'What log retention policy governs support transcripts?',
           statement: '[OPEN QUESTION] Should sanitized transcripts expire after 7 days or 30 days?',
           applies_when: 'Configuring log rotation.',
           boundaries: ['Applies only to support transcript buckets.'],
@@ -391,7 +395,7 @@ test('kdna lint --trace-check on pure 0.6.0 native craft: contradictions, degene
         },
         {
           id: 'j:underspecified-open',
-          focus: 'Enterprise SLA tier threshold',
+          focus: 'What threshold defines the enterprise SLA tier?',
           statement: 'Enterprise tier threshold remains undecided.',
           applies_when: 'Reviewing enterprise contracts.',
           answer_kind: 'other',
@@ -400,7 +404,7 @@ test('kdna lint --trace-check on pure 0.6.0 native craft: contradictions, degene
         },
         {
           id: 'j:unguarded-open',
-          focus: 'Regional failover cadence',
+          focus: 'What cadence governs regional failover drills?',
           statement: 'Active-active failover cadence across zones is still under discussion.',
           applies_when: 'Planning multi-region disaster drills.',
           answer_kind: 'other',
@@ -409,7 +413,7 @@ test('kdna lint --trace-check on pure 0.6.0 native craft: contradictions, degene
         },
         {
           id: 'j:natural-prose-ok',
-          focus: 'Handling unresolved user ambiguity during review',
+          focus: 'How should reviewers handle unresolved user ambiguity?',
           statement: 'When an open question appears in a PR description, ask the author to clarify before approving.',
           applies_when: 'Reviewing pull requests with ambiguous scope.',
           boundaries: ['Does not block typo-only documentation patches.'],
@@ -450,7 +454,7 @@ test('kdna lint --trace-check on pure 0.6.0 native craft: contradictions, degene
     // 3. Preserved KDNA_LINT_TRANSITIVE_CLOSURE_CASCADE at <= 25% threshold + --staleness --as-of
     const judgments16 = Array.from({ length: 16 }, (_, idx) => ({
       id: `j:c${idx + 1}`,
-      focus: `Cascade threshold item ${idx + 1}`,
+      focus: `How should subsystem ${idx + 1} be isolated during releases?`,
       statement: `Maintain strict isolation for subsystem ${idx + 1} during releases.`,
       applies_when: idx === 0 ? 'Since 2024-01-01 when deploying services.' : 'During normal releases.',
       boundaries: [`Limited to subsystem ${idx + 1}.`],

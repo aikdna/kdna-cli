@@ -59,6 +59,10 @@ test('pure-JS subpath exports (@aikdna/kdna-cli/draft, /diff, /lint-core) have z
     const code = fs.readFileSync(resolved, 'utf8');
     const mod = { exports: {} };
     moduleCache.set(resolved, mod);
+    if (resolved.endsWith('.json')) {
+      mod.exports = JSON.parse(code);
+      return mod.exports;
+    }
     const localReq = (spec) => {
       if (spec.startsWith('./') || spec.startsWith('../')) {
         return loadPureModule(path.resolve(path.dirname(resolved), spec));
@@ -336,13 +340,13 @@ test('kdna lint: Tier A/B/C boundaries, weighted CJK+ASCII long_focus calibratio
     const judgments = [];
     for (let i = 1; i <= 15; i++) {
       const id = `j:${String(i).padStart(2, '0')}`;
-      // j:01 gets exactly 42 weighted units (38 CJK + 4 ASCII words) -> must NOT trigger long_focus!
-      // j:15 gets 65 weighted units -> MUST trigger long_focus!
+      // j:01 fits under single-source quality-contract.json (warning_above_units=30, error_above_units=38, max_chars=44)
+      // j:15 exceeds error_above_units=38 -> MUST trigger both long_focus advisory and CRAFT_CHECKED focus_length_ceiling error!
       const focus = i === 1
-        ? '混合云架构下处理跨区域异步队列积压时必须优先保障核心账本幂等性与可回放能力及 OpenTelemetry trace context propagation'
+        ? '跨区域异步队列积压时如何保障账本幂等性与 trace context 透传？'
         : (i === 15
-          ? '当团队在紧急故障窗口内同时修改网关限流阈值与重试退避曲线时必须禁止未经影子流量回放验证的全局热推送及无审批旁路脚本直接上线生产集群'
-          : `分布式存储拓扑第${i}号节点状态切换与仲裁边界控制准则`);
+          ? '当团队在紧急故障窗口内同时修改网关限流阈值与重试退避曲线时必须禁止未经影子流量回放验证的全局热推送及无审批旁路脚本直接上线生产集群？'
+          : `分布式存储第${i}号节点状态切换时如何控制仲裁边界？`);
       judgments.push({
         id,
         focus,
@@ -402,14 +406,20 @@ test('kdna lint: Tier A/B/C boundaries, weighted CJK+ASCII long_focus calibratio
       relationships,
     }, null, 2));
 
-    // Lint on draft.json (default exit 0 even with Tier B warnings)
-    const draftLintRes = runCli(['lint', cascadeDraftPath, '--staleness', '--as-of', '2026-12-07']);
+    // Default lint blocks j:15 overlength craft error (exit 1); --format-only skips CRAFT_CHECKED and keeps Tier B warning exit 0
+    const draftLintBlocked = runCli(['lint', cascadeDraftPath, '--staleness', '--as-of', '2026-12-07']);
+    assert.equal(draftLintBlocked.status, 1, draftLintBlocked.stdout);
+    const draftLintBlockedJson = JSON.parse(draftLintBlocked.stdout);
+    assert.equal(draftLintBlockedJson.tiers.CRAFT_CHECKED, 'failed');
+    assert.ok(draftLintBlockedJson.errors.some(e => e.rule_id === 'focus_length_ceiling' && /judgments\[14\]\.focus/.test(e.field)));
+
+    const draftLintRes = runCli(['lint', cascadeDraftPath, '--format-only', '--staleness', '--as-of', '2026-12-07']);
     assert.equal(draftLintRes.status, 0, draftLintRes.stdout);
     const draftLint = JSON.parse(draftLintRes.stdout);
     assert.equal(draftLint.status, 'warnings');
     assert.ok(draftLint.system_warnings.warnings.some(w => w.code === 'KDNA_SYSTEM_SUPPORT_CONFLICT_PAIR'), JSON.stringify(draftLint.system_warnings));
     const longFocusItems = draftLint.craft_advisories.filter(a => a.code === 'long_focus');
-    assert.equal(longFocusItems.length, 1, `Only j:15 (>42 units) should trigger long_focus, never 42-unit j:01: ${JSON.stringify(longFocusItems)}`);
+    assert.equal(longFocusItems.length, 1, `Only j:15 (>38 units) should trigger long_focus, never j:01: ${JSON.stringify(longFocusItems)}`);
     assert.match(longFocusItems[0].path, /judgments\[14\]\.focus|\/judgments\/14\/focus/);
     assert.ok(draftLint.closure.cascade_warnings.length > 0, `Expected KDNA_LINT_TRANSITIVE_CLOSURE_CASCADE: ${JSON.stringify(draftLint.closure)}`);
     assert.equal(draftLint.closure.cascade_warnings[0].code, 'KDNA_LINT_TRANSITIVE_CLOSURE_CASCADE');
@@ -428,7 +438,7 @@ test('kdna lint: Tier A/B/C boundaries, weighted CJK+ASCII long_focus calibratio
     // Pack to .kdna and verify zero prose disclosure when --allow-read is omitted!
     const packCascade = runCli(['create', '--draft', cascadeDraftPath, '--output', cascadeKdnaPath, '--allow-create']);
     assert.equal(packCascade.status, 0, packCascade.stdout + packCascade.stderr);
-    const closedLintRes = runCli(['lint', cascadeKdnaPath, '--staleness', '--as-of', '2026-12-07']);
+    const closedLintRes = runCli(['lint', cascadeKdnaPath, '--format-only', '--staleness', '--as-of', '2026-12-07']);
     assert.equal(closedLintRes.status, 0, closedLintRes.stdout);
     assert.doesNotMatch(closedLintRes.stdout, /影子流量回放验证/, 'lint without --allow-read must NEVER leak judgment prose');
     assert.doesNotMatch(closedLintRes.stdout, /跨区多活生产环境/, 'lint without --allow-read must NEVER leak context prose');
@@ -437,7 +447,7 @@ test('kdna lint: Tier A/B/C boundaries, weighted CJK+ASCII long_focus calibratio
     assert.ok(closedLint.closure.cascade_warnings.length > 0);
     assert.equal(closedLint.staleness.signals.every(s => s.matched_token === undefined), true);
 
-    const openLintRes = runCli(['lint', cascadeKdnaPath, '--allow-read', '--format', 'human']);
+    const openLintRes = runCli(['lint', cascadeKdnaPath, '--format-only', '--allow-read', '--format', 'human']);
     assert.equal(openLintRes.status, 0, openLintRes.stdout);
     assert.match(openLintRes.stdout, /KDNA_LINT_TRANSITIVE_CLOSURE_CASCADE/);
 
@@ -446,7 +456,7 @@ test('kdna lint: Tier A/B/C boundaries, weighted CJK+ASCII long_focus calibratio
       const n = String(idx + 1).padStart(2, '0');
       return {
         id: `j:scale-${n}`,
-        focus: `大规模四十条判断性能基准中第${n}条架构边界与局部自治约束准则`,
+        focus: `第${n}号子系统的架构边界与局部自治该如何约束？`,
         applies_when: `第${n}个子系统在跨团队协作与契约演进时的独立发布边界。`,
         statement: `保持第${n}个子系统的契约单向兼容，拒绝跨层共享可变私有状态。`,
         reasons: [`跨层共享私有状态会让第${n}个子系统的每次局部修补演变为全仓联调。`],

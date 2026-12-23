@@ -1762,23 +1762,17 @@ function extractNegativeGuardrailsFromTrace(trace, lang) {
     const ctx = textOf(trace.context) || textOf(trace.title);
     boundariesParts.push(
       zh
-        ? `仅适用于与「${truncateText(ctx, 80)}」同类决策场景；不替代显式合规底线。`
-        : `Applies strictly to decisions matching '${truncateText(ctx, 80)}'; does not override explicit security or compliance floors.`,
+        ? `源自观察线索「${ctx}」（需人工补充停手边界）。`
+        : `Derived from observed trace '${ctx}' (author to specify stop line).`,
     );
   }
 
   const titleHead = textOf(trace.title).replace(/^(?:Git Diff|PR Review|Document Redline|Postmortem|Live Correction|ADR|ChatGPT|Claude|Session|Chat Memo|Markdown)\s*[·:-]\s*/i, '');
   let focus = textOf(trace.focus_hint);
   if (!focus) {
-    if (zh) {
-      const headSrc = titleHead || primaryStatement;
-      const sepIdx = headSrc.search(/[，。；！？：:]/);
-      const head = sepIdx >= 0 ? headSrc.slice(0, sepIdx) : headSrc;
-      focus = `处理「${truncateText(head, 18)}」时应守住什么边界？`;
-    } else {
-      const words = (titleHead || primaryStatement).match(/[A-Za-z0-9._-]+/g)?.slice(0, 5) ?? [];
-      focus = `What guardrail governs ${words.join(' ') || 'this change'}?`;
-    }
+    // Keep the raw, unmutilated topic label without mechanical char-slicing or bolted-on
+    // pseudo-question templates; `kdna lint` (CRAFT_CHECKED) requires a human question before release.
+    focus = titleHead || primaryStatement;
   }
 
   return {

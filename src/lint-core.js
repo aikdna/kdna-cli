@@ -9,9 +9,13 @@
  */
 const {
   FORMAT: DRAFT_FORMAT,
+  QUALITY_CONTRACT,
   compileDraft,
   computeAdvisories,
   weightedFocusUnits,
+  countEnglishWords,
+  detectFocusLanguage,
+  evaluateFocusLength,
   FOCUS_WEIGHTED_UNIT_LIMIT,
 } = require('./draft.js');
 
@@ -1803,7 +1807,433 @@ function runTraceCheck(input, options = {}) {
   };
 }
 
+// ---- Deterministic CRAFT_CHECKED Engine (8 rules, zero LLM, zero node:*) ----------
+
+const WORD_SEGMENTER_ZH = typeof Intl === 'object' && typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter('zh', { granularity: 'word' })
+  : null;
+
+const EN_QUESTION_START_RE = /^(?:what|why|how|which|who|whom|whose|where|when|is|are|was|were|do|does|did|can|could|will|would|shall|should|may|might|must|have|has|had|don't|doesn't|didn't|isn't|aren't|wasn't|weren't|won't|wouldn't|can't|cannot|couldn't|shouldn't|haven't|hasn't|hadn't)\b/i;
+const EN_CLAUSE_QUESTION_RE = /(?:,|;|—|–|:)\s*(?:what|why|how|which|who|whom|whose|where|when|is|are|was|were|do|does|did|can|could|will|would|shall|should|may|might|must|have|has|had|don't|doesn't|didn't|isn't|aren't|won't|can't|shouldn't|wouldn't|couldn't)\b/i;
+const EN_IMPERATIVE_OPENER_RE = /^(?:(?:never|always|only|first|immediately|explicitly|jointly|gracefully|strictly|quietly|safely|deterministically)\s+)?(?:contain|stop|keep|require|capture|state|verify|validate|block|shadow|ship|decline|build|halt|route|externalize|bind|run|use|avoid|ensure|enforce|maintain|preserve|protect|allow|forbid|prohibit|prevent|prefer|prioritize|check|test|audit|log|emit|reject|accept|add|remove|strip|document|display|pair|align|trigger|handle|cut|fix|write|read|send|set|make|take|give|put|move|split|merge|drop|skip|freeze|gate|pin|lock|limit|cap|expose|separate|isolate|treat|mark|label|record|review|approve|defer|confirm|clarify|measure|track|monitor|report|notify|escalate|deploy|release|rollback|revert|replace|migrate|upgrade|refactor|clean|trim|tighten|simplify|define|specify|declare|include|exclude|omit|ignore|suppress|hide|show|pass|fail|return|throw|raise|catch|retry|cache|store|save|load|fetch|parse|format|render|encode|decode|encrypt|decrypt|sign|hash|grant|revoke|deny|restrict|enable|disable|support|choose|pick|select|order|rank|sort|filter|map|wrap|unwrap|follow|obey|respect|honor|violate|bypass|override|assume|invent|guess|fabricate|copy|paste|duplicate|repeat|delete|purge|archive|prune|flush|reset|clear|start|finish|close|open|create|update|edit|modify|change|adopt|publish|submit|commit|push|pull|branch|tag|hold|give|balance|attach)\b/i;
+
+const ZH_INTERROGATIVE_RE = /(?:如何|怎样|怎么|为何|为什么|哪(?:几|条|类|一|个|种|些|位|边|方|儿|里|[一二三四五六七八九十两百千\d]+[\p{Script=Han}])|谁|什么|何时|什么时候|多少|多久|多大|多长|几秒|几个|几条|几类|几点|是否|能否|可否|可不可以|能不能|会不会|该不该|值不值|算不算|是不是|要不要|需不需要|应不应该|须不须|有没有|有何|何种|何处|何在|在哪|怎么选|怎么算|怎办|还是|吗[？?]$|呢[？?]$)/u;
+const ZH_DIRECTIVE_RE = /(?:必须|严禁|禁止|不得|务必|切勿|不要|须先|须具备|须兼容|须核对|须测|须显式|须分级|留给.{1,12}独立成|先跟岗|先写|先核验)/u;
+
+const ZH_OPEN_ENDED_RE = /(?:如何|怎样|怎么|为什么|为何|哪(?:几|条|类|一|个|种|些|位|边|方|儿|里|[一二三四五六七八九十两百千\d]+[\p{Script=Han}])|什么|何时|何种|何处|多少|多久|多大|有何不同|有何区别|区别|差异)/u;
+const ZH_BINARY_QUESTION_RE = /(?:还是|是否|能否|可否|可不可以|能不能|会不会|算不算|是不是|要不要|该不该|值不值|需不需要|有没有|吗[？?]$)/u;
+const ZH_BARE_BINARY_LEAD_RE = /^(?:不是|是的|不对|对的|没错|没有|不会|不能|不可以|不行|可以|能|会|需要|不需要|不算|算|应该|不应该|明确拒绝|当然不是|当然是|绝对不是|绝对是)(?:[。！!，,；;—–]|$)/u;
+const EN_OPEN_ENDED_RE = /^(?:how|why|what|which|where|when|who)\b/i;
+const EN_BINARY_LEAD_RE = /^(?:no|yes|nope|yep|correct|incorrect|true|false)(?:[.,!;:—–-]|$)/i;
+
+const ZH_STRAWMAN_RE = /(?:卡在空白(?:首屏|页面)?|放任.{0,8}(?:溢出|崩溃|失控|腐化|泄露|报错|恶化)|一上来连环索权|连环索权|出了事再(?:临场)?想办法|出事后再(?:临场)?想办法|看退出码\s*0\s*就收工|只看退出码|笼统(?:宣称|声称|说)全部(?:搞定|完成|修好)|凭静态检查或旧日志放行|凭旧日志放行|靠旧日志放行|直接传裸截屏|只藏界面按钮|把下版本半成品.{0,8}藏进|硬造虚假.{0,6}按钮|拍脑袋|闭眼放行|撞大运|假装(?:没事|完成|已修)|不管不顾|直接裸奔)/u;
+const EN_STRAWMAN_RE = /\b(?:let (?:the )?reviewers? (?:hit|stall on|get stuck on) (?:a )?blank|wait until (?:an )?outage|ship (?:broken|untested|blindly)|ignore (?:overflow|errors|failures|security)|claim (?:everything|all) (?:works|done)|cold-launch ambush|spam permission|raw uncaptioned screen dumps|only hiding UI)\b/i;
+
+const REPEAT_PUNCT_RE = /[？?]{2,}|[！!]{2,}|[。]{2,}|[，,]{2,}|[；;]{2,}|[：:]{2,}/u;
+const REPEAT_CJK_PHRASE_DIRECT_RE = /([\p{Script=Han}]{4,})\s*\1/u;
+const REPEAT_CJK_PHRASE_NEAR_RE = /([\p{Script=Han}]{6,})[\p{Script=Han}]{1,3}\1/u;
+const REPEAT_EN_PHRASE_RE = /\b([A-Za-z][A-Za-z0-9'-]*(?:\s+[A-Za-z][A-Za-z0-9'-]*){2,})\s+\1\b/iu;
+
+const LEGIT_AABB_RE = /(?:时时刻刻|实实在在|从从容容|清清楚楚|明明白白|认认真真|踏踏实实|干干净净|安安静静|方方面面|点点滴滴|反反复复|陆陆续续|世世代代|源源不断|头头是道|井井有条|息息相关|蒸蒸日上|比比皆是|滔滔不绝|栩栩如生|津津有味|斤斤计较|喋喋不休|闷闷不乐|欣欣向荣|跃跃欲试|格格不入|遥遥无期|摇摇欲坠|岌岌可危|匆匆忙忙|急急忙忙|马马虎虎|模模糊糊|隐隐约约|吞吞吐吐|支支吾吾|磕磕绊绊|零零碎碎|零零散散|密密麻麻|结结巴巴|迷迷糊糊|战战兢兢|唯唯诺诺|彬彬有礼|落落大方|熙熙攘攘|朝朝暮暮|和和美美|家家户户|大大咧咧|絮絮叨叨|坦坦荡荡|堂堂正正|兢兢业业|勤勤恳恳)/gu;
+const EXPLICIT_TYPO_PAIR_RE = /(?<![超定及实同按准临随暂限延])时时(?=[，,。；;：:！!？?\s]|$)/u;
+// Only ungrammatical adjacent repeats of Chinese function/connector/particle characters are flagged
+// across word tokens, avoiding false positives on compound boundaries like 长文文档, 正文文字, 超时时, 而非非沟通.
+const NEVER_REPEAT_FUNCTION_HAN = new Set([
+  ...'的了与和或并被把将在以为因但且即则若如而由向于之也都不却又才就虽既故凡须必',
+]);
+
+const BOILERPLATE_PREFIX_RE = /(?:说明性情境：|Illustrative scenario:|用于体系说明、事前准备、实时现场或事后复盘：)/u;
+const INTERNAL_ID_LEAK_RE = /(?:^|[:_-])(?:snf|eval|tmp|wip)(?:$|[:_-])/i;
+const SOFT_DOMAIN_RE = /(?:沟通|情感|关系|写作|审美|哲学|摄影|设计|生活|修养|communication|relationship|writing|aesthetic|philosophy|photography|design)/i;
+const TECH_DOMAIN_RE = /(?:软件|代码|工程|架构|数据库|运维|部署|发布门禁|\b(?:api|cli|sdk|saas|devops|sre|code review|deployment|release gate|database|kubernetes)\b)/i;
+
+function craftFinding(ruleId, severity, field, reason, message, hint, options = {}) {
+  const allowRead = options.allowRead !== false;
+  const item = {
+    code: `KDNA_CRAFT_${ruleId.toUpperCase()}`,
+    rule_id: ruleId,
+    severity,
+    stage: 'craft',
+    field,
+    reason,
+    message: allowRead ? message : `Craft check "${ruleId}" (${reason}) triggered; pass --allow-read to inspect text.`,
+  };
+  if (options.judgmentId && allowRead) item.judgment_id = options.judgmentId;
+  if (allowRead && hint) item.hint = hint;
+  return item;
+}
+
+function stripLeadingQuotes(text) {
+  return String(text || '').replace(/^[\s"'“”‘’「」『』《》*`>-]+/u, '').trim();
+}
+
+function detectQuestionTypoOrRepeat(text) {
+  const raw = String(text || '').normalize('NFC');
+  if (!raw.trim()) return null;
+  const pm = REPEAT_PUNCT_RE.exec(raw);
+  if (pm) return { reason: 'repeated_punctuation', snippet: pm[0] };
+  const dm = REPEAT_CJK_PHRASE_DIRECT_RE.exec(raw);
+  if (dm) return { reason: 'repeated_phrase', snippet: dm[0].slice(0, 32) };
+  const nm = REPEAT_CJK_PHRASE_NEAR_RE.exec(raw);
+  if (nm) return { reason: 'repeated_phrase', snippet: nm[0].slice(0, 36) };
+  const em = REPEAT_EN_PHRASE_RE.exec(raw);
+  if (em) return { reason: 'repeated_phrase', snippet: em[0].slice(0, 48) };
+  const scrubbed = raw.replace(LEGIT_AABB_RE, '□');
+  const tm = EXPLICIT_TYPO_PAIR_RE.exec(scrubbed);
+  if (tm) return { reason: 'duplicate_char_typo', snippet: scrubbed.slice(Math.max(0, tm.index - 4), tm.index + 6) };
+  if (WORD_SEGMENTER_ZH) {
+    const tokens = [...WORD_SEGMENTER_ZH.segment(scrubbed)].map(p => p.segment);
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (/^([\p{Script=Han}])\1$/u.test(tok) && NEVER_REPEAT_FUNCTION_HAN.has(tok[0])) {
+        return { reason: 'duplicate_char_typo', snippet: tok };
+      }
+      if (i > 0 && /^[\p{Script=Han}]$/u.test(tok) && tok === tokens[i - 1] && NEVER_REPEAT_FUNCTION_HAN.has(tok)) {
+        return { reason: 'duplicate_char_typo', snippet: tok + tok };
+      }
+    }
+  }
+  return null;
+}
+
+function normalizeFocusForSim(text) {
+  return String(text || '').normalize('NFC').toLowerCase()
+    .replace(/[\p{White_Space}\p{Punctuation}\p{Symbol}]+/gu, '');
+}
+
+function focusSimilarityTokens(text, lang) {
+  const norm = String(text || '').normalize('NFC').toLowerCase();
+  if (lang === 'zh') {
+    const chars = [...norm.replace(/[\p{White_Space}\p{Punctuation}\p{Symbol}]+/gu, '')];
+    const set = new Set();
+    for (let i = 0; i < chars.length - 1; i++) set.add(chars[i] + chars[i + 1]);
+    return set;
+  }
+  const words = (norm.match(/[a-z0-9]+/g) || []).filter(w => !EN_STOPWORDS.has(w));
+  return new Set(words);
+}
+
+function collectCraftTextEntries(input, isDraft, options = {}) {
+  const entries = [];
+  const push = (field, text, judgmentId = null) => {
+    if (typeof text === 'string' && text.trim()) entries.push({ field, text: text.trim(), judgmentId });
+  };
+  const src = isDraft ? input : (isObj(input?.payload) ? input.payload : {});
+  const judgments = Array.isArray(src.judgments) ? src.judgments : [];
+  const prefix = isDraft ? 'judgments' : '/payload/judgments';
+  const sep = isDraft ? '.' : '/';
+
+  judgments.forEach((j, i) => {
+    if (!isObj(j)) return;
+    const base = `${prefix}${isDraft ? `[${i}]` : `/${i}`}`;
+    const jid = typeof j.id === 'string' ? j.id : null;
+    push(`${base}${sep}focus`, j.focus, jid);
+    const stmt = isDraft
+      ? (isText(j.statement) ? j.statement : (typeof j.formation_rule === 'string' ? j.formation_rule : j.formation_rule?.statement))
+      : j.core_expression?.statement;
+    push(`${base}${sep}${isDraft ? 'statement' : 'core_expression/statement'}`, stmt, jid);
+    const scope = isDraft ? j.applies_when : j.scope?.statement;
+    push(`${base}${sep}${isDraft ? 'applies_when' : 'scope/statement'}`, scope, jid);
+
+    if (typeof j.boundaries === 'string') push(`${base}${sep}boundaries`, j.boundaries, jid);
+    else if (isObj(j.boundaries) && typeof j.boundaries.statement === 'string') push(`${base}${sep}boundaries`, j.boundaries.statement, jid);
+    else if (Array.isArray(j.boundaries?.value)) {
+      j.boundaries.value.forEach((b, bi) => push(`${base}${sep}boundaries[${bi}]`, typeof b === 'string' ? b : b?.statement, jid));
+    } else if (Array.isArray(j.boundaries)) {
+      j.boundaries.forEach((b, bi) => push(`${base}${sep}boundaries[${bi}]`, typeof b === 'string' ? b : b?.statement, jid));
+    }
+
+    const exList = Array.isArray(j.exceptions) ? j.exceptions : (Array.isArray(j.exceptions?.value) ? j.exceptions.value : []);
+    exList.forEach((e, ei) => {
+      if (!isObj(e)) return;
+      push(`${base}${sep}exceptions[${ei}].when`, typeof e.when === 'string' ? e.when : e.when?.statement, jid);
+      push(`${base}${sep}exceptions[${ei}].statement`, e.statement, jid);
+      push(`${base}${sep}exceptions[${ei}].replace_boundary`, typeof e.replace_boundary === 'string' ? e.replace_boundary : e.effect?.replacement?.statement, jid);
+    });
+
+    const misList = Array.isArray(j.misuse) ? j.misuse : (Array.isArray(j.misuse?.value) ? j.misuse.value : []);
+    misList.forEach((m, mi) => push(`${base}${sep}misuse[${mi}]`, typeof m === 'string' ? m : m?.statement, jid));
+
+    if (Array.isArray(j.reasons)) {
+      j.reasons.forEach((r, ri) => push(`${base}${sep}reasons[${ri}]`, typeof r === 'string' ? r : r?.statement, jid));
+    }
+    if (isObj(j.method?.roles)) {
+      for (const [rk, rv] of Object.entries(j.method.roles)) push(`${base}${sep}method.roles.${rk}`, rv, jid);
+    } else if (Array.isArray(j.method?.components)) {
+      j.method.components.forEach((c, ci) => push(`${base}${sep}method.components[${ci}]`, c?.statement, jid));
+    }
+  });
+
+  const rels = Array.isArray(src.relationships) ? src.relationships : [];
+  rels.forEach((r, i) => push(`relationships[${i}].statement`, r?.statement, null));
+  const reasons = Array.isArray(src.reasons) ? src.reasons : [];
+  reasons.forEach((r, i) => push(`reasons[${i}].statement`, typeof r === 'string' ? r : r?.statement, r?.judgment_ref ?? null));
+
+  for (const [idx, e] of (Array.isArray(options.extraExceptions) ? options.extraExceptions : []).entries()) {
+    if (!isObj(e)) continue;
+    push(`exceptions[${idx}].statement`, e.statement, e.owner_ref?.id ?? null);
+    push(`exceptions[${idx}].replace_boundary`, e.effect?.replacement?.statement, e.owner_ref?.id ?? null);
+  }
+  for (const [idx, r] of (Array.isArray(options.extraRelationships) ? options.extraRelationships : []).entries()) {
+    if (!isObj(r)) continue;
+    push(`relationships[${idx}].statement`, r.statement, null);
+  }
+  for (const [idx, r] of (Array.isArray(options.extraReasons) ? options.extraReasons : []).entries()) {
+    if (!isObj(r)) continue;
+    push(`reasons[${idx}].statement`, r.statement, r.judgment_ref ?? null);
+  }
+  return entries;
+}
+
+function evaluateCraftChecks(input, options = {}) {
+  const allowRead = options.allowRead !== false;
+  const isDraft = isObj(input) && input.format === DRAFT_FORMAT;
+  const src = isDraft ? input : (isObj(input?.payload) ? input.payload : {});
+  const manifestLanguages = isDraft ? [input.asset?.language] : (Array.isArray(input?.manifest?.languages) ? input.manifest.languages : []);
+  const judgments = Array.isArray(src.judgments) ? src.judgments : [];
+  const errors = [];
+  const warnings = [];
+  const fOpts = { allowRead };
+
+  // Asset domain profile for register_purity jargon check
+  const assetMetaText = isDraft
+    ? [input.asset?.title, input.asset?.summary, input.scope].filter(Boolean).join(' ')
+    : [input?.manifest?.title, input?.manifest?.summary, input?.payload?.declarations?.scope?.statement].filter(Boolean).join(' ');
+  const isSoftNonTechDomain = SOFT_DOMAIN_RE.test(assetMetaText) && !TECH_DOMAIN_RE.test(assetMetaText);
+
+  const normalizedFocuses = [];
+  let yonghuCount = 0;
+
+  judgments.forEach((j, i) => {
+    if (!isObj(j)) return;
+    const jid = typeof j.id === 'string' ? j.id : null;
+    const focusPath = isDraft ? `judgments[${i}].focus` : `/payload/judgments/${i}/focus`;
+    const stmtPath = isDraft ? `judgments[${i}].statement` : `/payload/judgments/${i}/core_expression/statement`;
+    const focus = typeof j.focus === 'string' ? j.focus.normalize('NFC').trim() : '';
+    const stmt = isDraft
+      ? (isText(j.statement) ? j.statement.trim() : (typeof j.formation_rule === 'string' ? j.formation_rule.trim() : (isText(j.formation_rule?.statement) ? j.formation_rule.statement.trim() : '')))
+      : (isText(j.core_expression?.statement) ? j.core_expression.statement.trim() : '');
+    const lang = detectFocusLanguage(focus, manifestLanguages);
+    const localOpts = { allowRead, judgmentId: jid };
+
+    // Rule 7 (ID check): register_purity on internal eval abbreviation leaked into public ID
+    if (jid && INTERNAL_ID_LEAK_RE.test(jid)) {
+      warnings.push(craftFinding(
+        'register_purity', 'warning', isDraft ? `judgments[${i}].id` : `/payload/judgments/${i}/id`,
+        'internal_eval_id_token',
+        `Public judgment ID "${jid}" exposes an internal evaluation abbreviation.`,
+        'Rename the ID to reflect the domain concept rather than internal eval tags (e.g. snf, eval, wip).',
+        localOpts,
+      ));
+    }
+
+    if (focus) {
+      // Rule 1: single_question_only
+      const qMarks = focus.match(/[?？]/g) || [];
+      let singleQOk = false;
+      if (qMarks.length === 0) {
+        errors.push(craftFinding(
+          'single_question_only', 'error', focusPath, 'missing_question_mark',
+          `focus "${focus}" is not a question (missing trailing ? / ？).`,
+          'Rewrite as one genuine, natural question ending with a single ? or ？.',
+          localOpts,
+        ));
+      } else if (qMarks.length >= 2) {
+        errors.push(craftFinding(
+          'single_question_only', 'error', focusPath, 'multiple_questions',
+          `focus "${focus}" bundles ${qMarks.length} question marks.`,
+          'Split into separate entries or distill to one focused question with exactly one trailing ? / ？.',
+          localOpts,
+        ));
+      } else if (!/[?？]\s*$/u.test(focus)) {
+        errors.push(craftFinding(
+          'single_question_only', 'error', focusPath, 'question_mark_not_trailing',
+          `focus "${focus}" places its question mark before the end.`,
+          'Place the single ? / ？ at the very end of the question.',
+          localOpts,
+        ));
+      } else {
+        singleQOk = true;
+      }
+
+      // Rule 2: no_imperative_question
+      if (singleQOk) {
+        if (lang === 'en') {
+          const startsGenuine = EN_QUESTION_START_RE.test(focus) || EN_CLAUSE_QUESTION_RE.test(focus);
+          if (!startsGenuine && EN_IMPERATIVE_OPENER_RE.test(focus)) {
+            errors.push(craftFinding(
+              'no_imperative_question', 'error', focusPath, 'imperative_verb_with_question_mark',
+              `focus "${focus}" bolts "?" onto an imperative command.`,
+              'Reframe as a genuine inquiry (for example starting with How, Why, What, When, Should, or Which).',
+              localOpts,
+            ));
+          }
+        } else {
+          const hasInterrogative = ZH_INTERROGATIVE_RE.test(focus);
+          if (!hasInterrogative) {
+            const reason = ZH_DIRECTIVE_RE.test(focus) ? 'directive_with_question_mark' : 'statement_with_question_mark';
+            errors.push(craftFinding(
+              'no_imperative_question', 'error', focusPath, reason,
+              `focus "${focus}" appends "？" to a directive or declarative statement without genuine inquiry framing.`,
+              'Rewrite with a genuine question frame (e.g. 如何 / 为什么 / 哪些 / 是否 / 还是 / 吗).',
+              localOpts,
+            ));
+          }
+        }
+      }
+
+      // Rule 3: focus_length_ceiling
+      const len = evaluateFocusLength(focus, manifestLanguages);
+      if (len.level === 'error') {
+        errors.push(craftFinding(
+          'focus_length_ceiling', 'error', focusPath, len.reason,
+          len.lang === 'zh'
+            ? `focus has ${len.units} weighted units / ${len.chars} chars (limit: ${len.limits.min_units}–${len.limits.error_above_units} units, max ${len.limits.max_chars} chars; punctuation & whitespace excluded).`
+            : `focus has ${len.words} words / ${len.chars} chars (limit: ${len.limits.min_words}–${len.limits.error_above_words} words, max ${len.limits.error_above_chars} chars).`,
+          'Rewrite naturally to fit single-source quality-contract.json limits; put routing cues in applies_when.',
+          localOpts,
+        ));
+      } else if (len.level === 'warning') {
+        warnings.push(craftFinding(
+          'focus_length_ceiling', 'warning', focusPath, len.reason,
+          len.lang === 'zh'
+            ? `focus has ${len.units} weighted units / ${len.chars} chars (above preferred ceiling ${len.limits.warning_above_units} units; hard error at ${len.limits.error_above_units} units or ${len.limits.max_chars} chars).`
+            : `focus has ${len.words} words / ${len.chars} chars (above preferred ceiling ${len.limits.warning_above_words} words / ${len.limits.preferred_max_chars} chars; hard error at ${len.limits.error_above_words} words or ${len.limits.error_above_chars} chars).`,
+          'Consider tightening focus and moving scenario keywords into applies_when.',
+          localOpts,
+        ));
+      }
+
+      // Rule 4: no_strawman_binary
+      if ((lang === 'zh' && focus.includes('还是') && ZH_STRAWMAN_RE.test(focus))
+        || (lang === 'en' && /\bor\b/i.test(focus) && EN_STRAWMAN_RE.test(focus))) {
+        errors.push(craftFinding(
+          'no_strawman_binary', 'error', focusPath, 'strawman_caricature_option',
+          `focus "${focus}" pairs a sensible choice against an absurd or self-sabotaging strawman.`,
+          'Replace the loaded binary with the real tension between two plausible priorities, or ask an open question.',
+          localOpts,
+        ));
+      }
+
+      // Rule 6: qa_polarity_consistency
+      if (singleQOk && stmt) {
+        const cleanStmt = stripLeadingQuotes(stmt);
+        const isOpenZh = lang === 'zh' && ZH_OPEN_ENDED_RE.test(focus) && !ZH_BINARY_QUESTION_RE.test(focus);
+        let isOpenEn = false;
+        if (lang === 'en') {
+          const commaIdx = focus.indexOf(',');
+          const mainClause = commaIdx >= 0 ? focus.slice(commaIdx + 1).trim() : focus;
+          isOpenEn = EN_OPEN_ENDED_RE.test(mainClause) || (commaIdx < 0 && EN_OPEN_ENDED_RE.test(focus));
+        }
+        if ((isOpenZh && ZH_BARE_BINARY_LEAD_RE.test(cleanStmt)) || (isOpenEn && EN_BINARY_LEAD_RE.test(cleanStmt))) {
+          errors.push(craftFinding(
+            'qa_polarity_consistency', 'error', stmtPath, 'bare_binary_lead_for_open_question',
+            `statement opens with a bare binary answer ("${cleanStmt.slice(0, 12)}") to an open-ended question "${focus}".`,
+            'Answer the open-ended question directly instead of leading with Yes/No/不是。/是的。/明确拒绝.',
+            localOpts,
+          ));
+        }
+      }
+
+      // Collect for Rule 8: no_near_duplicate_focus
+      normalizedFocuses.push({
+        path: focusPath,
+        judgmentId: jid,
+        lang,
+        norm: normalizeFocusForSim(focus),
+        tokens: focusSimilarityTokens(focus, lang),
+        raw: focus,
+      });
+    }
+
+    if (isSoftNonTechDomain && stmt) {
+      yonghuCount += (stmt.match(/用户/g) || []).length;
+    }
+  });
+
+  // Rule 5 & Rule 7 (text scan across all fields + standalone container exception/relationship nodes)
+  const textEntries = collectCraftTextEntries(input, isDraft, options);
+  const seenRepeatKey = new Set();
+  for (const entry of textEntries) {
+    const rep = detectQuestionTypoOrRepeat(entry.text);
+    if (rep) {
+      const dedupKey = `${entry.judgmentId ?? entry.field}|${rep.reason}|${rep.snippet}`;
+      if (!seenRepeatKey.has(dedupKey)) {
+        seenRepeatKey.add(dedupKey);
+        errors.push(craftFinding(
+          'no_repeated_substring_or_typo', 'error', entry.field, rep.reason,
+          `Detected ${rep.reason} ("${rep.snippet}") in authored prose.`,
+          'Remove duplicated characters, duplicated phrases, or repeated punctuation.',
+          { allowRead, judgmentId: entry.judgmentId },
+        ));
+      }
+    }
+    if (BOILERPLATE_PREFIX_RE.test(entry.text)) {
+      warnings.push(craftFinding(
+        'register_purity', 'warning', entry.field, 'boilerplate_template_prefix',
+        `Detected mechanical boilerplate prefix in "${entry.text.slice(0, 32)}".`,
+        'Write a concrete, natural domain scenario without generator template prefixes.',
+        { allowRead, judgmentId: entry.judgmentId },
+      ));
+    }
+    if (isSoftNonTechDomain && entry.field !== 'focus' && !entry.field.includes('statement')) {
+      yonghuCount += (entry.text.match(/用户/g) || []).length;
+    }
+  }
+  if (isSoftNonTechDomain && yonghuCount >= 2) {
+    warnings.push(craftFinding(
+      'register_purity', 'warning', isDraft ? 'judgments' : '/payload/judgments', 'domain_register_jargon_yonghu',
+      `Detected engineering/support term "用户" ${yonghuCount} times in a non-engineering/interpersonal/aesthetic work.`,
+      'Prefer domain-natural wording (such as 对方 / 读者 / 听众 / 来访者) where appropriate.',
+      fOpts,
+    ));
+  }
+
+  // Rule 8: no_near_duplicate_focus
+  for (let i = 0; i < normalizedFocuses.length; i++) {
+    for (let k = i + 1; k < normalizedFocuses.length; k++) {
+      const a = normalizedFocuses[i];
+      const b = normalizedFocuses[k];
+      if (!a.norm || !b.norm) continue;
+      if (a.norm === b.norm) {
+        warnings.push(craftFinding(
+          'no_near_duplicate_focus', 'warning', b.path, 'exact_duplicate_focus',
+          `focus duplicates ${a.path} ("${b.raw}").`,
+          'Split distinct sub-questions or merge duplicate entries.',
+          { allowRead, judgmentId: b.judgmentId },
+        ));
+        continue;
+      }
+      if (a.lang !== b.lang) continue;
+      const minSize = a.lang === 'zh' ? 6 : 4;
+      if (a.tokens.size < minSize || b.tokens.size < minSize) continue;
+      const sim = jaccard(a.tokens, b.tokens);
+      if (sim >= 0.72) {
+        warnings.push(craftFinding(
+          'no_near_duplicate_focus', 'warning', b.path, 'near_duplicate_focus',
+          `focus closely overlaps ${a.path} (Jaccard=${sim.toFixed(2)}).`,
+          'Clarify how these two questions differ or merge overlapping entries.',
+          { allowRead, judgmentId: b.judgmentId },
+        ));
+      }
+    }
+  }
+
+  return {
+    tier: 'CRAFT_CHECKED',
+    contract: QUALITY_CONTRACT.schema,
+    contract_version: QUALITY_CONTRACT.version,
+    status: errors.length > 0 ? 'errors' : (warnings.length > 0 ? 'warnings' : 'clean'),
+    error_count: errors.length,
+    warning_count: warnings.length,
+    errors,
+    warnings,
+  };
+}
+
 module.exports = {
+  QUALITY_CONTRACT,
+  evaluateCraftChecks,
   canonicalJson,
   normalizedRelations,
   dependencyEdges,
