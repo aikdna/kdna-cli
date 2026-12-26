@@ -12,9 +12,9 @@ const cliPath = path.join(repoRoot, 'src', 'cli.js');
 const localContractPath = path.join(repoRoot, 'schema', 'quality-contract.json');
 const siblingContractPath = path.resolve(repoRoot, '..', 'kdna', 'schema', 'quality-contract.json');
 
-const { evaluateCraftChecks, QUALITY_CONTRACT } = require('../src/lint-core.js');
+const { evaluateCraftChecks, QUALITY_CONTRACT, IMPLEMENTED_CRAFT_RULE_IDS } = require('../src/lint-core.js');
 const { scaffoldDraft, weightedFocusUnits, countEnglishWords, evaluateFocusLength } = require('../src/draft.js');
-const { compactReadResult, renderReadHuman } = require('../src/human.js');
+const { compactReadResult, renderReadHuman, ERROR_CODES } = require('../src/human.js');
 
 function runCli(args) {
   return spawnSync(process.execPath, [cliPath, ...args], {
@@ -272,4 +272,66 @@ test('compactReadResult and renderReadHuman preserve catalog routing hints and s
   assert.match(rendered, /\[conflict\] \[exception\]/);
   assert.match(rendered, /\[qualify\]/);
   assert.doesNotMatch(rendered, /\[boundary\]/, 'per-row [boundary] omitted when all_have_boundary=true');
+});
+
+test('Phase 1A Spec 1.2: quality-contract 1.1.0 aligns 9 craft rules with IMPLEMENTED_CRAFT_RULE_IDS and ERROR_CODES/kdna explain', () => {
+  assert.equal(QUALITY_CONTRACT.version, '1.1.0');
+  assert.equal(QUALITY_CONTRACT.catalog_routing.when_truncated_trigger_warn, true);
+  assert.equal(QUALITY_CONTRACT.catalog_routing.when_duplicate_prefix_min_units, 6);
+
+  const contractRuleIds = QUALITY_CONTRACT.craft_rules.map(r => r.id);
+  assert.equal(contractRuleIds.length, 9);
+  assert.equal(IMPLEMENTED_CRAFT_RULE_IDS.length, 9);
+  assert.equal(new Set(contractRuleIds).size, 9, 'contract craft_rules must have unique ids');
+  assert.equal(new Set(IMPLEMENTED_CRAFT_RULE_IDS).size, 9, 'IMPLEMENTED_CRAFT_RULE_IDS must have unique ids');
+  assert.deepEqual([...contractRuleIds].sort(), [...IMPLEMENTED_CRAFT_RULE_IDS].sort());
+  assert.ok(contractRuleIds.includes('highest_question_form'));
+
+  // Verify the 9th rule (highest_question_form) actually fires as warning when highest_question lacks ?/？
+  const hqCheck = evaluateCraftChecks({
+    ...makeDraft([
+      { id: 'j:ok', focus: '在冲突面前如何守住核心原则？', statement: '先守住核心原则。', applies_when: '发生冲突时。' },
+    ]),
+    highest_question: '这是一句陈述句而不是提问。',
+  });
+  assert.equal(hqCheck.error_count, 0);
+  assert.ok(
+    hqCheck.warnings.some(w => w.rule_id === 'highest_question_form' && w.code === 'KDNA_CRAFT_HIGHEST_QUESTION_FORM'),
+    `expected highest_question_form warning: ${JSON.stringify(hqCheck.warnings)}`,
+  );
+
+  // Every craft rule in quality-contract.json must exist in ERROR_CODES and pass `kdna explain`
+  for (const rule of QUALITY_CONTRACT.craft_rules) {
+    const code = `KDNA_CRAFT_${rule.id.toUpperCase()}`;
+    assert.ok(
+      Object.prototype.hasOwnProperty.call(ERROR_CODES, code),
+      `missing ERROR_CODES entry for craft rule "${rule.id}" (${code})`,
+    );
+    const exp = runCli(['explain', code]);
+    assert.equal(exp.status, 0, `kdna explain ${code} failed:\n${exp.stdout}\n${exp.stderr}`);
+    assert.match(exp.stdout, new RegExp(code));
+  }
+
+  // All 9 new Phase 1A error codes must exist in ERROR_CODES and exit 0 via `kdna explain`
+  const phase1aErrorCodes = [
+    'KDNA_CRAFT_WHEN_TRUNCATED_TRIGGER',
+    'KDNA_CRAFT_WHEN_DUPLICATE_PREFIX',
+    'KDNA_REVIEW_DIFF_JUDGMENT_COUNT_SHRUNK',
+    'KDNA_REVIEW_DIFF_CONFLICT_BRAKE_DROPPED',
+    'KDNA_REVIEW_DIFF_BOUNDARY_DROPPED',
+    'KDNA_REVIEW_DIFF_BODY_SHRUNK',
+    'KDNA_REVIEW_DIFF_CATALOG_BUDGET_REGRESSED',
+    'KDNA_REVIEW_DIFF_ASSET_UID_MISMATCH',
+    'KDNA_PATCH_REGRESSION_GUARD',
+  ];
+  assert.equal(phase1aErrorCodes.length, 9);
+  for (const code of phase1aErrorCodes) {
+    assert.ok(
+      Object.prototype.hasOwnProperty.call(ERROR_CODES, code),
+      `missing Phase 1A ERROR_CODES entry: ${code}`,
+    );
+    const exp = runCli(['explain', code]);
+    assert.equal(exp.status, 0, `kdna explain ${code} failed:\n${exp.stdout}\n${exp.stderr}`);
+    assert.match(exp.stdout, new RegExp(code));
+  }
 });

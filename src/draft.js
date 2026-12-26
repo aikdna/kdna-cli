@@ -3846,16 +3846,460 @@ function computePayloadAffected(beforePayload, afterPayload) {
   };
 }
 
+const DRAFT_PATCH_FORMAT_1 = 'kdna.draft-patch/1';
+const DRAFT_PATCH_FORMAT_11 = 'kdna.draft-patch/1.1';
+const PATCH_ARRAY_ALLOWED_TARGETS = Object.freeze([
+  'worldview',
+  'value_order',
+  'misuse',
+  'boundaries',
+  'exceptions',
+  'sources',
+  'sections',
+]);
+const PATCH_ARRAY_ALLOWED_TARGET_SET = new Set(PATCH_ARRAY_ALLOWED_TARGETS);
+const PATCH_PLACEHOLDER_BOUNDARY_RE = /^(?:无|暂无|没有|不适用|略|待补充|待定|none|n\/?a|nil|null|tbd|todo|placeholder|fixme|xxx+|\.+|-+|—+)[.。!！?？;；:：,\s]*$/iu;
+const PATCH_BOUNDARY_MIN_MEANINGFUL_CHARS = 6;
+
+function cloneJson(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function rejectPatchInvalid(field, reason, message, hint) {
+  return {
+    status: 'rejected',
+    ok: false,
+    code: 'KDNA_DRAFT_PATCH_INVALID',
+    reason,
+    diagnostics: [diag(field, reason, message, hint)],
+  };
+}
+
+function meaningfulCharCount(text) {
+  const matches = String(text || '').match(/[\p{L}\p{N}]/gu);
+  return matches ? matches.length : 0;
+}
+
+function isPlaceholderOrStubBoundary(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return true;
+  if (PATCH_PLACEHOLDER_BOUNDARY_RE.test(raw)) return true;
+  const stripped = raw.replace(/[.。!！?？;；:：,\s]+$/gu, '').trim();
+  if (!stripped || PATCH_PLACEHOLDER_BOUNDARY_RE.test(stripped)) return true;
+  return meaningfulCharCount(raw) < PATCH_BOUNDARY_MIN_MEANINGFUL_CHARS;
+}
+
+function boundaryStatementOf(item) {
+  if (typeof item === 'string') return item;
+  if (isObj(item) && typeof item.statement === 'string') return item.statement;
+  return null;
+}
+
+function reasonStatementOf(item) {
+  if (typeof item === 'string') return item;
+  if (isObj(item) && typeof item.statement === 'string') return item.statement;
+  return null;
+}
+
+function extractDraftBoundaryTexts(boundariesVal) {
+  if (boundariesVal === undefined || boundariesVal === null) return [];
+  const list = Array.isArray(boundariesVal) ? boundariesVal : [boundariesVal];
+  const out = [];
+  for (const item of list) {
+    const stmt = boundaryStatementOf(item);
+    if (stmt !== null) out.push(stmt);
+  }
+  return out;
+}
+
+function countSubstantiveDraftBoundaries(boundariesVal) {
+  return extractDraftBoundaryTexts(boundariesVal).filter(text => !isPlaceholderOrStubBoundary(text)).length;
+}
+
+function draftJudgmentStatementText(j) {
+  if (isText(j?.statement)) return j.statement;
+  if (typeof j?.formation_rule === 'string') return j.formation_rule;
+  if (isObj(j?.formation_rule) && isText(j.formation_rule.statement)) return j.formation_rule.statement;
+  return '';
+}
+
+function draftJudgmentBodyMeaningfulChars(j) {
+  const parts = [draftJudgmentStatementText(j)];
+  if (Array.isArray(j?.reasons)) {
+    for (const r of j.reasons) {
+      const stmt = reasonStatementOf(r);
+      if (stmt !== null) parts.push(stmt);
+    }
+  }
+  for (const b of extractDraftBoundaryTexts(j?.boundaries)) {
+    parts.push(b);
+  }
+  return meaningfulCharCount(parts.join(' '));
+}
+
+function draftJudgmentLifecycleStatus(j) {
+  if (!isObj(j)) return 'removed';
+  return typeof j.lifecycle === 'string' ? j.lifecycle : (j.lifecycle?.status ?? 'active');
+}
+
+function conflictPairKey(a, b) {
+  return a < b ? `${a}<->${b}` : `${b}<->${a}`;
+}
+
+function resolveIndexInRange(idx, length, fieldPath, { allowEnd = false } = {}) {
+  const maxAllowed = allowEnd ? length : length - 1;
+  if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0 || idx > maxAllowed) {
+    const rangeHint = allowEnd
+      ? `Provide an integer index from 0 to ${length}.`
+      : (length > 0 ? `Provide an integer index from 0 to ${length - 1}.` : 'Target array is empty.');
+    return {
+      error: rejectPatchInvalid(
+        fieldPath,
+        'index_out_of_range',
+        `${fieldPath} index ${String(idx)} is out of range for array of length ${length}.`,
+        rangeHint,
+      ),
+    };
+  }
+  return { index: idx };
+}
+
+function resolveExactSingleMatch(arr, predicate, fieldPath, label) {
+  const hits = [];
+  for (let i = 0; i < arr.length; i++) {
+    if (predicate(arr[i], i)) hits.push(i);
+  }
+  if (hits.length === 0) {
+    return {
+      error: rejectPatchInvalid(
+        fieldPath,
+        'target_not_found',
+        `${label} matched 0 entries.`,
+        'Verify the exact target text or id exists in the draft.',
+      ),
+    };
+  }
+  if (hits.length >= 2) {
+    return {
+      error: rejectPatchInvalid(
+        fieldPath,
+        'target_ambiguous',
+        `${label} matched ${hits.length} entries; expected exactly 1.`,
+        'Disambiguate using an explicit 0-based index.',
+      ),
+    };
+  }
+  return { index: hits[0] };
+}
+
+function resolveUpdateLocator(arr, entry, fieldPath, { matchKey, matchPredicate, label }) {
+  const hasIndex = entry.index !== undefined;
+  const hasMatch = entry[matchKey] !== undefined;
+  if (!hasIndex && !hasMatch) {
+    return {
+      error: rejectPatchInvalid(
+        fieldPath,
+        'missing_field',
+        `${fieldPath} requires either "index" or "${matchKey}".`,
+        `Specify index (0-based integer) or ${matchKey}.`,
+      ),
+    };
+  }
+  if (hasIndex) {
+    const idxRes = resolveIndexInRange(entry.index, arr.length, `${fieldPath}.index`);
+    if (idxRes.error) return idxRes;
+    if (hasMatch) {
+      if (typeof entry[matchKey] !== 'string') {
+        return {
+          error: rejectPatchInvalid(`${fieldPath}.${matchKey}`, 'invalid_value', `${fieldPath}.${matchKey} must be a string.`, `Provide a string for ${matchKey}.`),
+        };
+      }
+      if (!matchPredicate(arr[idxRes.index], entry[matchKey])) {
+        return {
+          error: rejectPatchInvalid(
+            `${fieldPath}.${matchKey}`,
+            'target_not_found',
+            `${label} at index ${idxRes.index} does not match ${matchKey}.`,
+            'Verify the index and exact text refer to the same entry.',
+          ),
+        };
+      }
+    }
+    return idxRes;
+  }
+  if (typeof entry[matchKey] !== 'string') {
+    return {
+      error: rejectPatchInvalid(`${fieldPath}.${matchKey}`, 'invalid_value', `${fieldPath}.${matchKey} must be a string.`, `Provide a string for ${matchKey}.`),
+    };
+  }
+  return resolveExactSingleMatch(
+    arr,
+    item => matchPredicate(item, entry[matchKey]),
+    `${fieldPath}.${matchKey}`,
+    `${label} (${matchKey})`,
+  );
+}
+
+function applyRemoveSelectors(arr, selectors, fieldPath, { matchPredicate, label }) {
+  const toRemove = new Set();
+  for (let sIdx = 0; sIdx < selectors.length; sIdx++) {
+    const sel = selectors[sIdx];
+    const sp = `${fieldPath}[${sIdx}]`;
+    let resolvedIdx;
+    if (typeof sel === 'number') {
+      const idxRes = resolveIndexInRange(sel, arr.length, sp);
+      if (idxRes.error) return idxRes;
+      resolvedIdx = idxRes.index;
+    } else if (typeof sel === 'string') {
+      const matchRes = resolveExactSingleMatch(arr, item => matchPredicate(item, sel), sp, label);
+      if (matchRes.error) return matchRes;
+      resolvedIdx = matchRes.index;
+    } else {
+      return {
+        error: rejectPatchInvalid(sp, 'invalid_value', `${sp} must be a 0-based integer index or exact string match.`, 'Provide an integer index or exact string.'),
+      };
+    }
+    if (toRemove.has(resolvedIdx)) {
+      return {
+        error: rejectPatchInvalid(
+          sp,
+          'target_not_found',
+          `${sp} targets index ${resolvedIdx} which was already matched for removal.`,
+          'Target each entry at most once per remove list.',
+        ),
+      };
+    }
+    toRemove.add(resolvedIdx);
+  }
+  return {
+    nextArray: arr.filter((_, idx) => !toRemove.has(idx)),
+    removedIndices: [...toRemove].sort((a, b) => a - b),
+  };
+}
+
+function auditDraftPatchRegressions(baseDraft, nextDraft, options = {}) {
+  const allowShrink = Boolean(options?.allowShrink);
+  const allowDropBrake = Boolean(options?.allowDropBrake);
+  const maxShrinkPct = typeof options?.maxShrinkPct === 'number' && Number.isFinite(options.maxShrinkPct)
+    ? options.maxShrinkPct
+    : 40;
+  const minBodyCharsForRatio = typeof options?.minBodyCharsForRatio === 'number' && Number.isFinite(options.minBodyCharsForRatio)
+    ? options.minBodyCharsForRatio
+    : 40;
+  const rawAllowShrinkIds = options?.judgmentAllowShrinkIds;
+  const judgmentAllowShrinkIds = rawAllowShrinkIds instanceof Set
+    ? rawAllowShrinkIds
+    : new Set(Array.isArray(rawAllowShrinkIds) ? rawAllowShrinkIds : []);
+
+  const baseJudgments = Array.isArray(baseDraft?.judgments) ? baseDraft.judgments.filter(isObj) : [];
+  const nextJudgments = Array.isArray(nextDraft?.judgments) ? nextDraft.judgments.filter(isObj) : [];
+  const baseById = new Map(baseJudgments.map(j => [j.id, j]));
+  const nextById = new Map(nextJudgments.map(j => [j.id, j]));
+
+  const baseCount = baseJudgments.length;
+  const nextCount = nextJudgments.length;
+  const baseActive = baseJudgments.filter(j => draftJudgmentLifecycleStatus(j) === 'active').length;
+  const nextActive = nextJudgments.filter(j => draftJudgmentLifecycleStatus(j) === 'active').length;
+
+  const allViolations = [];
+
+  // G1: judgment count or active judgment shrinkage
+  if (nextCount < baseCount) {
+    allViolations.push({
+      guard: 'G1',
+      reason: 'judgment_count_shrunk',
+      before_count: baseCount,
+      after_count: nextCount,
+      unlock_flag: '--allow-shrink',
+    });
+  } else if (baseActive - nextActive > 1) {
+    allViolations.push({
+      guard: 'G1',
+      reason: 'active_judgment_shrink',
+      before_active: baseActive,
+      after_active: nextActive,
+      unlock_flag: '--allow-shrink',
+    });
+  }
+
+  // G2: conflict brake dropped or downgraded to non-conflict
+  const baseConflicts = (Array.isArray(baseDraft?.relationships) ? baseDraft.relationships : [])
+    .filter(rel => isObj(rel) && rel.kind === 'conflict' && isText(rel.from) && isText(rel.to));
+  const nextConflicts = (Array.isArray(nextDraft?.relationships) ? nextDraft.relationships : [])
+    .filter(rel => isObj(rel) && rel.kind === 'conflict' && isText(rel.from) && isText(rel.to));
+  const nextConflictsByPair = new Map();
+  for (const rel of nextConflicts) {
+    const pk = conflictPairKey(rel.from, rel.to);
+    if (!nextConflictsByPair.has(pk)) nextConflictsByPair.set(pk, []);
+    nextConflictsByPair.get(pk).push(rel);
+  }
+  for (const baseRel of baseConflicts) {
+    const pk = conflictPairKey(baseRel.from, baseRel.to);
+    const pool = nextConflictsByPair.get(pk);
+    let matchedIdx = -1;
+    if (Array.isArray(pool) && pool.length > 0) {
+      if (isText(baseRel.id)) {
+        matchedIdx = pool.findIndex(r => r.id === baseRel.id);
+      }
+      if (matchedIdx < 0) matchedIdx = 0;
+    }
+    if (matchedIdx >= 0) {
+      pool.splice(matchedIdx, 1);
+    } else {
+      allViolations.push({
+        guard: 'G2',
+        reason: 'conflict_brake_dropped',
+        relationship: `conflict:${baseRel.from}->${baseRel.to}`,
+        ...(isText(baseRel.id) ? { relationship_id: baseRel.id } : {}),
+        unlock_flag: '--allow-drop-brake',
+      });
+    }
+  }
+
+  // G3 & G4: per-judgment boundary preservation and body shrinkage audit
+  let totalBefore = 0;
+  let totalAfter = 0;
+  const perJudgmentAudit = [];
+
+  for (const baseJ of baseJudgments) {
+    const beforeChars = draftJudgmentBodyMeaningfulChars(baseJ);
+    const beforeBoundaries = countSubstantiveDraftBoundaries(baseJ.boundaries);
+    totalBefore += beforeChars;
+    const nextJ = nextById.get(baseJ.id);
+    if (!nextJ) {
+      perJudgmentAudit.push({
+        judgment_id: baseJ.id,
+        status: 'removed',
+        before_chars: beforeChars,
+        after_chars: 0,
+        delta: -beforeChars,
+        shrink_pct: beforeChars > 0 ? 100 : 0,
+        before_boundaries: beforeBoundaries,
+        after_boundaries: 0,
+      });
+      continue;
+    }
+    const afterChars = draftJudgmentBodyMeaningfulChars(nextJ);
+    const afterBoundaries = countSubstantiveDraftBoundaries(nextJ.boundaries);
+    totalAfter += afterChars;
+
+    const rawShrinkPct = beforeChars > 0 ? ((beforeChars - afterChars) / beforeChars) * 100 : 0;
+    const shrinkPct = Number(Math.max(0, rawShrinkPct).toFixed(1));
+    const perJudgmentOptIn = judgmentAllowShrinkIds.has(baseJ.id);
+
+    perJudgmentAudit.push({
+      judgment_id: baseJ.id,
+      status: 'retained',
+      before_chars: beforeChars,
+      after_chars: afterChars,
+      delta: afterChars - beforeChars,
+      shrink_pct: shrinkPct,
+      before_boundaries: beforeBoundaries,
+      after_boundaries: afterBoundaries,
+      ...(perJudgmentOptIn ? { allow_shrink: true } : {}),
+    });
+
+    // G3: retained judgment had substantive boundary, now emptied or stubbed
+    if (beforeBoundaries >= 1 && afterBoundaries === 0) {
+      allViolations.push({
+        guard: 'G3',
+        reason: 'boundary_emptied_or_stubbed',
+        judgment_id: baseJ.id,
+        before_substantive_boundaries: beforeBoundaries,
+        after_substantive_boundaries: afterBoundaries,
+        unlock_flag: '--allow-drop-brake',
+      });
+    }
+
+    // G4: retained judgment body shrunk beyond threshold
+    if (beforeChars >= minBodyCharsForRatio && rawShrinkPct > maxShrinkPct && !perJudgmentOptIn) {
+      allViolations.push({
+        guard: 'G4',
+        reason: 'judgment_body_shrunk',
+        judgment_id: baseJ.id,
+        before_chars: beforeChars,
+        after_chars: afterChars,
+        shrink_pct: shrinkPct,
+        threshold_pct: maxShrinkPct,
+        unlock_flag: '--allow-shrink',
+      });
+    }
+  }
+
+  for (const nextJ of nextJudgments) {
+    if (baseById.has(nextJ.id)) continue;
+    const afterChars = draftJudgmentBodyMeaningfulChars(nextJ);
+    const afterBoundaries = countSubstantiveDraftBoundaries(nextJ.boundaries);
+    totalAfter += afterChars;
+    perJudgmentAudit.push({
+      judgment_id: nextJ.id,
+      status: 'added',
+      before_chars: 0,
+      after_chars: afterChars,
+      delta: afterChars,
+      shrink_pct: 0,
+      before_boundaries: 0,
+      after_boundaries: afterBoundaries,
+    });
+  }
+
+  // G5: asset-level total prose shrinkage across all judgments
+  const totalRawShrinkPct = totalBefore > 0 ? ((totalBefore - totalAfter) / totalBefore) * 100 : 0;
+  const totalShrinkPct = Number(Math.max(0, totalRawShrinkPct).toFixed(1));
+  if (totalBefore >= minBodyCharsForRatio && totalRawShrinkPct > maxShrinkPct) {
+    allViolations.push({
+      guard: 'G5',
+      reason: 'asset_prose_shrunk',
+      before_chars: totalBefore,
+      after_chars: totalAfter,
+      shrink_pct: totalShrinkPct,
+      threshold_pct: maxShrinkPct,
+      unlock_flag: '--allow-shrink',
+    });
+  }
+
+  const blocking = [];
+  const waived = [];
+  for (const v of allViolations) {
+    const isWaived = (v.guard === 'G1' || v.guard === 'G4' || v.guard === 'G5')
+      ? allowShrink
+      : ((v.guard === 'G2' || v.guard === 'G3') ? allowDropBrake : false);
+    if (isWaived) waived.push(v);
+    else blocking.push(v);
+  }
+
+  return {
+    ok: blocking.length === 0,
+    violations: blocking,
+    waived_violations: waived,
+    all_violations: allViolations,
+    shrink_audit: {
+      judgment_count: { before: baseCount, after: nextCount, delta: nextCount - baseCount },
+      active_judgment_count: { before: baseActive, after: nextActive, delta: nextActive - baseActive },
+      conflict_edges: { before: baseConflicts.length, after: nextConflicts.length, delta: nextConflicts.length - baseConflicts.length },
+      total_body_chars: {
+        before: totalBefore,
+        after: totalAfter,
+        delta: totalAfter - totalBefore,
+        shrink_pct: totalShrinkPct,
+      },
+      max_shrink_pct: maxShrinkPct,
+      min_body_chars_for_ratio: minBodyCharsForRatio,
+      judgments: perJudgmentAudit,
+    },
+  };
+}
+
 function applyDraftPatch(baseDraft, rawPatch, options = {}) {
   if (!isObj(baseDraft)) {
-    return { status: 'rejected', code: 'KDNA_DRAFT_INVALID', diagnostics: [diag('', 'not_an_object', 'Draft must be a JSON object.', 'Provide a valid kdna.draft/1 JSON object.')] };
+    return { status: 'rejected', ok: false, code: 'KDNA_DRAFT_INVALID', diagnostics: [diag('', 'not_an_object', 'Draft must be a JSON object.', 'Provide a valid kdna.draft/1 JSON object.')] };
   }
   const baseProblems = validateDraft(baseDraft);
   if (baseProblems.length > 0) {
-    return { status: 'rejected', code: 'KDNA_DRAFT_INVALID', diagnostics: baseProblems };
+    return { status: 'rejected', ok: false, code: 'KDNA_DRAFT_INVALID', diagnostics: baseProblems };
   }
   if (!isObj(rawPatch)) {
-    return { status: 'rejected', code: 'KDNA_DRAFT_PATCH_INVALID', diagnostics: [diag('', 'not_an_object', 'Patch must be a JSON object.', 'Provide a kdna.draft-patch/1 or kdna.proposal/1.0.0 JSON object.')] };
+    return rejectPatchInvalid('', 'not_an_object', 'Patch must be a JSON object.', 'Provide a kdna.draft-patch/1, kdna.draft-patch/1.1, or kdna.proposal/1.0.0 JSON object.');
   }
 
   let patch = rawPatch;
@@ -3871,6 +4315,7 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
     if (propCheck.status !== 'valid') {
       return {
         status: 'rejected',
+        ok: false,
         code: 'KDNA_PROPOSAL_INVALID',
         diagnostics: propCheck.diagnostics,
       };
@@ -3880,6 +4325,7 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
     if (draftNormId !== propNormId) {
       return {
         status: 'rejected',
+        ok: false,
         code: 'KDNA_PROPOSAL_ASSET_MISMATCH',
         diagnostics: [diag(
           'base_asset.asset_id',
@@ -3892,6 +4338,7 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
     if (isText(rawPatch.base_asset.asset_uid) && isText(baseDraft.asset?.asset_uid) && rawPatch.base_asset.asset_uid !== baseDraft.asset.asset_uid) {
       return {
         status: 'rejected',
+        ok: false,
         code: 'KDNA_PROPOSAL_ASSET_MISMATCH',
         diagnostics: [diag(
           'base_asset.asset_uid',
@@ -3904,7 +4351,7 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
     fromProposal = true;
     appliedProposalId = rawPatch.proposal_id;
     patch = {
-      format: 'kdna.draft-patch/1',
+      format: DRAFT_PATCH_FORMAT_1,
       version: isText(rawPatch.target_version) ? rawPatch.target_version : bumpPatchSemver(baseDraft.asset?.version),
       summary: rawPatch.summary,
       operations: rawPatch.operations,
@@ -3923,26 +4370,42 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
   if (unknownPatchKeys.length > 0) {
     return {
       status: 'rejected',
+      ok: false,
       code: 'KDNA_DRAFT_PATCH_INVALID',
+      reason: 'unknown_field',
       diagnostics: unknownPatchKeys.map(k => diag(k, 'unknown_field', `Unknown patch field "${k}".`, `Allowed: ${[...allowedPatchKeys].join(', ')}.`)),
     };
   }
-  if (patch.format !== undefined && patch.format !== 'kdna.draft-patch/1') {
-    return {
-      status: 'rejected',
-      code: 'KDNA_DRAFT_PATCH_INVALID',
-      diagnostics: [diag('format', 'bad_format', 'patch.format must be "kdna.draft-patch/1" when provided.', 'Set "format": "kdna.draft-patch/1" or omit format.')],
-    };
+  if (patch.format !== undefined && patch.format !== DRAFT_PATCH_FORMAT_1 && patch.format !== DRAFT_PATCH_FORMAT_11) {
+    return rejectPatchInvalid(
+      'format',
+      'bad_format',
+      'patch.format must be "kdna.draft-patch/1" or "kdna.draft-patch/1.1" when provided.',
+      'Set "format": "kdna.draft-patch/1.1", "kdna.draft-patch/1", or omit format.',
+    );
   }
 
-  const next = JSON.parse(JSON.stringify(baseDraft));
+  const next = cloneJson(baseDraft);
+  const fieldChanges = [];
   // Lock cross-version asset_uid & created_at so patching version/title/id never mutates identity!
   if (!isText(next.asset.asset_uid)) next.asset.asset_uid = `uid:${baseDraft.asset.id}`;
   if (!isText(next.asset.created_at) && isText(baseDraft.timestamp)) next.asset.created_at = baseDraft.timestamp;
 
-  if (isObj(patch.asset)) Object.assign(next.asset, JSON.parse(JSON.stringify(patch.asset)));
-  if (isText(patch.version)) next.asset.version = patch.version;
-  if (isText(patch.judgment_version)) next.asset.judgment_version = patch.judgment_version;
+  if (isObj(patch.asset)) {
+    const clonedAssetPatch = cloneJson(patch.asset);
+    Object.assign(next.asset, clonedAssetPatch);
+    for (const ak of Object.keys(clonedAssetPatch)) {
+      fieldChanges.push({ target: 'asset', field: `asset.${ak}`, action: 'set' });
+    }
+  }
+  if (isText(patch.version)) {
+    next.asset.version = patch.version;
+    fieldChanges.push({ target: 'asset', field: 'asset.version', action: 'set' });
+  }
+  if (isText(patch.judgment_version)) {
+    next.asset.judgment_version = patch.judgment_version;
+    fieldChanges.push({ target: 'asset', field: 'asset.judgment_version', action: 'set' });
+  }
   if (patch.timestamp !== undefined) next.timestamp = patch.timestamp;
   else next.timestamp = nowZ();
 
@@ -3973,11 +4436,15 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
       };
       next.asset.lineage = [...existingLineage, entry];
       autoLineageAdded = entry;
+      fieldChanges.push({ target: 'asset', field: 'asset.lineage', action: 'append' });
     }
   }
 
   for (const topKey of ['scope', 'highest_question', 'boundaries', 'exceptions', 'misuse', 'worldview', 'value_order', 'sources', 'sections', 'relationships']) {
-    if (patch[topKey] !== undefined) next[topKey] = JSON.parse(JSON.stringify(patch[topKey]));
+    if (patch[topKey] !== undefined) {
+      next[topKey] = cloneJson(patch[topKey]);
+      fieldChanges.push({ target: topKey, field: topKey, action: 'replace' });
+    }
   }
 
   // Normalize operations from either `operations[]` or `add/update/withdraw/remove` arrays
@@ -3999,36 +4466,33 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
   const touchedIds = new Set();
   const withdrawnSpecs = new Map(); // id -> { status, replaced_by, edge_disposition, value_order_disposition }
   const removedSpecs = new Map();   // id -> { replaced_by, edge_disposition, section_disposition, value_order_disposition }
+  const judgmentAllowShrinkIds = new Set();
+  const allowedOps = new Set(['add', 'update', 'withdraw', 'remove', 'update_relationship', 'patch_array']);
 
   for (let idx = 0; idx < ops.length; idx++) {
     const step = ops[idx];
-    if (!isObj(step) || !['add', 'update', 'withdraw', 'remove'].includes(step.op)) {
-      return {
-        status: 'rejected',
-        code: 'KDNA_DRAFT_PATCH_INVALID',
-        diagnostics: [diag(`operations[${idx}]`, 'invalid_value', 'Each operation must be {op: "add"|"update"|"withdraw"|"remove", ...}.', 'Specify a valid op.')],
-      };
+    const opPath = `operations[${idx}]`;
+    if (!isObj(step) || !allowedOps.has(step.op)) {
+      return rejectPatchInvalid(
+        opPath,
+        'invalid_value',
+        'Each operation must be {op: "add"|"update"|"withdraw"|"remove"|"update_relationship"|"patch_array", ...}.',
+        'Specify a valid op.',
+      );
     }
     if (step.op === 'add') {
-      const j = isObj(step.judgment) ? JSON.parse(JSON.stringify(step.judgment)) : null;
+      const j = isObj(step.judgment) ? cloneJson(step.judgment) : null;
       const targetSection = step.section ?? j?.section;
       if (j && Object.hasOwn(j, 'section')) delete j.section;
       if (!j || !isText(j.id)) {
-        return {
-          status: 'rejected',
-          code: 'KDNA_DRAFT_PATCH_INVALID',
-          diagnostics: [diag(`operations[${idx}].judgment`, 'missing_field', 'add operation requires a judgment object with a non-empty id.', 'Provide judgment: {id, focus, statement, applies_when}.')],
-        };
+        return rejectPatchInvalid(`${opPath}.judgment`, 'missing_field', 'add operation requires a judgment object with a non-empty id.', 'Provide judgment: {id, focus, statement, applies_when}.');
       }
       if (next.judgments.some(x => x.id === j.id)) {
-        return {
-          status: 'rejected',
-          code: 'KDNA_DRAFT_PATCH_INVALID',
-          diagnostics: [diag(`operations[${idx}].judgment.id`, 'duplicate_id', `Judgment "${j.id}" already exists; use update instead of add.`, 'Use op: "update" or choose a unique id.')],
-        };
+        return rejectPatchInvalid(`${opPath}.judgment.id`, 'duplicate_id', `Judgment "${j.id}" already exists; use update instead of add.`, 'Use op: "update" or choose a unique id.');
       }
       next.judgments.push(j);
       touchedIds.add(j.id);
+      fieldChanges.push({ judgment_id: j.id, field: 'judgment', action: 'add' });
       if (Array.isArray(next.sections) && next.sections.length > 0 && patch.sections === undefined) {
         if (!isText(targetSection)) {
           if (fromProposal) {
@@ -4036,6 +4500,7 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
           } else {
             return {
               status: 'rejected',
+              ok: false,
               code: 'KDNA_DRAFT_PATCH_GRAPH_COLLISION',
               collisions: [{ kind: 'section_assignment_required', judgment_id: j.id, message: `Draft uses sections[], so adding "${j.id}" requires specifying "section" (section id, number, or title) or updating sections[].` }],
             };
@@ -4045,6 +4510,7 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
           if (!sec) {
             return {
               status: 'rejected',
+              ok: false,
               code: 'KDNA_DRAFT_PATCH_GRAPH_COLLISION',
               collisions: [{ kind: 'unknown_section', judgment_id: j.id, section: targetSection, message: `Target section "${targetSection}" was not found in sections[].` }],
             };
@@ -4056,55 +4522,322 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
       const targetId = step.id ?? step.judgment_id ?? step.judgment?.id;
       const targetIdx = next.judgments.findIndex(x => x.id === targetId);
       if (!isText(targetId) || targetIdx < 0) {
-        return {
-          status: 'rejected',
-          code: 'KDNA_DRAFT_PATCH_INVALID',
-          diagnostics: [diag(`operations[${idx}].id`, 'unknown_reference', `Judgment "${targetId ?? ''}" does not exist in draft.`, 'Name an existing judgment id.')],
-        };
+        return rejectPatchInvalid(`${opPath}.id`, 'unknown_reference', `Judgment "${targetId ?? ''}" does not exist in draft.`, 'Name an existing judgment id.');
       }
+      if (step.allow_shrink !== undefined && typeof step.allow_shrink !== 'boolean') {
+        return rejectPatchInvalid(`${opPath}.allow_shrink`, 'invalid_value', `${opPath}.allow_shrink must be a boolean.`, 'Set allow_shrink to true or false.');
+      }
+      if (step.allow_shrink === true) judgmentAllowShrinkIds.add(targetId);
+
+      const arraySurgicalFields = [
+        'append_boundaries', 'remove_boundaries', 'update_boundaries',
+        'append_reasons', 'remove_reasons', 'update_reasons',
+        'append_misuse', 'remove_misuse',
+        'append_exceptions', 'update_exceptions', 'remove_exceptions',
+        'append_examples',
+      ];
+      for (const af of arraySurgicalFields) {
+        if (step[af] !== undefined && !Array.isArray(step[af])) {
+          return rejectPatchInvalid(`${opPath}.${af}`, 'invalid_value', `${opPath}.${af} must be an array.`, `Provide an array for ${af}.`);
+        }
+      }
+      if (step.update_method_roles !== undefined && !isObj(step.update_method_roles)) {
+        return rejectPatchInvalid(`${opPath}.update_method_roles`, 'invalid_value', `${opPath}.update_method_roles must be a plain object mapping role names to string or null.`, 'Use { role_name: "text" | null }.');
+      }
+
       const changes = isObj(step.changes) ? step.changes : (isObj(step.set) ? step.set : (isObj(step.judgment) ? step.judgment : null));
       const appendBoundaries = Array.isArray(step.append_boundaries) ? step.append_boundaries : null;
+      const removeBoundaries = Array.isArray(step.remove_boundaries) ? step.remove_boundaries : null;
+      const updateBoundaries = Array.isArray(step.update_boundaries) ? step.update_boundaries : null;
       const appendReasons = Array.isArray(step.append_reasons) ? step.append_reasons : null;
-      if (!changes && !appendBoundaries && !appendReasons) {
-        return {
-          status: 'rejected',
-          code: 'KDNA_DRAFT_PATCH_INVALID',
-          diagnostics: [diag(`operations[${idx}].changes`, 'missing_field', `update on "${targetId}" requires changes/set/judgment, append_boundaries, or append_reasons.`, 'Provide changes: {statement: "..."}.')],
-        };
+      const removeReasons = Array.isArray(step.remove_reasons) ? step.remove_reasons : null;
+      const updateReasons = Array.isArray(step.update_reasons) ? step.update_reasons : null;
+      const appendMisuse = Array.isArray(step.append_misuse) ? step.append_misuse : null;
+      const removeMisuse = Array.isArray(step.remove_misuse) ? step.remove_misuse : null;
+      const appendExceptions = Array.isArray(step.append_exceptions) ? step.append_exceptions : null;
+      const updateExceptions = Array.isArray(step.update_exceptions) ? step.update_exceptions : null;
+      const removeExceptions = Array.isArray(step.remove_exceptions) ? step.remove_exceptions : null;
+      const appendExamples = Array.isArray(step.append_examples) ? step.append_examples : null;
+      const updateMethodRoles = isObj(step.update_method_roles) ? step.update_method_roles : null;
+
+      const hasAnyUpdatePayload = Boolean(
+        changes
+        || appendBoundaries || removeBoundaries || updateBoundaries
+        || appendReasons || removeReasons || updateReasons
+        || appendMisuse || removeMisuse
+        || appendExceptions || updateExceptions || removeExceptions
+        || appendExamples || updateMethodRoles,
+      );
+      if (!hasAnyUpdatePayload) {
+        return rejectPatchInvalid(
+          `${opPath}.changes`,
+          'missing_field',
+          `update on "${targetId}" requires changes/set/judgment or at least one surgical field (append_*/remove_*/update_* or update_method_roles).`,
+          'Provide changes: {statement: "..."} or a surgical update field.',
+        );
       }
+
       const updated = {
-        ...next.judgments[targetIdx],
-        ...(changes ? JSON.parse(JSON.stringify(changes)) : {}),
+        ...cloneJson(next.judgments[targetIdx]),
+        ...(changes ? cloneJson(changes) : {}),
         id: targetId,
       };
       if (changes) {
         for (const [ck, cv] of Object.entries(changes)) {
-          if (cv === null && ck !== 'boundaries') delete updated[ck];
+          if (cv === null && ck !== 'boundaries') {
+            delete updated[ck];
+            fieldChanges.push({ judgment_id: targetId, field: ck, action: 'remove' });
+          } else {
+            fieldChanges.push({ judgment_id: targetId, field: ck, action: 'set' });
+          }
         }
       }
-      if (appendBoundaries && appendBoundaries.length > 0) {
-        const existingB = updated.boundaries === undefined || updated.boundaries === null
+
+      // Surgical boundaries edits (normalizing singular string/object boundaries to 1-element array)
+      if (updateBoundaries || removeBoundaries || appendBoundaries) {
+        const origWasArray = Array.isArray(updated.boundaries);
+        const hadSurgicalUpdateOrRemove = Boolean(
+          (updateBoundaries && updateBoundaries.length > 0) || (removeBoundaries && removeBoundaries.length > 0),
+        );
+        let workingB = updated.boundaries === undefined || updated.boundaries === null
           ? []
-          : (Array.isArray(updated.boundaries) ? [...updated.boundaries] : [updated.boundaries]);
-        for (const bItem of appendBoundaries) existingB.push(JSON.parse(JSON.stringify(bItem)));
-        updated.boundaries = existingB.length === 1 && typeof existingB[0] === 'string' ? existingB[0] : existingB;
+          : (Array.isArray(updated.boundaries) ? cloneJson(updated.boundaries) : [cloneJson(updated.boundaries)]);
+
+        if (updateBoundaries && updateBoundaries.length > 0) {
+          for (let uIdx = 0; uIdx < updateBoundaries.length; uIdx++) {
+            const entry = updateBoundaries[uIdx];
+            const ep = `${opPath}.update_boundaries[${uIdx}]`;
+            if (!isObj(entry)) {
+              return rejectPatchInvalid(ep, 'invalid_value', `${ep} must be an object {index?|match_exact?, value}.`, 'Provide {index, value} or {match_exact, value}.');
+            }
+            if (!(typeof entry.value === 'string' || isObj(entry.value))) {
+              return rejectPatchInvalid(`${ep}.value`, 'invalid_value', `${ep}.value must be a boundary string or {statement, effect?}.`, 'Provide a valid boundary value.');
+            }
+            const loc = resolveUpdateLocator(workingB, entry, ep, {
+              matchKey: 'match_exact',
+              matchPredicate: (item, needle) => boundaryStatementOf(item) === needle,
+              label: `Boundary target on "${targetId}"`,
+            });
+            if (loc.error) return loc.error;
+            workingB[loc.index] = cloneJson(entry.value);
+          }
+          fieldChanges.push({ judgment_id: targetId, field: 'boundaries', action: 'update_boundaries', count: updateBoundaries.length });
+        }
+
+        if (removeBoundaries && removeBoundaries.length > 0) {
+          const remRes = applyRemoveSelectors(workingB, removeBoundaries, `${opPath}.remove_boundaries`, {
+            matchPredicate: (item, needle) => boundaryStatementOf(item) === needle,
+            label: `Boundary target on "${targetId}"`,
+          });
+          if (remRes.error) return remRes.error;
+          workingB = remRes.nextArray;
+          fieldChanges.push({ judgment_id: targetId, field: 'boundaries', action: 'remove_boundaries', count: removeBoundaries.length });
+        }
+
+        if (appendBoundaries && appendBoundaries.length > 0) {
+          for (const bItem of appendBoundaries) workingB.push(cloneJson(bItem));
+          fieldChanges.push({ judgment_id: targetId, field: 'boundaries', action: 'append_boundaries', count: appendBoundaries.length });
+        }
+
+        if (workingB.length === 0) {
+          delete updated.boundaries;
+        } else if (!hadSurgicalUpdateOrRemove && !origWasArray && workingB.length === 1 && typeof workingB[0] === 'string') {
+          updated.boundaries = workingB[0];
+        } else {
+          updated.boundaries = workingB;
+        }
       }
-      if (appendReasons && appendReasons.length > 0) {
-        const existingR = Array.isArray(updated.reasons) ? [...updated.reasons] : [];
-        for (const rItem of appendReasons) existingR.push(JSON.parse(JSON.stringify(rItem)));
-        updated.reasons = existingR;
+
+      // Surgical reasons edits
+      if (updateReasons || removeReasons || appendReasons) {
+        let workingR = Array.isArray(updated.reasons) ? cloneJson(updated.reasons) : [];
+
+        if (updateReasons && updateReasons.length > 0) {
+          for (let uIdx = 0; uIdx < updateReasons.length; uIdx++) {
+            const entry = updateReasons[uIdx];
+            const ep = `${opPath}.update_reasons[${uIdx}]`;
+            if (!isObj(entry)) {
+              return rejectPatchInvalid(ep, 'invalid_value', `${ep} must be an object {index?|match_exact?, value}.`, 'Provide {index, value} or {match_exact, value}.');
+            }
+            if (!(typeof entry.value === 'string' || isObj(entry.value))) {
+              return rejectPatchInvalid(`${ep}.value`, 'invalid_value', `${ep}.value must be a reason string or {statement, role?}.`, 'Provide a valid reason value.');
+            }
+            const loc = resolveUpdateLocator(workingR, entry, ep, {
+              matchKey: 'match_exact',
+              matchPredicate: (item, needle) => reasonStatementOf(item) === needle,
+              label: `Reason target on "${targetId}"`,
+            });
+            if (loc.error) return loc.error;
+            workingR[loc.index] = cloneJson(entry.value);
+          }
+          fieldChanges.push({ judgment_id: targetId, field: 'reasons', action: 'update_reasons', count: updateReasons.length });
+        }
+
+        if (removeReasons && removeReasons.length > 0) {
+          const remRes = applyRemoveSelectors(workingR, removeReasons, `${opPath}.remove_reasons`, {
+            matchPredicate: (item, needle) => reasonStatementOf(item) === needle,
+            label: `Reason target on "${targetId}"`,
+          });
+          if (remRes.error) return remRes.error;
+          workingR = remRes.nextArray;
+          fieldChanges.push({ judgment_id: targetId, field: 'reasons', action: 'remove_reasons', count: removeReasons.length });
+        }
+
+        if (appendReasons && appendReasons.length > 0) {
+          for (const rItem of appendReasons) workingR.push(cloneJson(rItem));
+          fieldChanges.push({ judgment_id: targetId, field: 'reasons', action: 'append_reasons', count: appendReasons.length });
+        }
+
+        if ((updateReasons && updateReasons.length > 0) || (removeReasons && removeReasons.length > 0) || (appendReasons && appendReasons.length > 0)) {
+          updated.reasons = workingR;
+        }
       }
+
+      // Surgical misuse edits
+      if (removeMisuse || appendMisuse) {
+        let workingM = Array.isArray(updated.misuse) ? cloneJson(updated.misuse) : [];
+        if (removeMisuse && removeMisuse.length > 0) {
+          const remRes = applyRemoveSelectors(workingM, removeMisuse, `${opPath}.remove_misuse`, {
+            matchPredicate: (item, needle) => item === needle,
+            label: `Misuse target on "${targetId}"`,
+          });
+          if (remRes.error) return remRes.error;
+          workingM = remRes.nextArray;
+          fieldChanges.push({ judgment_id: targetId, field: 'misuse', action: 'remove_misuse', count: removeMisuse.length });
+        }
+        if (appendMisuse && appendMisuse.length > 0) {
+          for (let mIdx = 0; mIdx < appendMisuse.length; mIdx++) {
+            if (typeof appendMisuse[mIdx] !== 'string') {
+              return rejectPatchInvalid(`${opPath}.append_misuse[${mIdx}]`, 'invalid_value', `${opPath}.append_misuse[${mIdx}] must be a string.`, 'Provide a non-empty misuse warning string.');
+            }
+            workingM.push(appendMisuse[mIdx]);
+          }
+          fieldChanges.push({ judgment_id: targetId, field: 'misuse', action: 'append_misuse', count: appendMisuse.length });
+        }
+        if ((removeMisuse && removeMisuse.length > 0) || (appendMisuse && appendMisuse.length > 0)) {
+          updated.misuse = workingM;
+        }
+      }
+
+      // Surgical exceptions edits
+      if (updateExceptions || removeExceptions || appendExceptions) {
+        let workingE = Array.isArray(updated.exceptions) ? cloneJson(updated.exceptions) : [];
+
+        if (updateExceptions && updateExceptions.length > 0) {
+          for (let uIdx = 0; uIdx < updateExceptions.length; uIdx++) {
+            const entry = updateExceptions[uIdx];
+            const ep = `${opPath}.update_exceptions[${uIdx}]`;
+            if (!isObj(entry)) {
+              return rejectPatchInvalid(ep, 'invalid_value', `${ep} must be an object {index?|match_when?, set}.`, 'Provide {index, set} or {match_when, set}.');
+            }
+            if (!isObj(entry.set) || Object.keys(entry.set).length === 0) {
+              return rejectPatchInvalid(`${ep}.set`, 'invalid_value', `${ep}.set must be a non-empty object of exception fields to update.`, 'Provide set: { statement: "..." }.');
+            }
+            const loc = resolveUpdateLocator(workingE, entry, ep, {
+              matchKey: 'match_when',
+              matchPredicate: (item, needle) => isObj(item) && item.when === needle,
+              label: `Exception target on "${targetId}"`,
+            });
+            if (loc.error) return loc.error;
+            const mergedExc = { ...cloneJson(workingE[loc.index]) };
+            for (const [ek, ev] of Object.entries(entry.set)) {
+              if (ev === null) delete mergedExc[ek];
+              else mergedExc[ek] = cloneJson(ev);
+            }
+            workingE[loc.index] = mergedExc;
+          }
+          fieldChanges.push({ judgment_id: targetId, field: 'exceptions', action: 'update_exceptions', count: updateExceptions.length });
+        }
+
+        if (removeExceptions && removeExceptions.length > 0) {
+          const remRes = applyRemoveSelectors(workingE, removeExceptions, `${opPath}.remove_exceptions`, {
+            matchPredicate: (item, needle) => isObj(item) && item.when === needle,
+            label: `Exception target on "${targetId}"`,
+          });
+          if (remRes.error) return remRes.error;
+          workingE = remRes.nextArray;
+          fieldChanges.push({ judgment_id: targetId, field: 'exceptions', action: 'remove_exceptions', count: removeExceptions.length });
+        }
+
+        if (appendExceptions && appendExceptions.length > 0) {
+          for (let eIdx = 0; eIdx < appendExceptions.length; eIdx++) {
+            if (!isObj(appendExceptions[eIdx])) {
+              return rejectPatchInvalid(`${opPath}.append_exceptions[${eIdx}]`, 'invalid_value', `${opPath}.append_exceptions[${eIdx}] must be an exception object.`, 'Provide {when, statement?, then?, replace_boundary?}.');
+            }
+            workingE.push(cloneJson(appendExceptions[eIdx]));
+          }
+          fieldChanges.push({ judgment_id: targetId, field: 'exceptions', action: 'append_exceptions', count: appendExceptions.length });
+        }
+
+        if ((updateExceptions && updateExceptions.length > 0) || (removeExceptions && removeExceptions.length > 0) || (appendExceptions && appendExceptions.length > 0)) {
+          updated.exceptions = workingE;
+        }
+      }
+
+      // Surgical append_examples with lossless singular `example` -> plural `examples[]` normalization
+      if (appendExamples && appendExamples.length > 0) {
+        for (let exIdx = 0; exIdx < appendExamples.length; exIdx++) {
+          if (!isObj(appendExamples[exIdx])) {
+            return rejectPatchInvalid(`${opPath}.append_examples[${exIdx}]`, 'invalid_value', `${opPath}.append_examples[${exIdx}] must be an example object.`, 'Provide {summary, context, input?, application, result}.');
+          }
+        }
+        const existingEx = Array.isArray(updated.examples)
+          ? cloneJson(updated.examples)
+          : (isObj(updated.example) ? [cloneJson(updated.example)] : []);
+        if (Object.hasOwn(updated, 'example')) delete updated.example;
+        for (const exItem of appendExamples) existingEx.push(cloneJson(exItem));
+        updated.examples = existingEx;
+        fieldChanges.push({ judgment_id: targetId, field: 'examples', action: 'append_examples', count: appendExamples.length });
+      }
+
+      // Surgical update_method_roles (leaves untouched roles and method.term intact)
+      if (updateMethodRoles) {
+        if (typeof updated.method === 'string') {
+          updated.method = { term: updated.method, roles: {} };
+        } else if (updated.method === undefined || updated.method === null) {
+          updated.method = { term: 'other', roles: {} };
+        } else if (isObj(updated.method)) {
+          updated.method = cloneJson(updated.method);
+          if (!isObj(updated.method.roles)) updated.method.roles = {};
+        } else {
+          return rejectPatchInvalid(`${opPath}.update_method_roles`, 'invalid_value', `Judgment "${targetId}" has a non-object method that cannot accept update_method_roles.`, 'Set method to an object {term, roles}.');
+        }
+        const term = updated.method.term;
+        const singleRoleKey = typeof term === 'string' ? SINGLE_ROLE_METHOD_DEFAULTS[term] ?? null : null;
+        for (const [roleKey, roleVal] of Object.entries(updateMethodRoles)) {
+          if (roleVal !== null && typeof roleVal !== 'string') {
+            return rejectPatchInvalid(`${opPath}.update_method_roles.${roleKey}`, 'invalid_value', `Method role "${roleKey}" value must be a string or null.`, 'Provide a string statement or null to delete the role.');
+          }
+          const canonicalKey = typeof term === 'string' ? englishAliasFor(term, roleKey) : null;
+          const zhAliasKey = typeof term === 'string' ? chineseLabelFor(term, roleKey) : null;
+          if (roleVal === null) {
+            delete updated.method.roles[roleKey];
+            if (canonicalKey && canonicalKey !== roleKey) delete updated.method.roles[canonicalKey];
+            if (zhAliasKey && zhAliasKey !== roleKey) delete updated.method.roles[zhAliasKey];
+            fieldChanges.push({ judgment_id: targetId, field: `method.roles.${roleKey}`, action: 'remove_method_role' });
+          } else {
+            if (canonicalKey && canonicalKey !== roleKey && Object.hasOwn(updated.method.roles, canonicalKey)) {
+              delete updated.method.roles[canonicalKey];
+            }
+            if (zhAliasKey && zhAliasKey !== roleKey && Object.hasOwn(updated.method.roles, zhAliasKey)) {
+              delete updated.method.roles[zhAliasKey];
+            }
+            updated.method.roles[roleKey] = roleVal;
+            if (singleRoleKey && (canonicalKey === singleRoleKey || roleKey === singleRoleKey) && Object.hasOwn(updated.method, 'summary')) {
+              delete updated.method.summary;
+            }
+            fieldChanges.push({ judgment_id: targetId, field: `method.roles.${roleKey}`, action: 'update_method_role' });
+          }
+        }
+      }
+
       next.judgments[targetIdx] = updated;
       touchedIds.add(targetId);
     } else if (step.op === 'withdraw') {
       const targetId = step.id ?? step.judgment_id;
       const targetIdx = next.judgments.findIndex(x => x.id === targetId);
       if (!isText(targetId) || targetIdx < 0) {
-        return {
-          status: 'rejected',
-          code: 'KDNA_DRAFT_PATCH_INVALID',
-          diagnostics: [diag(`operations[${idx}].id`, 'unknown_reference', `Judgment "${targetId ?? ''}" does not exist in draft.`, 'Name an existing judgment id.')],
-        };
+        return rejectPatchInvalid(`${opPath}.id`, 'unknown_reference', `Judgment "${targetId ?? ''}" does not exist in draft.`, 'Name an existing judgment id.');
       }
       const rawSup = step.superseded_by ?? (isText(step.replaced_by) ? [step.replaced_by] : []);
       const supList = Array.isArray(rawSup) ? rawSup : [rawSup];
@@ -4115,6 +4848,7 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
         ...(supList.length > 0 ? { superseded_by: supList } : {}),
       };
       touchedIds.add(targetId);
+      fieldChanges.push({ judgment_id: targetId, field: 'lifecycle', action: 'withdraw', status });
       withdrawnSpecs.set(targetId, {
         status,
         replacement: typeof supList[0] === 'string' ? supList[0] : supList[0]?.judgment_id ?? null,
@@ -4125,15 +4859,12 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
       const targetId = step.id ?? step.judgment_id;
       const targetIdx = next.judgments.findIndex(x => x.id === targetId);
       if (!isText(targetId) || targetIdx < 0) {
-        return {
-          status: 'rejected',
-          code: 'KDNA_DRAFT_PATCH_INVALID',
-          diagnostics: [diag(`operations[${idx}].id`, 'unknown_reference', `Judgment "${targetId ?? ''}" does not exist in draft.`, 'Name an existing judgment id.')],
-        };
+        return rejectPatchInvalid(`${opPath}.id`, 'unknown_reference', `Judgment "${targetId ?? ''}" does not exist in draft.`, 'Name an existing judgment id.');
       }
       const removedFocus = next.judgments[targetIdx].focus;
       next.judgments.splice(targetIdx, 1);
       touchedIds.add(targetId);
+      fieldChanges.push({ judgment_id: targetId, field: 'judgment', action: 'remove' });
       removedSpecs.set(targetId, {
         focus: removedFocus,
         replacement: step.rewire_to ?? step.replaced_by ?? null,
@@ -4141,21 +4872,183 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
         section_disposition: step.section_disposition ?? patch.section_disposition ?? null,
         value_order_disposition: step.value_order_disposition ?? patch.value_order_disposition ?? null,
       });
+    } else if (step.op === 'update_relationship') {
+      if (!isText(step.match)) {
+        return rejectPatchInvalid(`${opPath}.match`, 'missing_field', `${opPath}.match must be a non-empty relationship id or "kind:from->to" string.`, 'Provide match: "<relationship_id | \'kind:from->to\'>".');
+      }
+      if (!isObj(step.set) || Object.keys(step.set).length === 0) {
+        return rejectPatchInvalid(`${opPath}.set`, 'missing_field', `${opPath}.set must be a non-empty object of relationship fields to update.`, 'Provide set: { statement?, kind?, from?, to? }.');
+      }
+      const allowedRelSetKeys = new Set(['id', 'kind', 'from', 'to', 'statement']);
+      for (const rk of Object.keys(step.set)) {
+        if (!allowedRelSetKeys.has(rk)) {
+          return rejectPatchInvalid(`${opPath}.set.${rk}`, 'unknown_field', `Unknown relationship field "${rk}".`, 'Allowed: id, kind, from, to, statement.');
+        }
+      }
+      const relList = Array.isArray(next.relationships) ? next.relationships : [];
+      const loc = resolveExactSingleMatch(
+        relList,
+        rel => isObj(rel) && ((isText(rel.id) && rel.id === step.match) || `${rel.kind}:${rel.from}->${rel.to}` === step.match),
+        `${opPath}.match`,
+        `Relationship "${step.match}"`,
+      );
+      if (loc.error) return loc.error;
+      const updatedRel = cloneJson(relList[loc.index]);
+      for (const [rk, rv] of Object.entries(step.set)) {
+        if (rv === null && rk === 'id') delete updatedRel.id;
+        else updatedRel[rk] = cloneJson(rv);
+      }
+      relList[loc.index] = updatedRel;
+      fieldChanges.push({
+        target: 'relationships',
+        field: 'relationships',
+        action: 'update_relationship',
+        match: step.match,
+        updated_fields: Object.keys(step.set).sort(),
+      });
+    } else if (step.op === 'patch_array') {
+      if (typeof step.target !== 'string' || !PATCH_ARRAY_ALLOWED_TARGET_SET.has(step.target)) {
+        return rejectPatchInvalid(
+          `${opPath}.target`,
+          'disallowed_patch_array_target',
+          `patch_array target "${String(step.target ?? '')}" is not allowed.`,
+          `Allowed targets: ${PATCH_ARRAY_ALLOWED_TARGETS.join(', ')}. Use judgment or relationship operations for judgments/relationships.`,
+        );
+      }
+      if (!['append', 'insert', 'replace', 'remove'].includes(step.action)) {
+        return rejectPatchInvalid(
+          `${opPath}.action`,
+          'invalid_value',
+          `patch_array action "${String(step.action ?? '')}" must be "append", "insert", "replace", or "remove".`,
+          'Specify action: "append" | "insert" | "replace" | "remove".',
+        );
+      }
+      const target = step.target;
+      let workingArr;
+      if (target === 'boundaries') {
+        workingArr = next.boundaries === undefined || next.boundaries === null
+          ? []
+          : (Array.isArray(next.boundaries) ? cloneJson(next.boundaries) : [cloneJson(next.boundaries)]);
+      } else {
+        workingArr = Array.isArray(next[target]) ? cloneJson(next[target]) : [];
+      }
+
+      const matchItemById = (item, needle) => {
+        if (!isObj(item)) return false;
+        if (target === 'sources') return item.id === needle;
+        if (target === 'sections') return item.id === needle || item.number === needle || item.title === needle;
+        return false;
+      };
+      const matchItemExact = (item, needle) => {
+        if (target === 'worldview' || target === 'value_order' || target === 'misuse') return item === needle;
+        if (target === 'boundaries') return boundaryStatementOf(item) === needle;
+        if (target === 'exceptions') return isObj(item) && (item.when === needle || (isText(item.statement) && item.statement === needle));
+        if (target === 'sources') return isObj(item) && (item.id === needle || item.identity === needle);
+        if (target === 'sections') return isObj(item) && (item.title === needle || item.id === needle || item.number === needle);
+        return false;
+      };
+
+      const resolvePatchArrayTargetIndex = ({ allowEnd = false } = {}) => {
+        const hasIndex = step.index !== undefined;
+        const hasMatchId = step.match_id !== undefined;
+        const hasMatchExact = step.match_exact !== undefined;
+        const hasMatchWhen = step.match_when !== undefined;
+        if (!hasIndex && !hasMatchId && !hasMatchExact && !hasMatchWhen) {
+          return {
+            error: rejectPatchInvalid(
+              opPath,
+              'missing_field',
+              `patch_array "${step.action}" on "${target}" requires index, match_id, or match_exact.`,
+              'Provide index, match_id, or match_exact.',
+            ),
+          };
+        }
+        if (hasIndex) {
+          const idxRes = resolveIndexInRange(step.index, workingArr.length, `${opPath}.index`, { allowEnd });
+          if (idxRes.error) return idxRes;
+          const elemAtIdx = idxRes.index < workingArr.length ? workingArr[idxRes.index] : undefined;
+          if (hasMatchId && (typeof step.match_id !== 'string' || idxRes.index >= workingArr.length || !matchItemById(elemAtIdx, step.match_id))) {
+            return { error: rejectPatchInvalid(`${opPath}.match_id`, 'target_not_found', `Entry at ${target}[${idxRes.index}] does not match match_id "${String(step.match_id)}".`, 'Verify index and match_id.') };
+          }
+          if (hasMatchExact && (typeof step.match_exact !== 'string' || idxRes.index >= workingArr.length || !matchItemExact(elemAtIdx, step.match_exact))) {
+            return { error: rejectPatchInvalid(`${opPath}.match_exact`, 'target_not_found', `Entry at ${target}[${idxRes.index}] does not match match_exact.`, 'Verify index and match_exact.') };
+          }
+          if (hasMatchWhen && (typeof step.match_when !== 'string' || idxRes.index >= workingArr.length || !(isObj(elemAtIdx) && elemAtIdx.when === step.match_when))) {
+            return { error: rejectPatchInvalid(`${opPath}.match_when`, 'target_not_found', `Entry at ${target}[${idxRes.index}] does not match match_when.`, 'Verify index and match_when.') };
+          }
+          return idxRes;
+        }
+        if (hasMatchId) {
+          if (typeof step.match_id !== 'string') {
+            return { error: rejectPatchInvalid(`${opPath}.match_id`, 'invalid_value', `${opPath}.match_id must be a string.`, 'Provide a string id.') };
+          }
+          return resolveExactSingleMatch(workingArr, item => matchItemById(item, step.match_id), `${opPath}.match_id`, `patch_array ${target} match_id "${step.match_id}"`);
+        }
+        if (hasMatchWhen) {
+          if (typeof step.match_when !== 'string') {
+            return { error: rejectPatchInvalid(`${opPath}.match_when`, 'invalid_value', `${opPath}.match_when must be a string.`, 'Provide a string condition.') };
+          }
+          return resolveExactSingleMatch(workingArr, item => isObj(item) && item.when === step.match_when, `${opPath}.match_when`, `patch_array ${target} match_when`);
+        }
+        if (typeof step.match_exact !== 'string') {
+          return { error: rejectPatchInvalid(`${opPath}.match_exact`, 'invalid_value', `${opPath}.match_exact must be a string.`, 'Provide a string value to match.') };
+        }
+        return resolveExactSingleMatch(workingArr, item => matchItemExact(item, step.match_exact), `${opPath}.match_exact`, `patch_array ${target} match_exact`);
+      };
+
+      if (step.action === 'append') {
+        if (step.value === undefined) {
+          return rejectPatchInvalid(`${opPath}.value`, 'missing_field', `patch_array "append" on "${target}" requires "value".`, 'Provide value to append.');
+        }
+        workingArr.push(cloneJson(step.value));
+      } else if (step.action === 'insert') {
+        if (step.value === undefined) {
+          return rejectPatchInvalid(`${opPath}.value`, 'missing_field', `patch_array "insert" on "${target}" requires "value".`, 'Provide value to insert.');
+        }
+        const loc = resolvePatchArrayTargetIndex({ allowEnd: true });
+        if (loc.error) return loc.error;
+        workingArr.splice(loc.index, 0, cloneJson(step.value));
+      } else if (step.action === 'replace') {
+        if (step.value === undefined) {
+          return rejectPatchInvalid(`${opPath}.value`, 'missing_field', `patch_array "replace" on "${target}" requires "value".`, 'Provide replacement value.');
+        }
+        const loc = resolvePatchArrayTargetIndex({ allowEnd: false });
+        if (loc.error) return loc.error;
+        workingArr[loc.index] = cloneJson(step.value);
+      } else if (step.action === 'remove') {
+        const loc = resolvePatchArrayTargetIndex({ allowEnd: false });
+        if (loc.error) return loc.error;
+        workingArr.splice(loc.index, 1);
+      }
+
+      if (target === 'boundaries') {
+        next.boundaries = workingArr.length === 0 ? null : workingArr;
+      } else {
+        next[target] = workingArr;
+      }
+      fieldChanges.push({ target, field: target, action: `patch_array:${step.action}` });
     }
   }
 
   // Explicit relationship removals & additions before collision checks
   if (Array.isArray(patch.remove_relationships) && Array.isArray(next.relationships)) {
     const dropSet = new Set(patch.remove_relationships);
+    const beforeLen = next.relationships.length;
     next.relationships = next.relationships.filter((rel, idx) => !(
       (isText(rel.id) && dropSet.has(rel.id))
       || dropSet.has(idx)
       || dropSet.has(`${rel.kind}:${rel.from}->${rel.to}`)
     ));
+    if (next.relationships.length !== beforeLen) {
+      fieldChanges.push({ target: 'relationships', field: 'relationships', action: 'remove_relationships', count: beforeLen - next.relationships.length });
+    }
   }
   if (Array.isArray(patch.add_relationships)) {
     if (!Array.isArray(next.relationships)) next.relationships = [];
-    next.relationships.push(...JSON.parse(JSON.stringify(patch.add_relationships)));
+    next.relationships.push(...cloneJson(patch.add_relationships));
+    if (patch.add_relationships.length > 0) {
+      fieldChanges.push({ target: 'relationships', field: 'relationships', action: 'add_relationships', count: patch.add_relationships.length });
+    }
   }
 
   // Check graph collisions on relationships[], sections[], and value_order[]
@@ -4302,6 +5195,7 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
   if (collisions.length > 0) {
     return {
       status: 'rejected',
+      ok: false,
       code: 'KDNA_DRAFT_PATCH_GRAPH_COLLISION',
       collisions,
     };
@@ -4338,26 +5232,73 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
 
   const nextProblems = validateDraft(next);
   if (nextProblems.length > 0) {
-    return { status: 'rejected', code: 'KDNA_DRAFT_INVALID', diagnostics: nextProblems };
+    return { status: 'rejected', ok: false, code: 'KDNA_DRAFT_INVALID', diagnostics: nextProblems };
+  }
+
+  // Deterministic anti-shrinkage & brake-preservation guard (G1-G5)
+  const allowShrink = Boolean(options?.allowShrink);
+  const allowDropBrake = Boolean(options?.allowDropBrake);
+  const regressionAudit = auditDraftPatchRegressions(baseDraft, next, {
+    allowShrink,
+    allowDropBrake,
+    maxShrinkPct: options?.maxShrinkPct,
+    minBodyCharsForRatio: options?.minBodyCharsForRatio,
+    judgmentAllowShrinkIds,
+    removedJudgmentIds: new Set(removedSpecs.keys()),
+    withdrawnJudgmentIds: new Set(withdrawnSpecs.keys()),
+  });
+
+  if (!regressionAudit.ok) {
+    const blocking = regressionAudit.violations;
+    const waived = regressionAudit.waived_violations;
+    return {
+      status: 'rejected',
+      ok: false,
+      code: 'KDNA_PATCH_REGRESSION_GUARD',
+      message: `Draft patch blocked by anti-shrinkage / brake-preservation guard (${blocking.length} violation${blocking.length === 1 ? '' : 's'}).`,
+      violations: blocking,
+      shrink_audit: regressionAudit.shrink_audit,
+      ...(waived.length > 0 ? {
+        regression_overrides: {
+          allow_shrink: allowShrink,
+          allow_drop_brake: allowDropBrake,
+          waived_violations: waived,
+        },
+      } : {}),
+    };
   }
 
   const beforeCompiled = compileDraft(baseDraft);
   const afterCompiled = compileDraft(next);
   const affected = computePayloadAffected(beforeCompiled.payload, afterCompiled.payload);
+  const waived = regressionAudit.waived_violations;
+  const hasRegressionOverrides = allowShrink || allowDropBrake || waived.length > 0;
 
   return {
     status: 'ready',
+    ok: true,
     draft: next,
     ...(appliedProposalId ? { applied_proposal_id: appliedProposalId } : {}),
     ...(autoLineageAdded ? { auto_lineage_added: autoLineageAdded } : {}),
     changed_judgment_ids: affected.changed_judgment_ids,
     affected_by_change: affected,
+    shrink_audit: regressionAudit.shrink_audit,
+    field_changes: fieldChanges,
+    ...(hasRegressionOverrides ? {
+      regression_overrides: {
+        allow_shrink: allowShrink,
+        allow_drop_brake: allowDropBrake,
+        waived_violations: waived,
+      },
+    } : {}),
     advisories: computeAdvisories(next, true),
   };
 }
 
 module.exports = {
   FORMAT,
+  DRAFT_PATCH_FORMAT_11,
+  PATCH_ARRAY_ALLOWED_TARGETS,
   INIT_MODES,
   INIT_TEMPLATES,
   INIT_LANGS,
@@ -4388,5 +5329,6 @@ module.exports = {
   validateInput,
   validateWithCore,
   exportDraftFromSource,
+  auditDraftPatchRegressions,
   applyDraftPatch,
 };

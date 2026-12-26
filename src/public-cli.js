@@ -11,7 +11,8 @@ const {
 } = require('./draft.js');
 const {
   systemWarnings, affectedByChange, analyzeClosureCascades, scanStalenessSpans,
-  runTraceCheck, evaluateCraftChecks, evaluateTierBAdvisories, QUALITY_CONTRACT,
+  runTraceCheck, evaluateCraftChecks, evaluateTierBAdvisories, buildCatalogPreview,
+  measureCatalogBudgetMetrics, QUALITY_CONTRACT,
 } = require('./lint-core.js');
 const {
   validateAttributionTrace, validateProposalEnvelope, compileProposalsFromAttribution,
@@ -25,7 +26,9 @@ const {
   renderAttributionCheckHuman, renderProposalCheckHuman, renderProposalPackHuman,
   renderPullHuman, renderHubManifestHuman, renderTestHuman, renderResolveHuman, renderGitSetupHuman,
   compactReadResult, buildReviewDocument,
-  renderReviewHuman, ERROR_CODES, pluralJudgments, extractReadingSections, summarizeDeferredFromIndex,
+  renderReviewHuman, renderReviewStageAMarkdown, renderReviewStageAHuman,
+  renderReviewDiffMarkdown, renderReviewDiffHuman,
+  ERROR_CODES, pluralJudgments, extractReadingSections, summarizeDeferredFromIndex,
   REALITY_PRECEDENCE_HEADER,
 } = require('./human.js');
 const {
@@ -70,6 +73,18 @@ function loadCompactView(){
     const module=require('@aikdna/kdna-read/compact-view');
     return typeof module.compactReadResult==='function'?module:null;
   }catch{return null;}
+}
+function loadCatalogRoutingHintsEngine(){
+  const cv=loadCompactView();
+  if(cv&&typeof cv.extractCatalogRoutingHints==='function'){
+    let ver=null;
+    try{ ver=require('@aikdna/kdna-read/package.json')?.version??null; }catch{ ver=null; }
+    return {
+      extractCatalogRoutingHints: cv.extractCatalogRoutingHints,
+      cueEngine: ver?`kdna-read@${ver}`:'kdna-read',
+    };
+  }
+  return { extractCatalogRoutingHints: null, cueEngine: 'cli_fallback' };
 }
 function parseExpandTargetSpec(raw){
   if(raw&&typeof raw==='object'&&!Array.isArray(raw)){
@@ -805,15 +820,17 @@ const COMMAND_HELP = {
   ],
   lint: [
     'kdna lint <file.kdna | draft.json | authored.json> [--closure|--no-closure] [--trace-check]',
-    '  [--staleness [--as-of <YYYY-MM-DD>] [--stale-after-days <N>]] [--format-only] [--require-craft-clean]',
-    '  [--fail-on error|system|advisory] [--allow-read] [--format json|human] [--no-wrap]',
+    '  [--catalog-preview] [--staleness [--as-of <YYYY-MM-DD>] [--stale-after-days <N>]]',
+    '  [--format-only] [--require-craft-clean] [--fail-on error|system|advisory] [--allow-read]',
+    '  [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
     '  Three-tier read-only check: FORMAT_VALID (container/digests/schema), CRAFT_CHECKED (9 deterministic',
     '  prose/semantic rules, exit 1 on blocking errors unless --format-only), and HUMAN_APPROVED (always',
     '  not_evaluated — requires named human review outside Runtime). Also runs Tier B 5-class system-integrity',
     '  graph warnings, calibrated closure cascade & 2-3 ID blast-radius analysis with top_amplifying_edges/fix_hint,',
-    '  dual-metric multi-language catalog budget & disclaimer-echo advisories, opt-in --trace-check, and opt-in',
-    '  Tier C --staleness span locators. Never leaks .kdna prose or IDs without --allow-read.',
+    '  dual-metric multi-language catalog budget, routing-cue & disclaimer-echo advisories, opt-in --catalog-preview',
+    '  (offline unattested catalog cue/budget preview; requires --allow-read on .kdna containers), opt-in --trace-check,',
+    '  and opt-in Tier C --staleness span locators. Never leaks .kdna prose or IDs without --allow-read.',
   ],
   create: [
     'kdna create --draft <draft.json> --output <new-asset.kdna> [--compression none|rfc0024-tier0|rfc0024-tier1] [--allow-compressed-protected] [--format json|human] [--no-checksums]',
@@ -836,10 +853,14 @@ const COMMAND_HELP = {
     '  (KDNA_EXPORT_DRAFT_LOSSY) if unrepresentable 0.6.0 full-IR features exist unless --allow-lossy is set.',
   ],
   'draft-patch': [
-    'kdna draft-patch <draft.json> --patch <patch-or-proposal.json> (--output <next.draft.json> | --in-place)',
-    '  [--auto-lineage] [--format json|human] [--no-wrap]',
-    '  Applies atomic judgment add/update/withdraw/remove operations (from kdna.draft-patch/1 or a validated',
-    '  kdna.proposal/1.0.0 envelope) and revision history to a kdna.draft/1 file while preserving asset_uid/created_at.',
+    'kdna draft-patch <draft.json> --patch <patch-or-proposal.json> (--output <next.draft.json> | --in-place | --dry-run)',
+    '  [--auto-lineage] [--allow-shrink] [--allow-drop-brake] [--max-shrink-pct <0-100>] [--format json|human] [--no-wrap]',
+    '  Applies atomic judgment add/update/withdraw/remove and surgical kdna.draft-patch/1.1 operations (fine-grained',
+    '  boundaries/reasons/misuse/exceptions/examples/method-role edits, update_relationship, patch_array, or a validated',
+    '  kdna.proposal/1.0.0 envelope) to a kdna.draft/1 file while preserving asset_uid/created_at.',
+    '  --dry-run validates, runs G1-G5 anti-shrinkage / brake-preservation guards, and reports shrink_audit & field_changes',
+    '  without touching disk. Anti-shrinkage guards block silent judgment/prose shrinkage or dropped conflict brakes/boundaries',
+    '  (KDNA_PATCH_REGRESSION_GUARD, exit 1) unless unlocked via --allow-shrink, --allow-drop-brake, or --max-shrink-pct.',
     '  --auto-lineage appends {source_asset_id, source_version, relationship:"revised_from"} when version changes',
     '  and patch.asset.lineage is omitted; --in-place atomically replaces <draft.json> (refusing symlinks).',
     '  Prefer --in-place --auto-lineage for canonical draft revisions (avoiding ad-hoc `-r2`/`-v0.2.0` shadow copies);',
@@ -933,13 +954,15 @@ const COMMAND_HELP = {
     '  Use --slot-index <0-15> with a shared password, or --left-slot-index and --right-slot-index with side-specific passwords.',
   ],
   review: [
-    'kdna review <asset.kdna> [--format markdown|human|json] [--output <review.md>]',
+    'kdna review <asset.kdna | draft.json> [--stage-a | --diff-against <baseline.kdna | draft.json>]',
+    '  [--format markdown|human|json] [--output <review.md | review.json>]',
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>]',
-    '  [--slot-index <0-15>] Selects the password slot (default 0).',
-    '  Renders a complete one-page author review sheet (asset scope, shared declarations, every',
-    '  judgment with method, reasons, boundaries, conditional exceptions, misuse warnings, examples',
-    '  and relationships) without truncation. Explicit file path required; --output never',
-    '  overwrites an existing file.',
+    '  [--slot-index <0-15>] [--baseline-password-env <var> | --baseline-password-file <path>] [--baseline-slot-index <0-15>]',
+    '  Renders a complete one-page author review sheet (asset scope, shared declarations, every judgment with method,',
+    '  reasons, boundaries, conditional exceptions, misuse warnings, examples and relationships) without truncation.',
+    '  --stage-a emits a bare-topic Stage A sheet (questions + routing cues + objective structural signals only; zero body prose).',
+    '  --diff-against <baseline> emits a one-page change-review sheet with 9-metric deltas, semantic diffs, and objective regressions.',
+    '  Accepts both .kdna containers and kdna.draft/1 JSON; --output never overwrites an existing file.',
   ],
   inspect: [
     'kdna inspect <asset.kdna> [--metadata] [--json] [--format json|human] [--no-wrap]',
@@ -1240,7 +1263,8 @@ function parse(argv, stdoutIsTTY = false) {
     '--git', '--max-commits', '--since', '--input', '--pr-comments', '--redlines',
     '--title', '--language', '--max-judgments', '--author', '--domain', '--summary', '--now',
     '--edits', '--patch', '--view', '--view-accept', '--draft',
-    '--as-of', '--stale-after-days', '--fail-on',
+    '--as-of', '--stale-after-days', '--fail-on', '--max-shrink-pct',
+    '--diff-against', '--baseline-slot-index', '--baseline-password-env', '--baseline-password-file',
     '--password-fd', '--password-file', '--password-env', '--password-keychain', '--password-cmd',
     '--left-password-fd', '--left-password-file', '--left-password-env', '--left-password-keychain', '--left-password-cmd',
     '--right-password-fd', '--right-password-file', '--right-password-env', '--right-password-keychain', '--right-password-cmd',
@@ -1250,12 +1274,14 @@ function parse(argv, stdoutIsTTY = false) {
   const booleanFlags = new Set([
     '--allow-create', '--allow-read', '--allow-source', '--allow-lossy', '--allow-same-version',
     '--allow-compressed-protected', '--allow-private-index', '--confirm-human', '--allow-warnings',
+    '--allow-shrink', '--allow-drop-brake',
     '--report-only', '--force', '--strict',
     '--auto-lineage', '--in-place',
     '--global', '--no-gitattributes', '--dry-run', '--git-external-diff', '--structural-parity',
     '--json', '--session', '--all', '--include-examples',
     '--system', '--compact', '--example', '--verbose', '--metadata',
-    '--closure', '--no-closure', '--staleness', '--trace-check', '--format-only', '--require-craft-clean',
+    '--closure', '--no-closure', '--staleness', '--trace-check', '--catalog-preview', '--format-only', '--require-craft-clean',
+    '--stage-a',
     '--no-wrap', '--no-checksums', '--list',
     '--password-prompt', '--left-password-prompt', '--right-password-prompt',
   ]);
@@ -1388,10 +1414,10 @@ function parse(argv, stdoutIsTTY = false) {
   const allowed = command === 'init' ? ['--output', '--mode', '--template', '--lang', '--example', '--json']
     : command === 'compile' ? ['--output', '--format', '--no-wrap', '--json']
     : command === 'validate-input' ? ['--format', '--no-wrap', '--json']
-    : command === 'lint' ? ['--closure', '--no-closure', '--trace-check', '--staleness', '--as-of', '--stale-after-days', '--fail-on', '--format-only', '--require-craft-clean', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
+    : command === 'lint' ? ['--closure', '--no-closure', '--trace-check', '--catalog-preview', '--staleness', '--as-of', '--stale-after-days', '--fail-on', '--format-only', '--require-craft-clean', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'create' ? ['--output', '--allow-create', '--allow-compressed-protected', '--json', '--draft', '--compression', '--format', '--no-wrap', '--no-checksums']
     : command === 'export-draft' ? ['--output', '--allow-lossy', '--allow-source', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
-    : command === 'draft-patch' ? ['--patch', '--output', '--auto-lineage', '--in-place', '--format', '--no-wrap', '--json']
+    : command === 'draft-patch' ? ['--patch', '--output', '--auto-lineage', '--in-place', '--dry-run', '--allow-shrink', '--allow-drop-brake', '--max-shrink-pct', '--format', '--no-wrap', '--json']
     : command === 'activate' ? ['--target', '--expect-a', '--archive-dir', '--restore', '--allow-same-version', '--format', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
     : command === 'attribution-check' ? ['--receipt', '--format', '--no-wrap', '--json']
     : command === 'proposal-check' ? ['--format', '--no-wrap', '--json']
@@ -1410,7 +1436,7 @@ function parse(argv, stdoutIsTTY = false) {
     : command === 'protect' ? ['--output', '--format', '--no-wrap', '--json', ...sharedPw]
     : command === 'unprotect' ? ['--output', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'diff' ? ['--git-external-diff', '--structural-parity', '--compact', '--format', '--verbose', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
-    : command === 'review' ? ['--allow-read', '--format', '--output', '--json', '--slot-index', ...sharedPw]
+    : command === 'review' ? ['--stage-a', '--diff-against', '--baseline-slot-index', '--baseline-password-env', '--baseline-password-file', '--allow-read', '--format', '--output', '--json', '--slot-index', ...sharedPw]
     : command === 'source-open' ? ['--expected-a', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'source-pack' ? ['--expected-a', '--edits', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'convert' ? ['--expected-a', '--output', '--allow-source', '--json']
@@ -1428,8 +1454,8 @@ function parse(argv, stdoutIsTTY = false) {
   }
   const pathOptions = [
     '--output', '--target', '--restore', '--archive-dir', '--draft', '--patch', '--edits',
-    '--from-attribution', '--out', '--dir', '--suite', '--lock',
-    '--password-file', '--left-password-file', '--right-password-file',
+    '--from-attribution', '--out', '--dir', '--suite', '--lock', '--diff-against',
+    '--password-file', '--left-password-file', '--right-password-file', '--baseline-password-file',
   ];
   for (const pathFlag of pathOptions) {
     if (options[pathFlag] !== undefined && !isValidPathString(options[pathFlag])) {
@@ -1451,7 +1477,9 @@ function parse(argv, stdoutIsTTY = false) {
   const sharedPwCount = countFlags(sharedPw);
   const leftPwCount = countFlags(leftPw);
   const rightPwCount = countFlags(rightPw);
-  if (sharedPwCount > 1 || leftPwCount > 1 || rightPwCount > 1) {
+  const baselinePw = ['--baseline-password-env', '--baseline-password-file'];
+  const baselinePwCount = countFlags(baselinePw);
+  if (sharedPwCount > 1 || leftPwCount > 1 || rightPwCount > 1 || baselinePwCount > 1) {
     return conflict(Object.keys(options).filter(k => k.includes('password')), 'multiple_password_sources', 'Provide at most one passphrase source per side.');
   }
   if (sharedPwCount > 0 && (leftPwCount > 0 || rightPwCount > 0)) {
@@ -1464,12 +1492,20 @@ function parse(argv, stdoutIsTTY = false) {
     }
     if (count === 0) return badArg(flag, options[flag], 'slot_requires_password_source', `${flag} requires one of ${sources.join(', ')}.`);
   }
+  if (options['--baseline-slot-index'] !== undefined) {
+    if (!/^(?:[0-9]|1[0-5])$/.test(options['--baseline-slot-index'])) {
+      return badArg('--baseline-slot-index', options['--baseline-slot-index'], 'invalid_slot_index', '--baseline-slot-index must be an integer from 0 through 15.');
+    }
+    if (baselinePwCount === 0 && sharedPwCount === 0) {
+      return badArg('--baseline-slot-index', options['--baseline-slot-index'], 'slot_requires_password_source', '--baseline-slot-index requires --baseline-password-env, --baseline-password-file, or a shared --password-* source.');
+    }
+  }
   for (const fdKey of ['--password-fd', '--left-password-fd', '--right-password-fd']) {
     if (options[fdKey] !== undefined && !/^(?:[3-9]|[1-9][0-9]+)$/.test(options[fdKey])) {
       return badArg(fdKey, options[fdKey], 'invalid_fd', `${fdKey} must be an integer file descriptor >= 3.`);
     }
   }
-  for (const envKey of ['--password-env', '--left-password-env', '--right-password-env']) {
+  for (const envKey of ['--password-env', '--left-password-env', '--right-password-env', '--baseline-password-env']) {
     if (options[envKey] !== undefined && options[envKey].trim() === '') {
       return badArg(envKey, options[envKey], 'empty_env_var_name', `${envKey} must name a non-empty environment variable.`);
     }
@@ -1512,6 +1548,17 @@ function parse(argv, stdoutIsTTY = false) {
   }
   if (options['--compact'] === true && options['--format'] === 'human') {
     return conflict(['--compact', '--format human'], 'compact_conflicts_with_human_format', 'Use `--compact` for lean JSON output, OR `--format human` for human-readable text; do not combine both.');
+  }
+  if (command === 'review') {
+    if (options['--stage-a'] === true && options['--diff-against'] !== undefined) {
+      return conflict(['--stage-a', '--diff-against'], 'conflicting_review_modes', 'Pass either `--stage-a` OR `--diff-against <baseline>`, not both.');
+    }
+    if (options['--diff-against'] === undefined) {
+      const strayBaseline = ['--baseline-slot-index', '--baseline-password-env', '--baseline-password-file'].find(k => options[k] !== undefined);
+      if (strayBaseline) {
+        return badArg(strayBaseline, options[strayBaseline], 'baseline_flag_requires_diff_against', `Pass \`--diff-against <baseline>\` when specifying ${strayBaseline}.`);
+      }
+    }
   }
   if (command === 'review' && options['--output'] !== undefined) {
     const outPath = options['--output'];
@@ -1781,15 +1828,32 @@ function parse(argv, stdoutIsTTY = false) {
     if (options['--in-place'] === true && options['--output'] !== undefined) {
       return conflict(['--in-place', '--output'], 'cannot_combine_in_place_and_output', 'Pass either `--in-place` or `--output <next.json>`, not both.');
     }
-    if (options['--in-place'] !== true) {
-      if (!options['--output'] || !options['--output'].endsWith('.json')) {
-        return badArg('--output', options['--output'], 'invalid_output_extension', '`kdna draft-patch` requires either `--output <path.json>` (ending in ".json") or `--in-place`.');
+    const isDryRun = options['--dry-run'] === true;
+    if (!isDryRun) {
+      if (options['--in-place'] !== true) {
+        if (!options['--output'] || !options['--output'].endsWith('.json')) {
+          return badArg('--output', options['--output'], 'invalid_output_extension', '`kdna draft-patch` requires `--output <path.json>` (ending in ".json"), `--in-place`, or `--dry-run`.');
+        }
+      } else if (!file || !file.endsWith('.json')) {
+        return badArg(null, file, 'invalid_output_extension', '`kdna draft-patch --in-place` requires a target draft path ending in ".json".');
       }
-    } else if (!file || !file.endsWith('.json')) {
-      return badArg(null, file, 'invalid_output_extension', '`kdna draft-patch --in-place` requires a target draft path ending in ".json".');
+    } else {
+      if (options['--output'] !== undefined && !options['--output'].endsWith('.json')) {
+        return badArg('--output', options['--output'], 'invalid_output_extension', '`kdna draft-patch --output` requires a path ending in ".json".');
+      }
+      if (options['--in-place'] === true && (!file || !file.endsWith('.json'))) {
+        return badArg(null, file, 'invalid_output_extension', '`kdna draft-patch --in-place` requires a target draft path ending in ".json".');
+      }
     }
     if (!options['--patch'] || !options['--patch'].endsWith('.json')) {
       return badArg('--patch', options['--patch'], options['--patch'] ? 'invalid_patch_extension' : 'missing_required_flag', '`kdna draft-patch` requires `--patch <patch.json>` ending in ".json".');
+    }
+    if (options['--max-shrink-pct'] !== undefined) {
+      const rawPct = String(options['--max-shrink-pct']).trim();
+      const numPct = Number(rawPct);
+      if (rawPct === '' || !Number.isFinite(numPct) || numPct < 0 || numPct > 100) {
+        return badArg('--max-shrink-pct', options['--max-shrink-pct'], 'invalid_max_shrink_pct', '--max-shrink-pct must be a finite number from 0 through 100.');
+      }
     }
   }
   if (command === 'diff') {
@@ -2894,12 +2958,12 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   const passwordCache = new Map();
   const slotFor = side => Number(options[side === 'shared' ? '--slot-index' : `--${side}-slot-index`] ?? options['--slot-index'] ?? 0);
   const passwordBytes = async (side = 'shared', { confirm = false, promptText } = {}) => {
-    const prefix = side === 'left' ? '--left-password-' : side === 'right' ? '--right-password-' : '--password-';
-    const hasSideSpecific = (side === 'left' || side === 'right')
+    const prefix = side === 'left' ? '--left-password-' : side === 'right' ? '--right-password-' : side === 'baseline' ? '--baseline-password-' : '--password-';
+    const hasSideSpecific = (side === 'left' || side === 'right' || side === 'baseline')
       && ['fd', 'file', 'env', 'prompt', 'keychain', 'cmd'].some(k => options[prefix + k] !== undefined);
     const effectiveSide = hasSideSpecific ? side : 'shared';
     if (passwordCache.has(effectiveSide)) return passwordCache.get(effectiveSide);
-    const p = effectiveSide === 'left' ? '--left-password-' : effectiveSide === 'right' ? '--right-password-' : '--password-';
+    const p = effectiveSide === 'left' ? '--left-password-' : effectiveSide === 'right' ? '--right-password-' : effectiveSide === 'baseline' ? '--baseline-password-' : '--password-';
     const fd = options[p + 'fd'], passwordFile = options[p + 'file'], env = options[p + 'env'],
       keychain = options[p + 'keychain'], cmd = options[p + 'cmd'], prompt = options[p + 'prompt'] === true;
     if (fd === undefined && passwordFile === undefined && env === undefined && keychain === undefined && cmd === undefined && !prompt) {
@@ -3528,9 +3592,13 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       patchHuman ? write(renderer(obj, { noWrap }) + '\n') : emit(obj)
     );
     const inPlace = options['--in-place'] === true;
+    const dryRun = options['--dry-run'] === true;
     const autoLineage = options['--auto-lineage'] === true;
+    const allowShrink = options['--allow-shrink'] === true;
+    const allowDropBrake = options['--allow-drop-brake'] === true;
+    const maxShrinkPct = options['--max-shrink-pct'] !== undefined ? Number(options['--max-shrink-pct']) : undefined;
     const targetPath = inPlace ? file : options['--output'];
-    if (inPlace) {
+    if (inPlace && !dryRun) {
       const dirCheck = await checkDirectoryChainNoSymlinks(path.dirname(file));
       if (!dirCheck.ok && dirCheck.reason === 'symlink_ancestor') {
         const failObj = { status: 'save_failed', code: 'KDNA_IN_PLACE_SYMLINK_REFUSED', action_authorized: false, creation_accepted: false };
@@ -3549,11 +3617,65 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     if (loadedDraft.error) return loadedDraft.error;
     const loadedPatch = await readJson(options['--patch']);
     if (loadedPatch.error) return loadedPatch.error;
-    const patched = applyDraftPatch(loadedDraft.value, loadedPatch.value, { autoLineage });
+    const patched = applyDraftPatch(loadedDraft.value, loadedPatch.value, {
+      autoLineage,
+      dryRun,
+      allowShrink,
+      allowDropBrake,
+      ...(maxShrinkPct !== undefined ? { maxShrinkPct } : {}),
+    });
     if (patched.status !== 'ready') {
+      if (patched.code === 'KDNA_PATCH_REGRESSION_GUARD') {
+        const guardObj = {
+          status: 'error',
+          code: 'KDNA_PATCH_REGRESSION_GUARD',
+          message: patched.message,
+          violations: patched.violations,
+          ...(patched.shrink_audit ? { shrink_audit: patched.shrink_audit } : {}),
+          ...(patched.regression_overrides ? { regression_overrides: patched.regression_overrides } : {}),
+          action_authorized: false,
+        };
+        await emitPatch(guardObj, renderDraftPatchHuman);
+        return 1;
+      }
       const rej = { ...patched, action_authorized: false, creation_accepted: false };
       await emitPatch(rej, r => renderRejectionHuman('draft-patch', r, { noWrap }).trimEnd());
       return 1;
+    }
+    const revisionGuidance = buildRevisionGuidance({
+      version: patched.draft?.asset?.version,
+      previousVersion: loadedDraft.value?.asset?.version ?? null,
+      lineage: patched.draft?.asset?.lineage,
+      command: 'draft-patch',
+    });
+    if (dryRun) {
+      const rawId = patched.draft?.asset?.id;
+      const assetSummary = {
+        asset_id: typeof rawId === 'string' && rawId.trim()
+          ? (rawId.startsWith('asset:') ? rawId : `asset:${rawId}`)
+          : null,
+        ...(patched.draft?.asset?.asset_uid ? { asset_uid: patched.draft.asset.asset_uid } : {}),
+        version: patched.draft?.asset?.version ?? null,
+      };
+      const dryRunObj = {
+        status: 'dry_run',
+        written: false,
+        format: DRAFT_FORMAT,
+        asset: assetSummary,
+        ...(patched.applied_proposal_id ? { applied_proposal_id: patched.applied_proposal_id } : {}),
+        ...(patched.auto_lineage_added ? { auto_lineage_added: patched.auto_lineage_added } : {}),
+        ...(revisionGuidance ? { revision_guidance: revisionGuidance } : {}),
+        judgment_count: patched.draft.judgments.length,
+        changed_judgment_ids: patched.changed_judgment_ids,
+        affected_by_change: patched.affected_by_change,
+        shrink_audit: patched.shrink_audit,
+        field_changes: patched.field_changes ?? [],
+        ...(patched.regression_overrides ? { regression_overrides: patched.regression_overrides } : {}),
+        advisories: patched.advisories ?? [],
+        action_authorized: false,
+      };
+      await emitPatch(dryRunObj);
+      return 0;
     }
     const outBytes = Buffer.from(JSON.stringify(patched.draft, null, 2) + '\n');
     let saved;
@@ -3570,12 +3692,6 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       await emitPatch(failObj, r => renderRejectionHuman('draft-patch', r, { noWrap }).trimEnd());
       return 1;
     }
-    const revisionGuidance = buildRevisionGuidance({
-      version: patched.draft?.asset?.version,
-      previousVersion: loadedDraft.value?.asset?.version ?? null,
-      lineage: patched.draft?.asset?.lineage,
-      command: 'draft-patch',
-    });
     const resultObj = {
       status: 'saved',
       format: DRAFT_FORMAT,
@@ -3587,6 +3703,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       judgment_count: patched.draft.judgments.length,
       changed_judgment_ids: patched.changed_judgment_ids,
       affected_by_change: patched.affected_by_change,
+      shrink_audit: patched.shrink_audit,
+      field_changes: patched.field_changes ?? [],
+      ...(patched.regression_overrides ? { regression_overrides: patched.regression_overrides } : {}),
       advisories: patched.advisories,
       action_authorized: false,
       creation_accepted: false,
@@ -4664,11 +4783,245 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const reviewFormat = options['--json'] === true ? 'json' : (options['--format'] ?? (inferredJson ? 'json' : 'markdown'));
     const reviewHuman = reviewFormat !== 'json';
     const emitReview = async (result, render) => reviewHuman ? write(render(result)) : emit(result);
-    const admission = await whole();
-    if (admission.status !== 'accepted') { await emitReview(admission, r => renderRejectionHuman('review', r)); return 1; }
-    const view = viewOf(admission);
-    if (!view) { await emitReview({ status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' }, r => renderRejectionHuman('review', r)); return 1; }
-    const doc = buildReviewDocument(view);
+    const { extractCatalogRoutingHints } = loadCatalogRoutingHintsEngine();
+    const { normalizeReviewTarget, buildReviewStageA, diffReviewTargets } = getDiff();
+
+    const buildSyntheticViewFromCompiled = (compiled) => {
+      const m = compiled?.manifest ?? {};
+      const p = compiled?.payload ?? {};
+      const judgments = Array.isArray(p.judgments) ? p.judgments : [];
+      const nodes = [
+        {
+          role: 'asset_declaration',
+          value: {
+            asset_id: m.asset_id ?? p.asset?.asset_id ?? null,
+            asset_uid: m.asset_uid ?? p.asset_uid ?? null,
+            version: m.version ?? p.asset?.asset_version ?? null,
+            judgment_version: m.judgment_version ?? p.asset?.judgment_version ?? null,
+            title: m.title ?? null,
+            summary: m.summary ?? null,
+            description: m.description ?? null,
+            languages: Array.isArray(m.languages) ? m.languages : [],
+            creator: m.creator ?? null,
+            license: m.license ?? null,
+            scope: p.scope ?? null,
+            declarations: p.declarations ?? {},
+            kernel: p.kernel ?? null,
+            extensions: Array.isArray(p.extensions) ? p.extensions : [],
+          },
+        },
+        ...judgments.map(j => ({ role: 'judgment', target: { id: j.id }, value: j })),
+        ...(Array.isArray(p.actors) ? p.actors.map(a => ({ role: 'actor', target: { id: a.id }, value: a })) : []),
+        ...(Array.isArray(p.materials) ? p.materials.map(mat => ({ role: 'material', target: { id: mat.id }, value: mat })) : []),
+        ...(Array.isArray(p.reasons) ? p.reasons.map(r => ({ role: 'reason', target: { id: r.id }, value: r })) : []),
+        ...(Array.isArray(p.sources) ? p.sources.map(s => ({ role: 'source', target: { id: s.id }, value: s })) : []),
+        ...(Array.isArray(p.conditions) ? p.conditions.map(c => ({ role: 'condition', target: { id: c.id }, value: c })) : []),
+        ...(Array.isArray(p.shared_declarations) ? p.shared_declarations.map(sd => ({ role: 'shared_declaration', target: { id: sd.id }, value: sd })) : []),
+        ...(Array.isArray(p.examples) ? p.examples.map(ex => ({ role: 'example', target: { id: ex.id }, value: ex })) : []),
+        ...(Array.isArray(p.revisions) ? p.revisions.map(rev => ({ role: 'revision', value: rev })) : []),
+        ...(Array.isArray(p.declarations?.boundaries?.value)
+          ? p.declarations.boundaries.value.map(b => ({ role: 'boundary', owner: { kind: 'asset' }, value: b }))
+          : []),
+        ...(Array.isArray(p.exceptions) ? p.exceptions.map(e => ({ role: 'exception', owner: { kind: 'asset' }, value: e })) : []),
+        ...(Array.isArray(p.misuse) ? p.misuse.map(mi => ({ role: 'misuse', owner: { kind: 'asset' }, value: mi })) : []),
+      ];
+      return {
+        asset: {
+          asset_id: m.asset_id ?? p.asset?.asset_id ?? null,
+          asset_uid: m.asset_uid ?? p.asset_uid ?? null,
+          asset_version: m.version ?? p.asset?.asset_version ?? null,
+          judgment_version: m.judgment_version ?? p.asset?.judgment_version ?? null,
+          languages: Array.isArray(m.languages) ? m.languages : [],
+        },
+        digests: { A: { observed: null }, C: { observed: null }, E: { observed: null } },
+        ir: {
+          nodes,
+          catalog: judgments.map(j => ({ judgment_id: j.id, focus: j.focus, ...(j.lifecycle ? { lifecycle: j.lifecycle } : {}) })),
+          relationships: Array.isArray(p.relationships) ? p.relationships : [],
+        },
+      };
+    };
+
+    const loadReviewTarget = async (targetPath, side = 'shared') => {
+      let probeBytes;
+      try { probeBytes = await readBoundedFile(targetPath, 25 * 1024 * 1024, 'KDNA_ASSET_INPUT_INVALID', assertActive); }
+      catch {
+        assertActive();
+        return { ok: false, error: { status: 'rejected', code: 'KDNA_ASSET_INPUT_INVALID', file: targetPath, reason: 'unreadable_or_over_limit', action_authorized: false } };
+      }
+      assertActive();
+      const isKdnaContainer = targetPath.toLowerCase().endsWith('.kdna')
+        || (probeBytes.length >= 4 && probeBytes[0] === 0x50 && probeBytes[1] === 0x4b);
+      if (isKdnaContainer) {
+        const admission = await whole(targetPath, 'whole_asset', side);
+        if (admission.status !== 'accepted') return { ok: false, error: admission };
+        const view = viewOf(admission);
+        if (!view) return { ok: false, error: { status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED', action_authorized: false } };
+        const outerSummary = readUnencryptedManifestSummary(probeBytes);
+        let outerManifest = null;
+        try {
+          const entries = readZipEntryTable(probeBytes);
+          const mEntry = entries?.get('kdna.json');
+          if (mEntry?.decoded) outerManifest = JSON.parse(mEntry.decoded.toString('utf8'));
+        } catch { outerManifest = null; }
+        const normalized = normalizeReviewTarget(view, {
+          file: targetPath,
+          sourceKind: 'container',
+          outerSummary,
+          outerManifest,
+        });
+        return { ok: true, kind: 'container', view, normalized };
+      }
+      let parsedInput;
+      try { parsedInput = parseJsonBytes(probeBytes); }
+      catch {
+        return { ok: false, error: { status: 'rejected', code: 'KDNA_ASSET_INPUT_INVALID', file: targetPath, reason: 'not_valid_container_or_draft_json', action_authorized: false } };
+      }
+      if (isDoubleSerializedJsonString(parsedInput)) {
+        return { ok: false, error: buildDoubleSerializedRejection(targetPath) };
+      }
+      const checked = await validateWithCore(parsedInput);
+      if (checked.status !== 'valid') {
+        const errCode = side === 'baseline'
+          ? 'KDNA_ASSET_INPUT_INVALID'
+          : (checked.input_kind === 'draft' ? 'KDNA_DRAFT_INVALID' : 'KDNA_ASSET_INPUT_INVALID');
+        return {
+          ok: false,
+          error: {
+            status: 'rejected',
+            code: errCode,
+            file: targetPath,
+            reason: side === 'baseline' ? 'invalid_baseline_input' : 'invalid_review_input',
+            diagnostics: checked.diagnostics ?? [],
+            action_authorized: false,
+          },
+        };
+      }
+      const unwrapped = parsedInput?.status === 'source_opened' && parsedInput?.edits ? parsedInput.edits : parsedInput;
+      const isDraftInput = unwrapped?.format === DRAFT_FORMAT;
+      const compiled = isDraftInput ? compileDraft(unwrapped) : unwrapped;
+      const normalized = normalizeReviewTarget(compiled, {
+        file: targetPath,
+        sourceKind: isDraftInput ? 'draft' : 'authored',
+        ...(isDraftInput ? { draft: unwrapped } : {}),
+      });
+      const syntheticView = buildSyntheticViewFromCompiled(compiled);
+      return { ok: true, kind: isDraftInput ? 'draft' : 'authored', view: syntheticView, normalized };
+    };
+
+    const computeRoutingHintsForLoaded = (loaded) => {
+      if (typeof extractCatalogRoutingHints !== 'function') return undefined;
+      const norm = loaded.normalized;
+      if (loaded.kind === 'container' && loaded.view?.ir) {
+        return extractCatalogRoutingHints({
+          ir: loaded.view.ir,
+          sections: norm.sections.length ? norm.sections : undefined,
+          catalog: loaded.view.ir.catalog,
+        });
+      }
+      const payload = norm.syntheticInput?.payload ?? {};
+      const payloadJudgments = Array.isArray(payload.judgments) ? payload.judgments : [];
+      const irLike = {
+        nodes: [
+          {
+            role: 'asset_declaration',
+            value: {
+              extensions: Array.isArray(payload.extensions) ? payload.extensions : [],
+              languages: Array.isArray(norm.languages) ? norm.languages : [],
+            },
+          },
+          ...payloadJudgments.map(j => ({ role: 'judgment', value: j })),
+        ],
+        relationships: Array.isArray(payload.relationships) ? payload.relationships : [],
+        catalog: norm.judgments.map(j => ({ judgment_id: j.id, focus: j.focus })),
+      };
+      return extractCatalogRoutingHints({
+        ir: irLike,
+        sections: norm.sections.length ? norm.sections : undefined,
+        catalog: irLike.catalog,
+      });
+    };
+
+    if (options['--stage-a'] === true) {
+      const loaded = await loadReviewTarget(file, 'shared');
+      if (!loaded.ok) { await emitReview(loaded.error, r => renderRejectionHuman('review', r, { noWrap })); return 1; }
+      const report = buildReviewStageA(loaded.normalized, { extractCatalogRoutingHints });
+      const rendered = reviewFormat === 'json' ? JSON.stringify(report, null, 2) + '\n' : renderReviewStageAHuman(report);
+      if (options['--output']) {
+        try {
+          await saveNewAsset(options['--output'], Buffer.from(rendered, 'utf8'), assertActive);
+        } catch (error) {
+          const failObj = { status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false };
+          await emitReview(failObj, r => renderRejectionHuman('review', r, { noWrap }));
+          return 1;
+        }
+        if (reviewFormat === 'json') {
+          await emit({
+            status: 'saved',
+            format: report.format,
+            output: { file: options['--output'], bytes: Buffer.byteLength(rendered, 'utf8') },
+            judgment_count: report.stage_a_summary.judgment_count,
+            human_approval_required: true,
+            stage_b_evaluated: false,
+            action_authorized: false,
+          });
+        } else {
+          await write(`Saved Stage A review sheet (${pluralJudgments(report.stage_a_summary.judgment_count)}) to ${options['--output']}\n`);
+        }
+        return 0;
+      }
+      if (reviewFormat === 'json') await emit(report);
+      else await write(rendered);
+      return 0;
+    }
+
+    if (options['--diff-against'] !== undefined) {
+      const baselinePath = options['--diff-against'];
+      const candidateLoaded = await loadReviewTarget(file, 'shared');
+      if (!candidateLoaded.ok) { await emitReview(candidateLoaded.error, r => renderRejectionHuman('review', r, { noWrap })); return 1; }
+      const baselineLoaded = await loadReviewTarget(baselinePath, 'baseline');
+      if (!baselineLoaded.ok) { await emitReview(baselineLoaded.error, r => renderRejectionHuman('review', r, { noWrap })); return 1; }
+      const baselineRoutingHints = computeRoutingHintsForLoaded(baselineLoaded);
+      const candidateRoutingHints = computeRoutingHintsForLoaded(candidateLoaded);
+      const report = diffReviewTargets(baselineLoaded.normalized, candidateLoaded.normalized, {
+        baselineFile: baselinePath,
+        candidateFile: file,
+        ...(baselineRoutingHints ? { baselineRoutingHints } : {}),
+        ...(candidateRoutingHints ? { candidateRoutingHints } : {}),
+      });
+      const rendered = reviewFormat === 'json' ? JSON.stringify(report, null, 2) + '\n' : renderReviewDiffHuman(report);
+      if (options['--output']) {
+        try {
+          await saveNewAsset(options['--output'], Buffer.from(rendered, 'utf8'), assertActive);
+        } catch (error) {
+          const failObj = { status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false };
+          await emitReview(failObj, r => renderRejectionHuman('review', r, { noWrap }));
+          return 1;
+        }
+        if (reviewFormat === 'json') {
+          await emit({
+            status: 'saved',
+            format: report.format,
+            output: { file: options['--output'], bytes: Buffer.byteLength(rendered, 'utf8') },
+            judgment_count: report.candidate.judgment_count,
+            regression_count: report.regressions.length,
+            human_approval_required: true,
+            stage_b_evaluated: false,
+            action_authorized: false,
+          });
+        } else {
+          await write(`Saved review diff sheet (${pluralJudgments(report.candidate.judgment_count)}, ${report.regressions.length} regression(s)) to ${options['--output']}\n`);
+        }
+        return 0;
+      }
+      if (reviewFormat === 'json') await emit(report);
+      else await write(rendered);
+      return 0;
+    }
+
+    const loaded = await loadReviewTarget(file, 'shared');
+    if (!loaded.ok) { await emitReview(loaded.error, r => renderRejectionHuman('review', r)); return 1; }
+    const doc = buildReviewDocument(loaded.view);
     const rendered = reviewFormat === 'json' ? JSON.stringify(doc, null, 2) + '\n' : renderReviewHuman(doc);
     if (options['--output']) {
       try {
@@ -4720,12 +5073,14 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const runClosure = options['--no-closure'] !== true;
     const runStaleness = options['--staleness'] === true;
     const runTrace = options['--trace-check'] === true;
+    const runCatalogPreview = options['--catalog-preview'] === true;
     const formatOnly = options['--format-only'] === true;
     const requireCraftClean = options['--require-craft-clean'] === true;
     const failOn = options['--fail-on'] ?? 'error';
     const allowReadLint = options['--allow-read'] === true;
     const staleAfterDays = options['--stale-after-days'] !== undefined ? Number(options['--stale-after-days']) : 365;
     const asOf = options['--as-of'] ?? new Date(now()).toISOString().slice(0, 10);
+    const { extractCatalogRoutingHints, cueEngine } = loadCatalogRoutingHintsEngine();
 
     let probeBytes;
     try { probeBytes = await readBoundedFile(file, 25 * 1024 * 1024, 'KDNA_ASSET_INPUT_INVALID', assertActive); }
@@ -4748,14 +5103,22 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     };
 
     if (isKdnaContainer) {
-      if (requireCraftClean && !allowReadLint) {
+      if ((requireCraftClean || runCatalogPreview) && !allowReadLint) {
+        const triggerFlags = [
+          ...(requireCraftClean ? ['--require-craft-clean'] : []),
+          ...(runCatalogPreview ? ['--catalog-preview'] : []),
+        ];
         await emitResult({
           status: 'rejected',
           code: 'KDNA_LINT_UNDISCLOSED_CRAFT_CLAIM',
           diagnostic: {
-            flags: ['--require-craft-clean'],
-            reason: 'allow_read_required_for_craft_clean_claim',
-            hint: 'Pass --allow-read alongside --require-craft-clean when asserting a .kdna container is craft-clean.',
+            flags: triggerFlags,
+            reason: runCatalogPreview && !requireCraftClean
+              ? 'allow_read_required_for_catalog_preview'
+              : 'allow_read_required_for_craft_clean_claim',
+            hint: runCatalogPreview && !requireCraftClean
+              ? 'Pass --allow-read alongside --catalog-preview when previewing catalog routing cues from a .kdna container.'
+              : 'Pass --allow-read alongside --require-craft-clean when asserting a .kdna container is craft-clean.',
           },
           action_authorized: false,
         }, r => renderRejectionHuman('lint', r, { noWrap }));
@@ -4809,9 +5172,33 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         extraReasons,
         extraExamples,
       } = buildSyntheticInputFromView(view, outerSummary, outerManifest);
+      const containerSections = extractReadingSections(syntheticInput.payload.extensions);
+      const containerRoutingHints = typeof extractCatalogRoutingHints === 'function'
+        ? extractCatalogRoutingHints({
+            ir: view.ir,
+            sections: containerSections.length ? containerSections : undefined,
+            catalog: view.ir.catalog,
+          })
+        : undefined;
       const sys = systemWarnings(view.ir);
       const rawAdvisories = computeAdvisories(syntheticInput, false);
-      const tierB = evaluateTierBAdvisories(syntheticInput, { allowRead: allowReadLint });
+      const tierB = evaluateTierBAdvisories(syntheticInput, {
+        allowRead: allowReadLint,
+        ...(containerRoutingHints ? { routingHints: containerRoutingHints } : {}),
+      });
+      let catalogPreview = null;
+      if (runCatalogPreview) {
+        const rawPreview = buildCatalogPreview(syntheticInput, {
+          ir: view.ir,
+          sections: containerSections.length ? containerSections : undefined,
+          catalog: view.ir.catalog,
+          extractCatalogRoutingHints,
+          cueEngine,
+          allowRead: allowReadLint,
+        });
+        const { routing_advisories: _ra, ...previewPublic } = rawPreview;
+        catalogPreview = previewPublic;
+      }
       // Enforce zero prose disclosure on .kdna when --allow-read is omitted:
       // keep only structural codes, JSON pointer paths, and non-prose structural metrics.
       const baseSafeAdvisories = allowReadLint
@@ -4876,6 +5263,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         system_warnings: sys,
         craft_advisories: safeAdvisories,
         catalog_budget: tierB.catalog_metrics,
+        ...(catalogPreview ? { catalog_preview: catalogPreview } : {}),
         ...(runClosure ? { closure } : {}),
         ...(runTrace ? { trace_check: traceCheck } : {}),
         ...(runStaleness ? { staleness } : {}),
@@ -4915,8 +5303,54 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     }
     const unwrapped = parsedInput?.status === 'source_opened' && parsedInput?.edits ? parsedInput.edits : parsedInput;
     const compiled = unwrapped?.format === DRAFT_FORMAT ? compileDraft(unwrapped) : unwrapped;
+    const compiledJudgments = Array.isArray(compiled?.payload?.judgments) ? compiled.payload.judgments : [];
+    const compiledExtensions = Array.isArray(compiled?.payload?.extensions) ? compiled.payload.extensions : [];
+    const compiledRelationships = Array.isArray(compiled?.payload?.relationships) ? compiled.payload.relationships : [];
+    const draftCatalog = compiledJudgments.map(j => ({
+      judgment_id: j.id,
+      focus: j.focus,
+      ...(j.lifecycle ? { lifecycle: j.lifecycle } : {}),
+    }));
+    const draftSections = extractReadingSections(compiledExtensions.length ? compiledExtensions : unwrapped?.sections);
+    const draftIrLike = {
+      nodes: [
+        {
+          role: 'asset_declaration',
+          value: {
+            extensions: compiledExtensions,
+            languages: Array.isArray(compiled?.manifest?.languages) ? compiled.manifest.languages : [],
+          },
+        },
+        ...compiledJudgments.map(j => ({ role: 'judgment', value: j })),
+      ],
+      relationships: compiledRelationships,
+      catalog: draftCatalog,
+    };
+    const draftRoutingHints = typeof extractCatalogRoutingHints === 'function'
+      ? extractCatalogRoutingHints({
+          ir: draftIrLike,
+          sections: draftSections.length ? draftSections : undefined,
+          catalog: draftCatalog,
+        })
+      : undefined;
     const sys = systemWarnings(compiled.payload);
-    const tierB = evaluateTierBAdvisories(unwrapped, { allowRead: true });
+    const tierB = evaluateTierBAdvisories(unwrapped, {
+      allowRead: true,
+      ...(draftRoutingHints ? { routingHints: draftRoutingHints } : {}),
+    });
+    let catalogPreview = null;
+    if (runCatalogPreview) {
+      const rawPreview = buildCatalogPreview(unwrapped, {
+        ir: draftIrLike,
+        sections: draftSections.length ? draftSections : undefined,
+        catalog: draftCatalog,
+        extractCatalogRoutingHints,
+        cueEngine,
+        allowRead: true,
+      });
+      const { routing_advisories: _ra, ...previewPublic } = rawPreview;
+      catalogPreview = previewPublic;
+    }
     const advisories = [...(checked.advisories ?? []), ...tierB.advisories];
     const craftCheck = formatOnly ? null : evaluateCraftChecks(unwrapped, { allowRead: true });
     const closure = runClosure ? analyzeClosureCascades(compiled.payload, { allowRead: true }) : null;
@@ -4963,6 +5397,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       system_warnings: sys,
       craft_advisories: advisories,
       catalog_budget: tierB.catalog_metrics,
+      ...(catalogPreview ? { catalog_preview: catalogPreview } : {}),
       ...(runClosure ? { closure } : {}),
       ...(runTrace ? { trace_check: traceCheck } : {}),
       ...(runStaleness ? { staleness } : {}),
