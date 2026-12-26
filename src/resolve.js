@@ -31,7 +31,8 @@ const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const ROLE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const MAX_LOCK_BYTES = 1024 * 1024;
 const MAX_LOCK_LAYERS = 16;
-const MAX_ASSET_BYTES = 64 * 1024 * 1024;
+// Unified 16 MiB single-file `.kdna` ceiling (`RL-01`).
+const MAX_ASSET_BYTES = 16 * 1024 * 1024;
 const LOCK_SCHEMA_1_0 = 'kdna.lock/1.0.0';
 const LOCK_SCHEMA_1_1 = 'kdna.lock/1.1.0';
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
@@ -53,10 +54,11 @@ function normalizeLockDigest(raw) {
   return null;
 }
 
-function readRegularFileNoFollow(filePath, maxBytes) {
+function readRegularFileNoFollow(filePath, maxBytes, deps = {}) {
+  const fsMod = deps.fs ?? fs;
   let stat;
   try {
-    stat = fs.lstatSync(filePath);
+    stat = fsMod.lstatSync(filePath);
   } catch (err) {
     return { ok: false, reason: err?.code === 'ENOENT' ? 'missing_file' : 'unreadable_path', errCode: err?.code ?? null };
   }
@@ -64,16 +66,37 @@ function readRegularFileNoFollow(filePath, maxBytes) {
   if (stat.isDirectory()) return { ok: false, reason: 'directory_refused' };
   if (!stat.isFile()) return { ok: false, reason: 'not_regular_file' };
   if (stat.size > maxBytes) return { ok: false, reason: 'file_too_large' };
-  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  const flags = fsMod.constants.O_RDONLY | (fsMod.constants.O_NONBLOCK || 0) | (fsMod.constants.O_NOFOLLOW || 0);
   let fd;
   try {
-    fd = fs.openSync(filePath, flags);
-    const opened = fs.fstatSync(fd);
-    if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size || opened.size > maxBytes) {
+    fd = fsMod.openSync(filePath, flags);
+    const opened = fsMod.fstatSync(fd);
+    if (!opened.isFile()) {
+      return { ok: false, reason: 'not_regular_file' };
+    }
+    if (opened.size > maxBytes) {
+      return { ok: false, reason: 'file_too_large' };
+    }
+    if ((stat.ino !== 0 && opened.ino !== 0 && (opened.dev !== stat.dev || opened.ino !== stat.ino)) || opened.size !== stat.size) {
       return { ok: false, reason: 'file_changed_during_read' };
     }
-    const bytes = fs.readFileSync(fd);
-    if (bytes.length > maxBytes) return { ok: false, reason: 'file_too_large' };
+    // Bounded chunked read: never read more than maxBytes + 1 even if the file grows after fstat().
+    const parts = [];
+    let total = 0;
+    for (;;) {
+      const remaining = maxBytes + 1 - total;
+      const chunkSize = Math.min(65536, remaining);
+      const chunk = Buffer.allocUnsafe(chunkSize);
+      const n = fsMod.readSync(fd, chunk, 0, chunkSize, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) return { ok: false, reason: 'file_too_large' };
+      parts.push(chunk.subarray(0, n));
+    }
+    if (total !== opened.size) {
+      return { ok: false, reason: 'file_changed_during_read' };
+    }
+    const bytes = Buffer.concat(parts, total);
     return {
       ok: true,
       bytes,
@@ -84,7 +107,7 @@ function readRegularFileNoFollow(filePath, maxBytes) {
     return { ok: false, reason: 'unreadable_path', errCode: err?.code ?? null };
   } finally {
     if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch { /* ignore */ }
+      try { fsMod.closeSync(fd); } catch { /* ignore */ }
     }
   }
 }
@@ -295,7 +318,7 @@ function loadResolveLockFile(lockPath, { cwd = process.cwd(), strict = false } =
         return fail('KDNA_LOCK_SYMLINK_REFUSED', `Refusing symlink or changed layer file for "${role}": ${trimmedFile}`, { reason: fileRead.reason, role, file: trimmedFile });
       }
       if (fileRead.reason === 'file_too_large') {
-        return fail('KDNA_LOCK_TOO_LARGE', `Layer file for "${role}" exceeds 64 MiB limit: ${trimmedFile}`, { reason: fileRead.reason, role, file: trimmedFile });
+        return fail('KDNA_LOCK_TOO_LARGE', `Layer file for "${role}" exceeds 16 MiB limit: ${trimmedFile}`, { reason: fileRead.reason, role, file: trimmedFile });
       }
       return fail('KDNA_LOCK_INVALID', `Layer file for "${role}" could not be read (${fileRead.reason}): ${trimmedFile}`, { reason: fileRead.reason, role, file: trimmedFile });
     }
@@ -1270,6 +1293,7 @@ module.exports = {
   LOCK_SCHEMA_1_0,
   LOCK_SCHEMA_1_1,
   hasTraversalSegment,
+  readRegularFileNoFollow,
   parseLayerSpec,
   validateLayerPaths,
   loadResolveLockFile,
