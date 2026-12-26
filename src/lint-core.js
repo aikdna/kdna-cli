@@ -1118,13 +1118,29 @@ function analyzeClosureCascades(input, options = {}) {
   };
 }
 
-// ---- F1 Tier B Advisories: Dual-Metric Catalog Budget & Defensive Disclaimer Echo --
+// ---- F1 Tier B Advisories & Offline Catalog Preview: Dual-Metric Budget,
+//      Defensive Disclaimer Echo, and Deterministic Routing Diagnostics --------------
 
-const CATALOG_WHEN_MAX_UNITS_TIER_B = QUALITY_CONTRACT?.catalog_routing?.when_max_weighted_units ?? 12;
+const CATALOG_WHEN_MAX_UNITS_TIER_B = Number.isInteger(QUALITY_CONTRACT?.catalog_routing?.when_max_weighted_units)
+  ? QUALITY_CONTRACT.catalog_routing.when_max_weighted_units
+  : 12;
+const WHEN_TRUNCATED_TRIGGER_WARN = QUALITY_CONTRACT?.catalog_routing?.when_truncated_trigger_warn !== false;
+const WHEN_DUPLICATE_PREFIX_MIN_UNITS = Number.isInteger(QUALITY_CONTRACT?.catalog_routing?.when_duplicate_prefix_min_units)
+  ? QUALITY_CONTRACT.catalog_routing.when_duplicate_prefix_min_units
+  : 6;
 
-function clipWhenCueForTierB(rawText, maxUnits = CATALOG_WHEN_MAX_UNITS_TIER_B) {
+const WORD_SEGMENTER_ZH = typeof Intl === 'object' && typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter('zh', { granularity: 'word' })
+  : null;
+
+const GRAPHEME_SEGMENTER_EN = typeof Intl === 'object' && typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter('en', { granularity: 'grapheme' })
+  : null;
+
+function clipWhenCueForTierB(rawText, maxUnits = CATALOG_WHEN_MAX_UNITS_TIER_B, focus = null) {
   const s = String(rawText || '').trim().replace(/\s+/gu, ' ');
   if (!s) return '';
+  if (typeof focus === 'string' && focus.trim() && s === focus.trim().replace(/\s+/gu, ' ')) return '';
   if (weightedFocusUnits(s) <= maxUnits) return s;
   const chars = [...s];
   let out = '';
@@ -1133,18 +1149,30 @@ function clipWhenCueForTierB(rawText, maxUnits = CATALOG_WHEN_MAX_UNITS_TIER_B) 
     if (weightedFocusUnits(next) > maxUnits) break;
     out = next;
   }
-  return out.trim() ? `${out.trim()}…` : '';
+  const trimmed = out.trim().replace(/[；。！？;,.—–、，:!?-]+$/u, '').trim();
+  const base = trimmed || out.trim();
+  return base ? `${base}…` : '';
 }
 
-function measureCatalogBudgetMetrics(input) {
+function measureCatalogBudgetMetrics(input, options = {}) {
   const isDraft = isObj(input) && input.format === DRAFT_FORMAT;
   const source = resolveIrOrPayload(input);
   const judgments = isDraft
     ? (Array.isArray(input.judgments) ? input.judgments.filter(isObj) : [])
     : extractJudgmentsFromIrOrPayload(source);
+  const assetDeclLanguages = Array.isArray(source?.nodes)
+    ? (source.nodes.find(n => n?.role === 'asset_declaration')?.value?.languages ?? [])
+    : [];
   const manifestLangs = isDraft
     ? [input.asset?.language]
-    : (Array.isArray(input?.manifest?.languages) ? input.manifest.languages : []);
+    : (Array.isArray(input?.manifest?.languages) && input.manifest.languages.length > 0
+        ? input.manifest.languages
+        : (Array.isArray(assetDeclLanguages) ? assetDeclLanguages : []));
+  const hasRoutingHints = isObj(options?.routingHints);
+  const routingHints = hasRoutingHints ? options.routingHints : null;
+  const maxWhenUnits = (Number.isInteger(options?.maxWhenUnits) && options.maxWhenUnits > 0)
+    ? options.maxWhenUnits
+    : CATALOG_WHEN_MAX_UNITS_TIER_B;
 
   const rows = [];
   let focusUnits = 0;
@@ -1156,7 +1184,13 @@ function measureCatalogBudgetMetrics(input) {
     const jid = typeof j.id === 'string' ? j.id : '';
     const focus = typeof j.focus === 'string' ? j.focus.trim() : '';
     const rawScope = isDraft ? j.applies_when : j.scope?.statement;
-    const when = clipWhenCueForTierB(rawScope);
+    let when = '';
+    if (hasRoutingHints) {
+      const hintEntry = jid && Object.prototype.hasOwnProperty.call(routingHints, jid) ? routingHints[jid] : null;
+      when = isObj(hintEntry) && typeof hintEntry.when === 'string' ? hintEntry.when : '';
+    } else {
+      when = clipWhenCueForTierB(rawScope, maxWhenUnits, focus);
+    }
     const row = { judgment_id: jid, focus, ...(when ? { when } : {}) };
     rows.push(row);
     focusUnits += weightedFocusUnits(focus);
@@ -1195,37 +1229,389 @@ const DEFENSIVE_DISCLAIMER_CANONICAL_PATTERNS = [
   { id: 'zh_for_reference_only', label: '仅供参考', re: /(?:仅供参考|以上仅供参考|仅作参考|仅作为参考|不构成(?:任何)?(?:法律|医疗|投资|理财|专业)(?:建议|意见)|如有疑问请咨询专业人士|最终解释权)/gu },
   { id: 'en_depends_on_context', label: 'depends on specific context', re: /\b(?:depends on (?:the )?(?:specific )?(?:context|situation|circumstances)|on a case[- ]by[- ]case basis|subject to (?:specific )?(?:context|change)|results may vary)\b/giu },
   { id: 'en_for_reference_only', label: 'for reference only / not professional advice', re: /\b(?:for (?:reference|informational) purposes? only|for reference only|not (?:legal|medical|financial|investment) advice|consult a (?:qualified )?professional|without warranty|at your own risk|not a substitute for professional|always verify independently)\b/giu },
+  { id: 'not_universal_law', label: 'not a universal law', re: /(?:并非普适(?:规律|法则|真理|定论)|并非放之四海而皆准|没有放之四海而皆准)|\b(?:not (?:a )?universal (?:law|rule|truth)|no one[- ]size[- ]fits[- ]all)\b/giu },
 ];
 
 const DEFENSIVE_CLAUSE_CUE_RE = /(?:仅供参考|视具体情况|具体情况|结合实际|不构成.{0,6}(?:建议|意见)|免责|并非绝对|不能一概而论|请咨询专业|以实际为准|\b(?:for reference|for informational|depends on|case[- ]by[- ]case|not (?:legal|medical|financial)|consult a|without warranty|at your own risk|disclaimer|caveat|no guarantee|not a substitute|subject to change)\b)/iu;
 
-function evaluateTierBAdvisories(input, options = {}) {
-  const allowRead = options.allowRead !== false;
-  const isDraft = isObj(input) && input.format === DRAFT_FORMAT;
-  const advisories = [];
+const WHEN_TRIGGER_EN_EXTRA_EXCLUDE = new Set([
+  'about', 'above', 'across', 'after', 'again', 'almost', 'alone', 'along', 'already', 'also', 'although',
+  'always', 'among', 'another', 'around', 'asking', 'because', 'become', 'becomes', 'before', 'being',
+  'below', 'beside', 'besides', 'beyond', 'doing', 'either', 'enough', 'especially', 'first', 'firsthand',
+  'further', 'getting', 'given', 'going', 'having', 'hence', 'however', 'indeed', 'instead', 'itself',
+  'jumping', 'just', 'large', 'later', 'likely', 'making', 'maybe', 'might', 'mostly', 'myself', 'neither',
+  'never', 'nothing', 'often', 'other', 'others', 'otherwise', 'overall', 'people', 'perhaps', 'quite',
+  'rather', 'really', 'several', 'should', 'simply', 'since', 'small', 'someone', 'something', 'sometimes',
+  'still', 'taking', 'their', 'theirs', 'there', 'therefore', 'these', 'thing', 'things', 'think', 'those',
+  'though', 'through', 'throughout', 'trying', 'under', 'unlike', 'usually', 'various', 'whether', 'which',
+  'while', 'whole', 'whose', 'within', 'without', 'would', 'yourself',
+]);
 
-  // 1. Dual-metric multi-language catalog --compact budget advisory
-  const catMetrics = measureCatalogBudgetMetrics(input);
-  if (catMetrics.exceeds) {
-    advisories.push({
-      code: 'catalog_compact_budget_heavy',
-      severity: 'warning',
-      stage: 'tier_b',
-      path: 'catalog',
-      metrics: {
-        utf8_bytes: catMetrics.utf8_bytes,
-        weighted_units: catMetrics.weighted_units,
-        language_profile: catMetrics.language_profile,
-        byte_threshold: catMetrics.byte_threshold,
-        unit_threshold: catMetrics.unit_threshold,
-        judgment_count: catMetrics.judgment_count,
-      },
-      message: `Compact catalog load (${catMetrics.utf8_bytes} UTF-8 B, ${catMetrics.weighted_units} weighted units across ${catMetrics.judgment_count} judgments; ${catMetrics.language_profile} thresholds: ${catMetrics.byte_threshold} B / ${catMetrics.unit_threshold} units) is heavy. Tighten focus/when cues or move recurring context into shared_declarations.`,
+const WHEN_TRIGGER_ZH_BREAK_CHAR = new Set([
+  ...'的了着过地得和与或及并而但且即则若如在于对把被将向从为给让使由以之时中内上下前后等也都就才又再还很更最太只仅已各每某该此其这那哪谁吗呢吧啊呀哦',
+]);
+
+const WHEN_TRIGGER_ZH_STOPWORDS = new Set([
+  '的时候', '情况下', '场景下', '前提下', '条件下', '基础上', '范围内',
+  '时候', '情况', '场景', '条件', '方式', '方面', '程度', '问题',
+  '以及', '或者', '还是', '如果', '要是', '假如', '但是', '可是', '不过', '然而',
+  '并且', '而且', '同时', '此外', '另外', '因此', '所以', '虽然', '尽管', '无论', '不管',
+  '需要', '应该', '应当', '必须', '可以', '可能', '能够', '愿意', '准备', '开始',
+  '已经', '正在', '曾经', '仍然', '依然', '一直', '总是', '经常', '往往',
+  '一般', '通常', '主要', '具体', '相关', '涉及', '包括', '包含', '属于', '作为',
+  '进行', '开展', '实施', '执行', '处理', '操作', '使用', '采用', '出现', '发生',
+  '处于', '面对', '针对', '关于', '对于', '通过', '基于', '根据', '按照', '用于',
+  '其中', '其他', '其它', '一些', '某些', '任何', '所有', '全部', '各种', '不同', '相同',
+  '自己', '对方', '别人', '他人', '人们', '大家', '某个', '某种', '这样', '那样',
+]);
+
+const WHEN_QUOTED_TERM_RE = /“([^”\n]{2,16})”|「([^」\n]{2,16})」|『([^』\n]{2,16})』|《([^》\n]{2,16})》|（([^）\n]{2,16})）|\(([^()\n]{2,16})\)/gu;
+
+function computeWhenTruncation(rawScope, projectedWhen) {
+  const cleanScope = String(rawScope || '').replace(/\s+/gu, ' ').trim();
+  const cleanWhen = String(projectedWhen || '').replace(/\s+/gu, ' ').trim();
+  if (!cleanScope || !cleanWhen) return { truncated: false, truncated_tail: '' };
+  if (cleanScope === cleanWhen) return { truncated: false, truncated_tail: '' };
+  const hasEllipsis = /(?:…|\.\.\.)$/u.test(cleanWhen);
+  const stem = cleanWhen.replace(/(?:…|\.\.\.)$/u, '').trim();
+  if (!stem) return { truncated: false, truncated_tail: '' };
+  let matchEnd = 0;
+  if (cleanScope.startsWith(stem)) {
+    matchEnd = stem.length;
+  } else {
+    // Handle synthetic closing quotes/brackets appended by balanceTruncatedQuotes().
+    const scopeChars = [...cleanScope];
+    const stemChars = [...stem];
+    let i = 0;
+    while (i < scopeChars.length && i < stemChars.length && scopeChars[i] === stemChars[i]) i++;
+    matchEnd = scopeChars.slice(0, i).join('').length;
+  }
+  const tail = cleanScope.slice(matchEnd).trim();
+  const truncated = Boolean(tail) && (hasEllipsis || weightedFocusUnits(tail) > 0);
+  return {
+    truncated,
+    truncated_tail: truncated ? tail : '',
+  };
+}
+
+function extractDroppedTriggerTerms(truncatedTail, focus, projectedWhen, maxTerms = 6) {
+  const tail = String(truncatedTail || '').normalize('NFC').trim();
+  if (!tail) return [];
+  const visibleLower = `${String(focus || '')} ${String(projectedWhen || '')}`.normalize('NFC').toLowerCase();
+  const dropped = [];
+  const seenLower = new Set();
+
+  const addTerm = rawTerm => {
+    if (dropped.length >= maxTerms) return;
+    const term = String(rawTerm || '').trim();
+    if (!term) return;
+    const lower = term.toLowerCase();
+    if (seenLower.has(lower)) return;
+    if (visibleLower.includes(lower)) return;
+    seenLower.add(lower);
+    dropped.push(term);
+  };
+
+  // 1. Explicitly quoted / parenthetical terms inside truncated_tail (ZH & EN)
+  WHEN_QUOTED_TERM_RE.lastIndex = 0;
+  let qm;
+  while ((qm = WHEN_QUOTED_TERM_RE.exec(tail)) !== null && dropped.length < maxTerms) {
+    const inner = (qm[1] ?? qm[2] ?? qm[3] ?? qm[4] ?? qm[5] ?? qm[6] ?? '').trim();
+    if (!inner || WHEN_TRIGGER_ZH_STOPWORDS.has(inner)) continue;
+    const innerLower = inner.toLowerCase();
+    if (EN_STOPWORDS.has(innerLower) || WHEN_TRIGGER_EN_EXTRA_EXCLUDE.has(innerLower)) continue;
+    if (weightedFocusUnits(inner) >= 1) addTerm(inner);
+  }
+
+  // 2. High-signal EN/Latin words (>= 5 chars) and capitalized/hyphenated domain terms (>= 4 chars)
+  const latinMatches = tail.match(/[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*/g) || [];
+  for (const tok of latinMatches) {
+    if (dropped.length >= maxTerms) break;
+    const lower = tok.toLowerCase();
+    if (EN_STOPWORDS.has(lower) || WHEN_TRIGGER_EN_EXTRA_EXCLUDE.has(lower)) continue;
+    const isHyphenated = tok.includes('-') && tok.length >= 4;
+    const isCapitalizedProper = /^[A-Z]/.test(tok) && tok.length >= 4;
+    if (isHyphenated) {
+      const parts = lower.split('-').filter(Boolean);
+      if (parts.every(p => EN_STOPWORDS.has(p) || WHEN_TRIGGER_EN_EXTRA_EXCLUDE.has(p))) continue;
+      addTerm(tok);
+    } else if (isCapitalizedProper) {
+      addTerm(tok);
+    } else if (tok.length >= 5) {
+      addTerm(lower);
+    }
+  }
+
+  // 3. High-signal ZH/CJK 2-4 char content phrases via Intl.Segmenter('zh', { granularity: 'word' })
+  if (dropped.length < maxTerms && /[\p{Script=Han}]/u.test(tail)) {
+    const rawSegs = WORD_SEGMENTER_ZH
+      ? [...WORD_SEGMENTER_ZH.segment(tail)].map(s => s.segment)
+      : (tail.match(/[\p{Script=Han}]+|[^\p{Script=Han}]+/gu) || []);
+    const flushRun = run => {
+      if (run.length === 0 || dropped.length >= maxTerms) return;
+      let buf = '';
+      let bufTokens = [];
+      const emitBuf = () => {
+        if (!buf || dropped.length >= maxTerms) {
+          buf = '';
+          bufTokens = [];
+          return;
+        }
+        const len = [...buf].length;
+        if (len >= 2 && len <= 4 && !WHEN_TRIGGER_ZH_STOPWORDS.has(buf)) {
+          const allConstituentsVisible = bufTokens.length > 0
+            && bufTokens.every(t => [...t].length >= 2 && visibleLower.includes(t.toLowerCase()));
+          if (!allConstituentsVisible) addTerm(buf);
+        }
+        buf = '';
+        bufTokens = [];
+      };
+      for (const tok of run) {
+        if (dropped.length >= maxTerms) break;
+        const tokChars = [...tok];
+        if (tokChars.length > 4) {
+          emitBuf();
+          for (let i = 0; i + 2 <= tokChars.length && dropped.length < maxTerms; i += 4) {
+            const chunk = tokChars.slice(i, i + 4).join('');
+            if ([...chunk].length >= 2 && !WHEN_TRIGGER_ZH_STOPWORDS.has(chunk)) addTerm(chunk);
+          }
+          continue;
+        }
+        if (buf && ([...buf].length + tokChars.length > 4)) {
+          emitBuf();
+        }
+        buf += tok;
+        bufTokens.push(tok);
+      }
+      emitBuf();
+    };
+
+    let currentRun = [];
+    for (const seg of rawSegs) {
+      if (!/^[\p{Script=Han}]+$/u.test(seg)) {
+        flushRun(currentRun);
+        currentRun = [];
+        continue;
+      }
+      if (WHEN_TRIGGER_ZH_STOPWORDS.has(seg)) {
+        flushRun(currentRun);
+        currentRun = [];
+        continue;
+      }
+      const segChars = [...seg];
+      if (segChars.length === 1 && WHEN_TRIGGER_ZH_BREAK_CHAR.has(segChars[0])) {
+        flushRun(currentRun);
+        currentRun = [];
+        continue;
+      }
+      if (!WORD_SEGMENTER_ZH && segChars.length > 1) {
+        // Fallback when Intl.Segmenter is unavailable: split raw Han chunks around pure particles
+        const fallbackParticles = new Set([...'的了着过地得和与或及并而但且即则若如在于把被向由之时']);
+        let sub = '';
+        for (const ch of segChars) {
+          if (fallbackParticles.has(ch)) {
+            if (sub) {
+              if (!WHEN_TRIGGER_ZH_STOPWORDS.has(sub)) currentRun.push(sub);
+              sub = '';
+            }
+            flushRun(currentRun);
+            currentRun = [];
+          } else {
+            sub += ch;
+          }
+        }
+        if (sub && !WHEN_TRIGGER_ZH_STOPWORDS.has(sub)) currentRun.push(sub);
+        continue;
+      }
+      currentRun.push(seg);
+    }
+    flushRun(currentRun);
+  }
+
+  return dropped;
+}
+
+function extractWhenWeightedUnits(text) {
+  const raw = String(text || '').normalize('NFC').replace(/(?:…|\.\.\.)$/u, '').trim();
+  if (!raw) return { raw: '', units: [] };
+  const segs = GRAPHEME_SEGMENTER_EN
+    ? Array.from(GRAPHEME_SEGMENTER_EN.segment(raw), s => ({ segment: s.segment, index: s.index }))
+    : (() => {
+        const out = [];
+        let idx = 0;
+        for (const ch of raw) {
+          out.push({ segment: ch, index: idx });
+          idx += ch.length;
+        }
+        return out;
+      })();
+  const units = [];
+  let asciiStart = -1;
+  let asciiEnd = -1;
+  let asciiBuf = '';
+  const flushAscii = () => {
+    if (!asciiBuf) return;
+    units.push({ norm: asciiBuf.toLowerCase(), raw: asciiBuf, start: asciiStart, end: asciiEnd });
+    asciiBuf = '';
+    asciiStart = -1;
+    asciiEnd = -1;
+  };
+  for (let i = 0; i < segs.length; i++) {
+    const { segment: g, index } = segs[i];
+    const gEnd = index + g.length;
+    if (!/[^\p{White_Space}\p{Default_Ignorable_Code_Point}\p{Control}\p{Punctuation}\p{Symbol}]/u.test(g)) {
+      if (asciiBuf && (g === '.' || g === '_' || g === '-' || g === "'" || g === '’')) {
+        const next = segs[i + 1]?.segment;
+        if (next && /^[A-Za-z0-9]$/.test(next)) {
+          asciiBuf += g;
+          asciiEnd = gEnd;
+          continue;
+        }
+      }
+      flushAscii();
+      continue;
+    }
+    const stripped = g.replace(/[\p{Default_Ignorable_Code_Point}\p{Mark}]/gu, '');
+    if (/^[A-Za-z0-9]+$/.test(stripped)) {
+      if (!asciiBuf) asciiStart = index;
+      asciiBuf += g;
+      asciiEnd = gEnd;
+      continue;
+    }
+    if (/^[\p{Letter}\p{Number}]/u.test(stripped)) {
+      flushAscii();
+      units.push({ norm: stripped.toLowerCase(), raw: g, start: index, end: gEnd });
+      continue;
+    }
+    flushAscii();
+  }
+  flushAscii();
+  return { raw, units };
+}
+
+function evaluateWhenRoutingDiagnostics(items, options = {}) {
+  const allowRead = options.allowRead !== false;
+  const maxWhenUnits = (Number.isInteger(options?.maxWhenUnits) && options.maxWhenUnits > 0)
+    ? options.maxWhenUnits
+    : CATALOG_WHEN_MAX_UNITS_TIER_B;
+  const duplicatePrefixMinUnits = (Number.isInteger(options?.whenDuplicatePrefixMinUnits) && options.whenDuplicatePrefixMinUnits > 0)
+    ? options.whenDuplicatePrefixMinUnits
+    : WHEN_DUPLICATE_PREFIX_MIN_UNITS;
+  const warnTruncated = options?.whenTruncatedTriggerWarn !== undefined
+    ? Boolean(options.whenTruncatedTriggerWarn)
+    : WHEN_TRUNCATED_TRIGGER_WARN;
+
+  const diagnostics = [];
+
+  // 1. KDNA_CRAFT_WHEN_TRUNCATED_TRIGGER
+  if (warnTruncated) {
+    for (const item of items) {
+      if (!item.when || !item.rawScope) continue;
+      const trunc = item.trunc ?? computeWhenTruncation(item.rawScope, item.when);
+      if (!trunc.truncated || !trunc.truncated_tail) continue;
+      const dropped = Array.isArray(item.droppedTerms)
+        ? item.droppedTerms
+        : extractDroppedTriggerTerms(trunc.truncated_tail, item.focus, item.when);
+      if (dropped.length < 2) continue;
+      if (allowRead) {
+        diagnostics.push({
+          code: 'KDNA_CRAFT_WHEN_TRUNCATED_TRIGGER',
+          severity: 'warning',
+          stage: 'advisory',
+          judgment_id: item.judgmentId,
+          field: item.field,
+          when: item.when,
+          truncated_tail: trunc.truncated_tail,
+          dropped_terms: dropped,
+          message: `Catalog routing cue "${item.when}" for "${item.judgmentId}" drops high-signal trigger terms (${dropped.join(', ')}) past the ${maxWhenUnits}-unit ceiling.`,
+          hint: `Front-load trigger terms (${dropped.slice(0, 3).join(', ')}) within the first ${maxWhenUnits} weighted units of ${item.scopeFieldLabel || 'scope'}.`,
+        });
+      } else {
+        diagnostics.push({
+          code: 'KDNA_CRAFT_WHEN_TRUNCATED_TRIGGER',
+          severity: 'warning',
+          stage: 'advisory',
+          field: item.field,
+          dropped_term_count: dropped.length,
+          redacted: true,
+          message: `Catalog routing cue (when) truncates ${dropped.length} high-signal trigger term(s) past the ${maxWhenUnits}-unit ceiling; pass --allow-read to inspect.`,
+        });
+      }
+    }
+  }
+
+  // 2. KDNA_CRAFT_WHEN_DUPLICATE_PREFIX
+  const buckets = new Map();
+  for (const item of items) {
+    if (!item.when || !item.judgmentId) continue;
+    const parsed = extractWhenWeightedUnits(item.when);
+    if (parsed.units.length === 0) continue;
+    const whenUnits = weightedFocusUnits(item.when);
+    const exactNorm = parsed.units.map(u => u.norm).join('');
+    if (!exactNorm) continue;
+    const bucketKey = (parsed.units.length >= duplicatePrefixMinUnits && whenUnits <= maxWhenUnits)
+      ? `prefix:${parsed.units.slice(0, duplicatePrefixMinUnits).map(u => u.norm).join('\u0000')}`
+      : `exact:${exactNorm}`;
+    if (!buckets.has(bucketKey)) buckets.set(bucketKey, []);
+    buckets.get(bucketKey).push({
+      judgmentId: item.judgmentId,
+      when: item.when,
+      raw: parsed.raw,
+      units: parsed.units,
     });
   }
 
-  // 2. Cross-entry defensive disclaimer echo advisory (shared_declarations + positive judgment prose/boundaries;
-  //    STRICTLY EXCLUDES misuse guardrail slots so explicit anti-misuse warnings never self-trigger!)
+  for (const group of buckets.values()) {
+    const seenIds = new Set();
+    const distinct = [];
+    for (const member of group) {
+      if (seenIds.has(member.judgmentId)) continue;
+      seenIds.add(member.judgmentId);
+      distinct.push(member);
+    }
+    if (distinct.length < 2) continue;
+
+    // Compute longest common weighted-unit prefix across all colliding members
+    let lcpLen = distinct[0].units.length;
+    for (let i = 1; i < distinct.length; i++) {
+      const candidate = distinct[i].units;
+      let k = 0;
+      const limit = Math.min(lcpLen, candidate.length);
+      while (k < limit && distinct[0].units[k].norm === candidate[k].norm) k++;
+      lcpLen = k;
+    }
+    const sharedPrefix = lcpLen > 0
+      ? distinct[0].raw.slice(0, distinct[0].units[lcpLen - 1].end).trim()
+      : distinct[0].raw;
+    const judgmentIds = distinct.map(m => m.judgmentId);
+
+    if (allowRead) {
+      diagnostics.push({
+        code: 'KDNA_CRAFT_WHEN_DUPLICATE_PREFIX',
+        severity: 'warning',
+        stage: 'advisory',
+        judgment_ids: judgmentIds,
+        shared_prefix: sharedPrefix,
+        message: `${judgmentIds.length} judgments (${judgmentIds.join(', ')}) share the catalog routing prefix "${sharedPrefix}", reducing Step-1 disambiguation.`,
+        hint: 'Lead each judgment’s applies_when / scope with its distinguishing condition so Step-1 catalog routing cues remain mutually distinct.',
+      });
+    } else {
+      diagnostics.push({
+        code: 'KDNA_CRAFT_WHEN_DUPLICATE_PREFIX',
+        severity: 'warning',
+        stage: 'advisory',
+        collision_count: judgmentIds.length,
+        redacted: true,
+        message: `${judgmentIds.length} judgments share an identical or colliding catalog routing cue (when) prefix; pass --allow-read to inspect.`,
+      });
+    }
+  }
+
+  return diagnostics;
+}
+
+function detectDefensiveDisclaimerEchoes(input) {
+  const isDraft = isObj(input) && input.format === DRAFT_FORMAT;
   const slots = [];
   const pushSlot = (slotId, text) => {
     if (typeof text === 'string' && text.trim()) slots.push({ slotId, text: text.trim() });
@@ -1296,7 +1682,7 @@ function evaluateTierBAdvisories(input, options = {}) {
       pat.re.lastIndex = 0;
       const m = pat.re.exec(slot.text);
       if (m) {
-        if (!canonicalHits.has(pat.id)) canonicalHits.set(pat.id, { phrase: m[0], entries: new Set() });
+        if (!canonicalHits.has(pat.id)) canonicalHits.set(pat.id, { canonical_pattern: pat.id, is_canonical: true, phrase: m[0], entries: new Set() });
         canonicalHits.get(pat.id).entries.add(slot.slotId);
       }
     }
@@ -1306,34 +1692,574 @@ function evaluateTierBAdvisories(input, options = {}) {
       const norm = clause.toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '');
       const units = weightedFocusUnits(clause);
       if (units < 5 || norm.length < 6) continue;
-      if (!clauseHits.has(norm)) clauseHits.set(norm, { phrase: clause.slice(0, 80), entries: new Set() });
+      if (!clauseHits.has(norm)) clauseHits.set(norm, { canonical_pattern: clause.slice(0, 80), is_canonical: false, phrase: clause.slice(0, 80), entries: new Set() });
       clauseHits.get(norm).entries.add(slot.slotId);
     }
   }
 
   const reportedPhrases = new Set();
+  const reportedCanonical = [];
+  const echoes = [];
   for (const info of [...canonicalHits.values(), ...clauseHits.values()]) {
     if (info.entries.size < 3) continue;
     const normKey = info.phrase.toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '');
     if (reportedPhrases.has(normKey)) continue;
+    if (!info.is_canonical) {
+      const coveredByCanonical = reportedCanonical.some(c => (
+        normKey.includes(c.normKey)
+        && [...info.entries].every(e => c.entries.has(e))
+      ));
+      if (coveredByCanonical) continue;
+    }
     reportedPhrases.add(normKey);
+    if (info.is_canonical) reportedCanonical.push({ normKey, entries: info.entries });
     const entryList = [...info.entries].sort();
+    echoes.push({
+      canonical_pattern: info.canonical_pattern,
+      is_canonical: info.is_canonical,
+      phrase: info.phrase,
+      repeat_count: entryList.length,
+      judgment_ids: entryList,
+    });
+  }
+  return echoes;
+}
+
+function evaluateTierBAdvisories(input, options = {}) {
+  const allowRead = options.allowRead !== false;
+  const isDraft = isObj(input) && input.format === DRAFT_FORMAT;
+  const hasRoutingHints = isObj(options?.routingHints);
+  const routingHints = hasRoutingHints ? options.routingHints : null;
+  const maxWhenUnits = (Number.isInteger(options?.maxWhenUnits) && options.maxWhenUnits > 0)
+    ? options.maxWhenUnits
+    : CATALOG_WHEN_MAX_UNITS_TIER_B;
+  const advisories = [];
+
+  // 1. Dual-metric multi-language catalog --compact budget advisory
+  const catMetrics = measureCatalogBudgetMetrics(input, { routingHints, maxWhenUnits });
+  if (catMetrics.exceeds) {
+    advisories.push({
+      code: 'catalog_compact_budget_heavy',
+      severity: 'warning',
+      stage: 'tier_b',
+      path: 'catalog',
+      metrics: {
+        utf8_bytes: catMetrics.utf8_bytes,
+        weighted_units: catMetrics.weighted_units,
+        language_profile: catMetrics.language_profile,
+        byte_threshold: catMetrics.byte_threshold,
+        unit_threshold: catMetrics.unit_threshold,
+        judgment_count: catMetrics.judgment_count,
+      },
+      message: `Compact catalog load (${catMetrics.utf8_bytes} UTF-8 B, ${catMetrics.weighted_units} weighted units across ${catMetrics.judgment_count} judgments; ${catMetrics.language_profile} thresholds: ${catMetrics.byte_threshold} B / ${catMetrics.unit_threshold} units) is heavy. Tighten focus/when cues or move recurring context into shared_declarations.`,
+    });
+  }
+
+  // 2. Cross-entry defensive disclaimer echo advisory (shared_declarations + positive judgment prose/boundaries;
+  //    STRICTLY EXCLUDES misuse guardrail slots so explicit anti-misuse warnings never self-trigger!)
+  const echoes = detectDefensiveDisclaimerEchoes(input);
+  for (const echo of echoes) {
     advisories.push({
       code: 'defensive_disclaimer_echo',
       severity: 'warning',
       stage: 'tier_b',
       path: 'judgments',
-      repeat_count: entryList.length,
-      ...(allowRead ? { phrase: info.phrase, entries: entryList } : { redacted: true }),
+      repeat_count: echo.repeat_count,
+      ...(allowRead ? { phrase: echo.phrase, entries: echo.judgment_ids } : { redacted: true }),
       message: allowRead
-        ? `Defensive disclaimer phrase "${info.phrase}" repeats across ${entryList.length} entries (${entryList.slice(0, 5).join(', ')}); consolidate shared caveats once in asset-level boundaries or shared_declarations.`
-        : `A defensive disclaimer phrase repeats across ${entryList.length} entries; consolidate shared caveats once in asset-level boundaries or shared_declarations (pass --allow-read to inspect).`,
+        ? `Defensive disclaimer phrase "${echo.phrase}" repeats across ${echo.repeat_count} entries (${echo.judgment_ids.slice(0, 5).join(', ')}); consolidate shared caveats once in asset-level boundaries or shared_declarations.`
+        : `A defensive disclaimer phrase repeats across ${echo.repeat_count} entries; consolidate shared caveats once in asset-level boundaries or shared_declarations (pass --allow-read to inspect).`,
     });
   }
 
+  // 3. Deterministic Tier B routing health diagnostics (KDNA_CRAFT_WHEN_TRUNCATED_TRIGGER & KDNA_CRAFT_WHEN_DUPLICATE_PREFIX)
+  const source = resolveIrOrPayload(input);
+  const judgments = isDraft
+    ? (Array.isArray(input.judgments) ? input.judgments.filter(isObj) : [])
+    : extractJudgmentsFromIrOrPayload(source);
+  const routingItems = judgments.map((j, idx) => {
+    const jid = typeof j.id === 'string' ? j.id : `judgments[${idx}]`;
+    const focus = typeof j.focus === 'string' ? j.focus.trim() : '';
+    const rawScope = isDraft ? j.applies_when : j.scope?.statement;
+    let when = '';
+    if (hasRoutingHints) {
+      const hintEntry = jid && Object.prototype.hasOwnProperty.call(routingHints, jid) ? routingHints[jid] : null;
+      when = isObj(hintEntry) && typeof hintEntry.when === 'string' ? hintEntry.when : '';
+    } else {
+      when = clipWhenCueForTierB(rawScope, maxWhenUnits, focus);
+    }
+    return {
+      judgmentId: jid,
+      field: isDraft ? `judgments[${idx}].applies_when` : `/payload/judgments/${idx}/scope/statement`,
+      scopeFieldLabel: isDraft ? 'applies_when' : 'scope.statement',
+      focus,
+      rawScope: typeof rawScope === 'string' ? rawScope : '',
+      when,
+    };
+  });
+  advisories.push(...evaluateWhenRoutingDiagnostics(routingItems, {
+    allowRead,
+    maxWhenUnits,
+    whenDuplicatePrefixMinUnits: options?.whenDuplicatePrefixMinUnits,
+    whenTruncatedTriggerWarn: options?.whenTruncatedTriggerWarn,
+  }));
+
   return {
     catalog_metrics: catMetrics,
+    defensive_disclaimer_echoes: echoes.map(echo => (
+      allowRead
+        ? {
+            canonical_pattern: echo.canonical_pattern,
+            repeat_count: echo.repeat_count,
+            judgment_ids: echo.judgment_ids,
+          }
+        : {
+            canonical_pattern: echo.is_canonical ? echo.canonical_pattern : 'custom_clause',
+            repeat_count: echo.repeat_count,
+            redacted: true,
+          }
+    )),
     advisories,
+  };
+}
+
+// ---- Offline Catalog Preview (`kdna lint --catalog-preview`) ------------------------
+
+function decodeSemanticValueLocal(node, depth = 0) {
+  if (depth > 32 || node === null || node === undefined) return null;
+  if (typeof node !== 'object') return node;
+  if (Array.isArray(node)) return node.map(item => decodeSemanticValueLocal(item, depth + 1));
+  if (node.kind === 'text' || node.kind === 'number' || node.kind === 'boolean') return node.value;
+  if (node.kind === 'null') return null;
+  if (node.kind === 'list' && Array.isArray(node.items)) return node.items.map(item => decodeSemanticValueLocal(item, depth + 1));
+  if (node.kind === 'record' && Array.isArray(node.fields)) {
+    const out = {};
+    for (const field of node.fields) {
+      if (field && typeof field.name === 'string') out[field.name] = decodeSemanticValueLocal(field.value, depth + 1);
+    }
+    return out;
+  }
+  return node;
+}
+
+function extractReadingSectionsLocal(extensions) {
+  if (!Array.isArray(extensions)) return null;
+  const ext = extensions.find(e => isObj(e) && (
+    e.definition === 'kdna.reading-sections/1'
+    || e.id === 'extension:reading-sections'
+    || e.id === 'kdna.reading-sections/1'
+  ));
+  if (!ext) return null;
+  const decoded = decodeSemanticValueLocal(ext.value);
+  const raw = Array.isArray(decoded?.sections) ? decoded.sections : (Array.isArray(decoded) ? decoded : null);
+  if (!raw) return null;
+  const sections = [];
+  for (const item of raw) {
+    if (!isObj(item) || !isText(item.title)) continue;
+    const rawIds = Array.isArray(item.judgment_ids)
+      ? item.judgment_ids
+      : (Array.isArray(item.judgments) ? item.judgments : null);
+    if (!rawIds) continue;
+    const judgment_ids = rawIds.filter(isText);
+    const entry = { title: item.title, judgment_ids };
+    if (isText(item.id)) entry.id = item.id;
+    if (isText(item.number)) entry.number = item.number;
+    if (isText(item.range)) entry.range = item.range;
+    sections.push(entry);
+  }
+  return sections.length ? sections : null;
+}
+
+function normalizeSectionsList(sections) {
+  if (!Array.isArray(sections) || sections.length === 0) return null;
+  const out = [];
+  sections.forEach((sec, idx) => {
+    if (!isObj(sec)) return;
+    const rawIds = Array.isArray(sec.judgment_ids)
+      ? sec.judgment_ids
+      : (Array.isArray(sec.judgments) ? sec.judgments : []);
+    const judgment_ids = rawIds.filter(isText);
+    if (judgment_ids.length === 0) return;
+    out.push({
+      id: isText(sec.id) ? sec.id : `section:${idx + 1}`,
+      number: isText(sec.number) ? sec.number : String(idx + 1),
+      ...(isText(sec.title) ? { title: sec.title } : {}),
+      ...(isText(sec.range) ? { range: sec.range } : {}),
+      judgment_ids,
+    });
+  });
+  return out.length ? out : null;
+}
+
+function extractCatalogRoutingHintsFallback({ ir, sections, catalog, maxWhenUnits = CATALOG_WHEN_MAX_UNITS_TIER_B } = {}) {
+  const nodes = Array.isArray(ir?.nodes) ? ir.nodes : [];
+  const catalogRows = Array.isArray(catalog) ? catalog : (Array.isArray(ir?.catalog) ? ir.catalog : []);
+  const declNode = nodes.find(n => n?.role === 'asset_declaration') ?? null;
+  const declVal = declNode?.role === 'asset_declaration' ? declNode.value : declNode;
+  const relList = Array.isArray(ir?.relationships)
+    ? ir.relationships
+    : nodes.filter(n => n?.role === 'relationship').map(n => n.value);
+  const sectionList = Array.isArray(sections) ? sections : (extractReadingSectionsLocal(declVal?.extensions) ?? []);
+
+  const judgmentById = new Map();
+  for (const node of nodes) {
+    if (node?.role === 'judgment' && isObj(node.value) && isText(node.value.id)) {
+      judgmentById.set(node.value.id, node.value);
+    }
+  }
+  const sectionById = new Map();
+  for (let i = 0; i < sectionList.length; i++) {
+    const sec = sectionList[i];
+    const label = isText(sec?.number) ? sec.number : (isText(sec?.id) ? sec.id : String(i + 1));
+    const jids = Array.isArray(sec?.judgment_ids) ? sec.judgment_ids : (Array.isArray(sec?.judgments) ? sec.judgments : []);
+    for (const jid of jids) {
+      if (isText(jid) && !sectionById.has(jid)) sectionById.set(jid, label);
+    }
+  }
+
+  const conflictIds = new Set();
+  const qualifyIds = new Set();
+  for (const rel of relList) {
+    if (!isObj(rel)) continue;
+    const term = typeof rel.kind === 'string' ? rel.kind : rel.kind?.term;
+    const participants = Array.isArray(rel.participants) ? rel.participants : [];
+    if (term === 'conflict') {
+      for (const p of participants) if (isText(p?.judgment_ref)) conflictIds.add(p.judgment_ref);
+    } else if (term === 'qualify') {
+      for (const p of participants) {
+        const roleTerm = typeof p?.role === 'string' ? p.role : p?.role?.term;
+        if (roleTerm === 'qualified' && isText(p?.judgment_ref)) qualifyIds.add(p.judgment_ref);
+      }
+    }
+  }
+
+  const hints = {};
+  const ids = catalogRows.length
+    ? catalogRows.map(c => c?.judgment_id).filter(isText)
+    : [...judgmentById.keys()];
+  for (const jid of ids) {
+    const j = judgmentById.get(jid);
+    const entry = {};
+    const when = clipWhenCueForTierB(j?.scope?.statement, maxWhenUnits, j?.focus ?? null);
+    if (when) entry.when = when;
+    if (sectionById.has(jid)) entry.section = sectionById.get(jid);
+    if (conflictIds.has(jid)) entry.has_conflict = true;
+    if (qualifyIds.has(jid)) entry.has_qualify = true;
+    if (j?.boundaries?.state === 'provided' && Array.isArray(j.boundaries.value) && j.boundaries.value.length > 0) entry.has_boundary = true;
+    if (j?.exceptions?.state === 'provided' && Array.isArray(j.exceptions.value) && j.exceptions.value.length > 0) entry.has_exception = true;
+    if (Object.keys(entry).length > 0) hints[jid] = entry;
+  }
+  return hints;
+}
+
+function buildFallbackIrFromRawDraft(draft) {
+  const rawJudgments = Array.isArray(draft.judgments) ? draft.judgments.filter(isObj) : [];
+  const normSections = normalizeSectionsList(draft.sections);
+  const byId = new Map();
+  for (const j of rawJudgments) {
+    if (isText(j.id)) byId.set(j.id, j);
+  }
+  let orderedRaw = rawJudgments;
+  if (normSections) {
+    const seen = new Set();
+    const reordered = [];
+    for (const sec of normSections) {
+      for (const jid of sec.judgment_ids) {
+        const match = byId.get(jid);
+        if (match && !seen.has(jid)) {
+          seen.add(jid);
+          reordered.push(match);
+        }
+      }
+    }
+    for (const j of rawJudgments) {
+      if (!isText(j.id) || !seen.has(j.id)) reordered.push(j);
+    }
+    orderedRaw = reordered;
+  }
+  const hasDraftBoundaries = b => {
+    if (typeof b === 'string') return b.trim().length > 0;
+    if (Array.isArray(b)) return b.some(item => isText(typeof item === 'string' ? item : item?.statement));
+    if (isObj(b)) {
+      if (b.state === 'provided') return Array.isArray(b.value) && b.value.length > 0;
+      return isText(b.statement);
+    }
+    return false;
+  };
+  const hasDraftExceptions = e => {
+    if (Array.isArray(e)) return e.length > 0;
+    if (isObj(e) && e.state === 'provided') return Array.isArray(e.value) && e.value.length > 0;
+    return false;
+  };
+  const judgmentValues = orderedRaw.map(j => ({
+    id: j.id,
+    focus: j.focus,
+    scope: { statement: typeof j.applies_when === 'string' ? j.applies_when : (typeof j.scope === 'string' ? j.scope : j.scope?.statement) },
+    boundaries: hasDraftBoundaries(j.boundaries) ? { state: 'provided', value: [{}] } : { state: 'none', value: null },
+    exceptions: hasDraftExceptions(j.exceptions) ? { state: 'provided', value: [{}] } : { state: 'none', value: null },
+    ...(j.lifecycle ? { lifecycle: j.lifecycle } : {}),
+  }));
+  const relationships = (Array.isArray(draft.relationships) ? draft.relationships : []).filter(isObj).map((rel, idx) => {
+    if (Array.isArray(rel.participants)) return rel;
+    const kind = typeof rel.kind === 'string' ? rel.kind : rel.kind?.term;
+    const rolePair = kind === 'qualify'
+      ? ['qualifier', 'qualified']
+      : kind === 'support'
+        ? ['supporter', 'claim']
+        : kind === 'conflict'
+          ? ['claim', 'claim']
+          : ['peer', 'peer'];
+    const participants = [];
+    if (isText(rel.from)) participants.push({ role: { term: rolePair[0] }, judgment_ref: rel.from });
+    if (isText(rel.to)) participants.push({ role: { term: rolePair[1] }, judgment_ref: rel.to });
+    return {
+      id: isText(rel.id) ? rel.id : `rel:${idx + 1}:${kind ?? 'rel'}`,
+      kind: { term: kind },
+      participants,
+    };
+  });
+  const catalogRows = judgmentValues.map(j => ({
+    judgment_id: j.id,
+    focus: j.focus,
+    ...(j.lifecycle ? { lifecycle: j.lifecycle } : {}),
+  }));
+  const irLike = {
+    nodes: [
+      { role: 'asset_declaration', value: { extensions: [], languages: isText(draft.asset?.language) ? [draft.asset.language] : [] } },
+      ...judgmentValues.map(j => ({ role: 'judgment', value: j })),
+    ],
+    relationships,
+    catalog: catalogRows,
+  };
+  return { irLike, sectionsList: normSections, catalogRows, orderedJudgments: judgmentValues };
+}
+
+function buildCatalogPreview(input, options = {}) {
+  const rawInput = (isObj(input) && input.status === 'source_opened' && isObj(input.edits))
+    ? input.edits
+    : input;
+  const maxWhenUnits = (Number.isInteger(options?.maxWhenUnits) && options.maxWhenUnits > 0)
+    ? options.maxWhenUnits
+    : CATALOG_WHEN_MAX_UNITS_TIER_B;
+  const isDraft = isObj(rawInput) && rawInput.format === DRAFT_FORMAT;
+
+  let irLike;
+  let sectionsList = null;
+  let catalogRows = [];
+  let orderedJudgments = [];
+  let budgetInput = rawInput;
+  const draftIndexById = new Map();
+  if (isDraft && Array.isArray(rawInput.judgments)) {
+    rawInput.judgments.forEach((j, idx) => {
+      if (isObj(j) && isText(j.id) && !draftIndexById.has(j.id)) draftIndexById.set(j.id, idx);
+    });
+  }
+
+  if (isObj(options?.ir) && Array.isArray(options.ir.nodes)) {
+    irLike = options.ir;
+    const declNode = irLike.nodes.find(n => n?.role === 'asset_declaration') ?? null;
+    sectionsList = Array.isArray(options.sections)
+      ? normalizeSectionsList(options.sections)
+      : extractReadingSectionsLocal(declNode?.value?.extensions);
+    const jNodes = irLike.nodes.filter(n => n?.role === 'judgment' && isObj(n.value)).map(n => n.value);
+    const jById = new Map(jNodes.filter(j => isText(j.id)).map(j => [j.id, j]));
+    catalogRows = Array.isArray(options.catalog)
+      ? options.catalog
+      : (Array.isArray(irLike.catalog) && irLike.catalog.length > 0
+          ? irLike.catalog
+          : jNodes.map(j => ({ judgment_id: j.id, focus: j.focus, ...(j.lifecycle ? { lifecycle: j.lifecycle } : {}) })));
+    const mapped = catalogRows.map(c => jById.get(c?.judgment_id)).filter(Boolean);
+    orderedJudgments = mapped.length > 0 ? mapped : jNodes;
+    if (!isObj(rawInput?.payload) && !isDraft) {
+      budgetInput = {
+        manifest: { languages: Array.isArray(declNode?.value?.languages) ? declNode.value.languages : [] },
+        payload: { judgments: orderedJudgments },
+      };
+    }
+  } else if (isDraft) {
+    let compiled = null;
+    try { compiled = compileDraft(rawInput); } catch { compiled = null; }
+    if (compiled && isObj(compiled.payload)) {
+      const payload = compiled.payload;
+      orderedJudgments = Array.isArray(payload.judgments) ? payload.judgments.filter(isObj) : [];
+      const extensions = Array.isArray(payload.extensions) ? payload.extensions : [];
+      const relationships = Array.isArray(payload.relationships) ? payload.relationships : [];
+      catalogRows = Array.isArray(options.catalog)
+        ? options.catalog
+        : orderedJudgments.map(j => ({ judgment_id: j.id, focus: j.focus, ...(j.lifecycle ? { lifecycle: j.lifecycle } : {}) }));
+      irLike = {
+        nodes: [
+          { role: 'asset_declaration', value: { extensions, languages: Array.isArray(compiled.manifest?.languages) ? compiled.manifest.languages : [] } },
+          ...orderedJudgments.map(j => ({ role: 'judgment', value: j })),
+        ],
+        relationships,
+        catalog: catalogRows,
+      };
+      sectionsList = Array.isArray(options.sections)
+        ? normalizeSectionsList(options.sections)
+        : extractReadingSectionsLocal(extensions);
+      budgetInput = compiled;
+    } else {
+      const built = buildFallbackIrFromRawDraft(rawInput);
+      irLike = built.irLike;
+      sectionsList = Array.isArray(options.sections) ? normalizeSectionsList(options.sections) : built.sectionsList;
+      catalogRows = Array.isArray(options.catalog) ? options.catalog : built.catalogRows;
+      orderedJudgments = built.orderedJudgments;
+      budgetInput = rawInput;
+    }
+  } else if (isObj(rawInput) && Array.isArray(rawInput.nodes)) {
+    irLike = rawInput;
+    const declNode = irLike.nodes.find(n => n?.role === 'asset_declaration') ?? null;
+    sectionsList = Array.isArray(options.sections)
+      ? normalizeSectionsList(options.sections)
+      : extractReadingSectionsLocal(declNode?.value?.extensions);
+    const jNodes = irLike.nodes.filter(n => n?.role === 'judgment' && isObj(n.value)).map(n => n.value);
+    const jById = new Map(jNodes.filter(j => isText(j.id)).map(j => [j.id, j]));
+    catalogRows = Array.isArray(options.catalog)
+      ? options.catalog
+      : (Array.isArray(irLike.catalog) && irLike.catalog.length > 0
+          ? irLike.catalog
+          : jNodes.map(j => ({ judgment_id: j.id, focus: j.focus, ...(j.lifecycle ? { lifecycle: j.lifecycle } : {}) })));
+    const mapped = catalogRows.map(c => jById.get(c?.judgment_id)).filter(Boolean);
+    orderedJudgments = mapped.length > 0 ? mapped : jNodes;
+    budgetInput = rawInput;
+  } else {
+    const payload = isObj(rawInput?.payload) ? rawInput.payload : (isObj(rawInput) ? rawInput : {});
+    orderedJudgments = Array.isArray(payload.judgments) ? payload.judgments.filter(isObj) : [];
+    const extensions = Array.isArray(payload.extensions) ? payload.extensions : [];
+    const relationships = Array.isArray(payload.relationships) ? payload.relationships : [];
+    catalogRows = Array.isArray(options.catalog)
+      ? options.catalog
+      : orderedJudgments.map(j => ({ judgment_id: j.id, focus: j.focus, ...(j.lifecycle ? { lifecycle: j.lifecycle } : {}) }));
+    irLike = {
+      nodes: [
+        { role: 'asset_declaration', value: { extensions, languages: Array.isArray(rawInput?.manifest?.languages) ? rawInput.manifest.languages : [] } },
+        ...orderedJudgments.map(j => ({ role: 'judgment', value: j })),
+      ],
+      relationships,
+      catalog: catalogRows,
+    };
+    sectionsList = Array.isArray(options.sections)
+      ? normalizeSectionsList(options.sections)
+      : extractReadingSectionsLocal(extensions);
+    budgetInput = rawInput;
+  }
+
+  let routingHints;
+  let cueEngine;
+  if (typeof options?.extractCatalogRoutingHints === 'function') {
+    const hintArgs = {
+      ir: irLike,
+      catalog: catalogRows,
+      maxWhenUnits,
+      ...(Array.isArray(sectionsList) && sectionsList.length > 0 ? { sections: sectionsList } : {}),
+    };
+    routingHints = options.extractCatalogRoutingHints(hintArgs) || {};
+    cueEngine = isText(options?.cueEngine) ? options.cueEngine.trim() : 'kdna-read';
+  } else {
+    routingHints = extractCatalogRoutingHintsFallback({
+      ir: irLike,
+      sections: sectionsList,
+      catalog: catalogRows,
+      maxWhenUnits,
+    });
+    cueEngine = 'cli_fallback';
+  }
+
+  let conflictCount = 0;
+  let qualifyCount = 0;
+  let boundaryCount = 0;
+  let exceptionCount = 0;
+  const entries = [];
+  const diagItems = [];
+
+  orderedJudgments.forEach((j, idx) => {
+    const jid = typeof j.id === 'string' ? j.id : '';
+    const focus = typeof j.focus === 'string' ? j.focus.trim() : '';
+    const rawScope = typeof j.scope?.statement === 'string'
+      ? j.scope.statement
+      : (typeof j.applies_when === 'string' ? j.applies_when : '');
+    const hint = jid && Object.prototype.hasOwnProperty.call(routingHints, jid) && isObj(routingHints[jid])
+      ? routingHints[jid]
+      : null;
+    const when = typeof hint?.when === 'string' && hint.when.trim() ? hint.when : '';
+    const section = typeof hint?.section === 'string' && hint.section.trim() ? hint.section : '';
+    const focusUnits = weightedFocusUnits(focus);
+    const whenUnits = when ? weightedFocusUnits(when) : 0;
+    const trunc = computeWhenTruncation(rawScope, when);
+    const droppedTerms = trunc.truncated ? extractDroppedTriggerTerms(trunc.truncated_tail, focus, when) : [];
+    const flags = {
+      has_conflict: Boolean(hint?.has_conflict),
+      has_qualify: Boolean(hint?.has_qualify),
+      has_boundary: Boolean(hint?.has_boundary),
+      has_exception: Boolean(hint?.has_exception),
+    };
+    if (flags.has_conflict) conflictCount++;
+    if (flags.has_qualify) qualifyCount++;
+    if (flags.has_boundary) boundaryCount++;
+    if (flags.has_exception) exceptionCount++;
+
+    entries.push({
+      judgment_id: jid,
+      ...(section ? { section } : {}),
+      focus,
+      focus_units: focusUnits,
+      ...(when ? { when } : {}),
+      when_units: whenUnits,
+      truncated: Boolean(trunc.truncated),
+      ...(trunc.truncated && trunc.truncated_tail ? { truncated_tail: trunc.truncated_tail } : {}),
+      ...(trunc.truncated && droppedTerms.length > 0 ? { dropped_terms: droppedTerms } : {}),
+      flags,
+    });
+
+    const draftIdx = isDraft && draftIndexById.has(jid) ? draftIndexById.get(jid) : idx;
+    diagItems.push({
+      judgmentId: jid || `judgments[${draftIdx}]`,
+      field: isDraft ? `judgments[${draftIdx}].applies_when` : `/payload/judgments/${idx}/scope/statement`,
+      scopeFieldLabel: isDraft ? 'applies_when' : 'scope.statement',
+      focus,
+      rawScope,
+      when,
+      trunc,
+      droppedTerms,
+    });
+  });
+
+  const budget = measureCatalogBudgetMetrics(budgetInput, { routingHints, maxWhenUnits });
+  const defensiveDisclaimerEchoes = detectDefensiveDisclaimerEchoes(rawInput).map(echo => ({
+    canonical_pattern: echo.canonical_pattern,
+    repeat_count: echo.repeat_count,
+    judgment_ids: echo.judgment_ids,
+  }));
+  const routingAdvisories = evaluateWhenRoutingDiagnostics(diagItems, {
+    allowRead: options?.allowRead !== false,
+    maxWhenUnits,
+    whenDuplicatePrefixMinUnits: options?.whenDuplicatePrefixMinUnits,
+    whenTruncatedTriggerWarn: options?.whenTruncatedTriggerWarn,
+  });
+
+  // Security invariant: offline preview is never attested and must never emit
+  // request_id, snapshot_id, or handle_id.
+  return {
+    preview: true,
+    attested: false,
+    cue_engine: cueEngine,
+    when_max_weighted_units: maxWhenUnits,
+    routing_summary: {
+      cue_source: 'scope',
+      all_have_boundary: Boolean(entries.length > 0 && boundaryCount === entries.length),
+      counts: {
+        judgments: entries.length,
+        conflict: conflictCount,
+        qualify: qualifyCount,
+        boundary: boundaryCount,
+        exception: exceptionCount,
+      },
+    },
+    budget,
+    defensive_disclaimer_echoes: defensiveDisclaimerEchoes,
+    entries,
+    routing_advisories: routingAdvisories,
   };
 }
 
@@ -2732,9 +3658,18 @@ function runTraceCheck(input, options = {}) {
 
 // ---- Deterministic CRAFT_CHECKED Engine (9 rules, zero LLM, zero node:*) ----------
 
-const WORD_SEGMENTER_ZH = typeof Intl === 'object' && typeof Intl.Segmenter === 'function'
-  ? new Intl.Segmenter('zh', { granularity: 'word' })
-  : null;
+const IMPLEMENTED_CRAFT_RULE_IDS = Object.freeze([
+  'single_question_only',
+  'no_imperative_question',
+  'focus_length_ceiling',
+  'no_strawman_binary',
+  'no_repeated_substring_or_typo',
+  'qa_polarity_consistency',
+  'register_purity',
+  'no_near_duplicate_focus',
+  'highest_question_form',
+]);
+const IMPLEMENTED_CRAFT_RULE_ID_SET = new Set(IMPLEMENTED_CRAFT_RULE_IDS);
 
 const EN_QUESTION_START_RE = /^(?:what|why|how|which|who|whom|whose|where|when|is|are|was|were|do|does|did|can|could|will|would|shall|should|may|might|must|have|has|had|don't|doesn't|didn't|isn't|aren't|wasn't|weren't|won't|wouldn't|can't|cannot|couldn't|shouldn't|haven't|hasn't|hadn't)\b/i;
 const EN_CLAUSE_QUESTION_RE = /(?:,|;|—|–|:)\s*(?:what|why|how|which|who|whom|whose|where|when|is|are|was|were|do|does|did|can|could|will|would|shall|should|may|might|must|have|has|had|don't|doesn't|didn't|isn't|aren't|won't|can't|shouldn't|wouldn't|couldn't)\b/i;
@@ -2771,6 +3706,9 @@ const SOFT_DOMAIN_RE = /(?:沟通|情感|关系|写作|审美|哲学|摄影|设�
 const TECH_DOMAIN_RE = /(?:软件|代码|工程|架构|数据库|运维|部署|发布门禁|安全审计|网络安全|协议|标准|系统设计|产品设计|研发|接口|容器|\b(?:api|cli|sdk|saas|devops|sre|code review|deployment|release gate|database|kubernetes|security|engineering|software|protocol|infrastructure|architecture|agent|compiler|runtime|container|audit|compliance)\b)/i;
 
 function craftFinding(ruleId, severity, field, reason, message, hint, options = {}) {
+  if (!IMPLEMENTED_CRAFT_RULE_ID_SET.has(ruleId)) {
+    throw new Error(`Undeclared CRAFT_CHECKED ruleId: ${String(ruleId)}`);
+  }
   const allowRead = options.allowRead !== false;
   const item = {
     code: `KDNA_CRAFT_${ruleId.toUpperCase()}`,
@@ -3310,6 +4248,7 @@ function evaluateCraftChecks(input, options = {}) {
 
 module.exports = {
   QUALITY_CONTRACT,
+  IMPLEMENTED_CRAFT_RULE_IDS,
   evaluateCraftChecks,
   canonicalJson,
   normalizedRelations,
@@ -3319,6 +4258,7 @@ module.exports = {
   analyzeClosureCascades,
   measureCatalogBudgetMetrics,
   evaluateTierBAdvisories,
+  buildCatalogPreview,
   verifyVerbatimQuotes,
   checkDerivationLicense,
   scanStalenessSpans,

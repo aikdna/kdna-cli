@@ -1023,6 +1023,60 @@ const ERROR_CODES = Object.freeze({
     summary: 'Asset-level `highest_question` is written as a declarative statement or does not end with a trailing question mark (`?` or `？`).',
     next: 'Rewrite `highest_question` as a genuine question (single or compound) ending with `?` or `？`.',
   },
+  KDNA_CRAFT_WHEN_TRUNCATED_TRIGGER: {
+    category: 'craft',
+    exit_code: 0,
+    summary: 'A judgment applies_when / scope routing cue was truncated at the catalog `when` budget, dropping high-signal trigger terms not repeated in `focus` or `when`.',
+    next: 'Front-load high-signal trigger nouns in `applies_when` / `scope` so they survive within the 12-unit catalog routing cue.',
+  },
+  KDNA_CRAFT_WHEN_DUPLICATE_PREFIX: {
+    category: 'craft',
+    exit_code: 0,
+    summary: 'Two or more judgments share an identical or colliding catalog routing cue (`when`) prefix, making Step-1 catalog selection ambiguous.',
+    next: 'Differentiate the opening trigger words of each judgment’s `applies_when` / `scope` so their projected `when` cues diverge early.',
+  },
+  KDNA_REVIEW_DIFF_JUDGMENT_COUNT_SHRUNK: {
+    category: 'review',
+    exit_code: 0,
+    summary: 'The candidate asset has fewer judgments than the baseline asset in `kdna review --diff-against`.',
+    next: 'Confirm every removed judgment was intentionally retired before human Stage B approval.',
+  },
+  KDNA_REVIEW_DIFF_CONFLICT_BRAKE_DROPPED: {
+    category: 'review',
+    exit_code: 0,
+    summary: 'One or more `conflict` brake relationships present in the baseline asset were removed or downgraded in the candidate.',
+    next: 'Restore genuine competing-priority conflict brakes or document an explicit human Stage B rationale before approving.',
+  },
+  KDNA_REVIEW_DIFF_BOUNDARY_DROPPED: {
+    category: 'review',
+    exit_code: 0,
+    summary: 'A retained judgment lost its substantive boundaries or had its boundary text shrunk by more than 40% relative to the baseline.',
+    next: 'Inspect the judgment diff in `kdna review --diff-against` and restore concrete stop-conditions before Stage B approval.',
+  },
+  KDNA_REVIEW_DIFF_BODY_SHRUNK: {
+    category: 'review',
+    exit_code: 0,
+    summary: 'A retained judgment’s combined statement, reasons, and boundaries shrank by more than 40% (from >= 40 baseline meaningful characters).',
+    next: 'Verify no load-bearing reasoning or constraints were silently dropped during revision before Stage B approval.',
+  },
+  KDNA_REVIEW_DIFF_CATALOG_BUDGET_REGRESSED: {
+    category: 'review',
+    exit_code: 0,
+    summary: 'The candidate’s compact catalog budget regressed from within threshold (`exceeds: false`) to over threshold (`exceeds: true`).',
+    next: 'Tighten verbose focus/when cues or move shared caveats to `shared_declarations`, then verify with `kdna lint --catalog-preview`.',
+  },
+  KDNA_REVIEW_DIFF_ASSET_UID_MISMATCH: {
+    category: 'review',
+    exit_code: 0,
+    summary: 'Baseline and candidate carry different `asset_uid` values, indicating the diff may compare two distinct works.',
+    next: 'Verify you passed the intended baseline asset and preserved `asset.asset_uid` across revisions.',
+  },
+  KDNA_PATCH_REGRESSION_GUARD: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: '`kdna draft-patch` blocked a patch under the anti-shrinkage and brake-preservation guard (G1-G5: judgment count shrink, dropped/downgraded conflict brake, emptied/stubbed boundary, judgment body shrink, or asset prose shrink); no files were modified.',
+    next: 'Restore dropped judgments, conflict brakes, boundaries, or prose, or explicitly unlock with `--allow-shrink`, `--allow-drop-brake`, `--max-shrink-pct <0..100>`, or per-operation `allow_shrink: true`.',
+  },
   KDNA_SYSTEM_SUPPORT_CYCLE: {
     category: 'system',
     exit_code: 0,
@@ -1359,6 +1413,7 @@ const CONFLICT_REASON_NEXT_STEPS = Object.freeze({
   cannot_combine_lock_and_layer: 'Pass either `--lock <kdna.lock>` or `--layer <role>:<path.kdna>`, not both.',
   cannot_combine_in_place_and_output: 'Pass either `--in-place` or `--output <next.json>`, not both.',
   cannot_combine_global_and_dir: 'Pass either `--global` or `--dir <repo>`, not both.',
+  conflicting_review_modes: 'Pass either `--stage-a` OR `--diff-against <baseline>`, not both.',
 });
 
 const CODE_NEXT_STEPS = Object.freeze(
@@ -1604,6 +1659,27 @@ function codeOf(result) {
     ?? result?.admission_rejection?.code ?? result?.admission_rejection?.diagnostic?.code ?? result?.transport_failure?.code;
 }
 
+function formatPatchGuardViolation(v) {
+  if (!isObject(v)) return String(v ?? '');
+  const guard = v.guard ?? '?';
+  const reason = v.reason ?? 'violation';
+  const target = v.judgment_id ?? v.relationship ?? 'asset';
+  const details = [];
+  if (typeof v.before_count === 'number' && typeof v.after_count === 'number') {
+    details.push(`${v.before_count} -> ${v.after_count}`);
+  } else if (typeof v.before_active === 'number' && typeof v.after_active === 'number') {
+    details.push(`active ${v.before_active} -> ${v.after_active}`);
+  } else if (typeof v.before_substantive_boundaries === 'number' && typeof v.after_substantive_boundaries === 'number') {
+    details.push(`boundaries ${v.before_substantive_boundaries} -> ${v.after_substantive_boundaries}`);
+  } else if (typeof v.before_chars === 'number' && typeof v.after_chars === 'number') {
+    const pct = typeof v.shrink_pct === 'number' ? ` (-${v.shrink_pct}%` + (typeof v.threshold_pct === 'number' ? `, limit ${v.threshold_pct}%` : '') + ')' : '';
+    details.push(`${v.before_chars} -> ${v.after_chars} chars${pct}`);
+  }
+  const detailPart = details.length ? `: ${details.join(', ')}` : '';
+  const unlockPart = typeof v.unlock_flag === 'string' && v.unlock_flag ? ` — unlock with ${v.unlock_flag}` : '';
+  return `! [${guard}] ${reason} (${target}${detailPart})${unlockPart}`;
+}
+
 function renderRejection(command, result, options = {}) {
   const code = codeOf(result);
   const wrapOpts = options?.noWrap ? { noWrap: true } : {};
@@ -1624,6 +1700,11 @@ function renderRejection(command, result, options = {}) {
     if (parts.length) out.push(wrap('Detail: ' + parts.join(', '), '  ', WIDTH, wrapOpts));
     if (typeof d.hint === 'string' && d.hint.trim() && d.hint.trim() !== step) {
       out.push(wrap('Hint: ' + d.hint, '  ', WIDTH, wrapOpts));
+    }
+  }
+  if (Array.isArray(result?.violations) && result.violations.length) {
+    for (const v of result.violations) {
+      out.push(wrap(formatPatchGuardViolation(v), '  ', WIDTH, wrapOpts));
     }
   }
   if (Array.isArray(result?.diagnostics) && result.diagnostics.length) {
@@ -3578,6 +3659,266 @@ function renderReviewMarkdown(review) {
   return out.join('\n') + '\n';
 }
 
+function formatStageASignals(topic) {
+  const tags = [];
+  if (topic?.has_boundary === false) tags.push('!no-boundary');
+  else if (topic?.has_boundary === true) tags.push('boundary');
+  if (topic?.has_conflict === true) tags.push('conflict');
+  if (topic?.has_qualify === true) tags.push('qualify');
+  if (topic?.has_exception === true) tags.push('exception');
+  if (Array.isArray(topic?.craft_issue_codes) && topic.craft_issue_codes.length > 0) {
+    tags.push(`craft:${topic.craft_issue_codes.join(',')}`);
+  }
+  return tags.length ? tags.join(', ') : '-';
+}
+
+// Stage A bare-topic Markdown renderer (`kdna.review.stage-a/1`).
+// Physical bare-topic invariant: renders ONLY metadata, bare questions (`focus`),
+// routing cues (`when`), and objective structural signals; NEVER renders persuasive body prose.
+function renderReviewStageAMarkdown(report) {
+  if (!isObject(report) || report.format !== 'kdna.review.stage-a/1') {
+    return fallback('review (stage-a): unexpected result', report);
+  }
+  const a = isObject(report.asset) ? report.asset : {};
+  const s = isObject(report.stage_a_summary) ? report.stage_a_summary : {};
+  const topics = Array.isArray(report.topics) ? report.topics : [];
+  const out = [];
+  out.push(`# Stage A Review — ${a.title ?? a.asset_id ?? 'KDNA Asset'}`);
+  out.push('');
+  out.push(`- **Asset ID**: \`${a.asset_id ?? '?'}\``);
+  out.push(`- **Version**: \`${a.asset_version ?? '?'}\``);
+  out.push(`- **Source**: \`${report.source_kind ?? 'unknown'}\``);
+  if (Array.isArray(a.languages) && a.languages.length > 0) {
+    out.push(`- **Languages**: ${a.languages.join(', ')}`);
+  }
+  if (a.highest_question) {
+    out.push(`- **Highest Question**: ${a.highest_question}`);
+  }
+  out.push('');
+  out.push(
+    `**Objective Summary**: ${pluralJudgments(s.judgment_count ?? topics.length)}`
+    + ` · sections=${s.sections_count ?? 0}`
+    + ` · without_boundary=${s.without_boundary_count ?? 0}`
+    + ` · conflict_edges=${s.conflict_edge_count ?? 0}`
+    + ` · craft_errors=${s.craft_error_count ?? 0}`
+    + ` · craft_warnings=${s.craft_warning_count ?? 0}`
+    + ` · when_truncated=${s.when_truncated_count ?? 0}`,
+  );
+  if (Array.isArray(s.isolated_judgment_ids) && s.isolated_judgment_ids.length > 0) {
+    out.push(`- **Isolated judgments**: ${s.isolated_judgment_ids.map(id => `\`${id}\``).join(', ')}`);
+  }
+
+  const renderTable = (rows) => {
+    out.push('');
+    out.push('| # | Judgment ID | Question (focus) | Routing Cue (when) | Signals | Human Decision |');
+    out.push('| --- | --- | --- | --- | --- | --- |');
+    for (const t of rows) {
+      const idx = t?.index ?? '';
+      const jid = escapeTableCell(t?.judgment_id ?? '?');
+      const focus = escapeTableCell(t?.focus ?? '') || '-';
+      const when = escapeTableCell(t?.when ?? '') || '-';
+      const signals = escapeTableCell(formatStageASignals(t));
+      out.push(`| ${idx} | \`${jid}\` | ${focus} | ${when} | ${signals} | [ ] Adopt / [ ] Revise / [ ] Reject |`);
+    }
+  };
+
+  const hasAnySection = topics.some(t => typeof t?.section === 'string' && t.section.trim() !== '');
+  if (hasAnySection) {
+    const groups = new Map();
+    const unsectioned = [];
+    for (const t of topics) {
+      const sec = typeof t?.section === 'string' && t.section.trim() ? t.section.trim() : null;
+      if (sec) {
+        if (!groups.has(sec)) groups.set(sec, []);
+        groups.get(sec).push(t);
+      } else {
+        unsectioned.push(t);
+      }
+    }
+    for (const [secTitle, rows] of groups.entries()) {
+      out.push('', `## ${secTitle}`);
+      renderTable(rows);
+    }
+    if (unsectioned.length > 0) {
+      out.push('', '## Unsectioned');
+      renderTable(unsectioned);
+    }
+  } else {
+    renderTable(topics);
+  }
+
+  out.push('');
+  out.push('> Stage A locks scope & questions only. Proceed to Stage B full review / diff before issuing HUMAN_APPROVED.');
+  return out.join('\n') + '\n';
+}
+
+function formatDiffFieldValue(val) {
+  if (val === null || val === undefined) return '(none)';
+  if (typeof val === 'string') return val.trim() ? val.replace(/\r?\n/g, ' \\n ') : '(empty)';
+  if (Array.isArray(val)) {
+    if (val.length === 0) return '(empty)';
+    return val.map(item => (typeof item === 'string' ? item : JSON.stringify(item))).join(' ; ');
+  }
+  return JSON.stringify(val);
+}
+
+function formatSignedDelta(delta) {
+  if (typeof delta !== 'number' || !Number.isFinite(delta)) return '0';
+  return delta > 0 ? `+${delta}` : String(delta);
+}
+
+function formatReviewDiffRegression(r) {
+  if (!isObject(r)) return String(r ?? '');
+  const code = r.code ?? 'REGRESSION';
+  if (code === 'KDNA_REVIEW_DIFF_JUDGMENT_COUNT_SHRUNK') {
+    const ids = Array.isArray(r.removed_judgment_ids) && r.removed_judgment_ids.length
+      ? ` (removed: ${r.removed_judgment_ids.map(id => `\`${id}\``).join(', ')})`
+      : '';
+    return `**\`${code}\`**: judgment count ${r.before_count ?? '?'} -> ${r.after_count ?? '?'} (${formatSignedDelta(r.delta)})${ids}`;
+  }
+  if (code === 'KDNA_REVIEW_DIFF_CONFLICT_BRAKE_DROPPED') {
+    const pair = `\`${r.from ?? '?'}\` <-> \`${r.to ?? '?'}\``;
+    const reason = r.reason === 'downgraded' ? `downgraded to \`${r.after_kind ?? '?'}\`` : 'removed';
+    return `**\`${code}\`**: conflict brake ${pair}${r.relationship_id ? ` (\`${r.relationship_id}\`)` : ''} ${reason}`;
+  }
+  if (code === 'KDNA_REVIEW_DIFF_BOUNDARY_DROPPED') {
+    return `**\`${code}\`**: \`${r.judgment_id ?? '?'}\` (${r.reason ?? 'dropped'}, ${r.before_chars ?? '?'} -> ${r.after_chars ?? '?'} chars, -${r.shrink_pct ?? '?'}%)`;
+  }
+  if (code === 'KDNA_REVIEW_DIFF_BODY_SHRUNK') {
+    return `**\`${code}\`**: \`${r.judgment_id ?? '?'}\` body ${r.before_chars ?? '?'} -> ${r.after_chars ?? '?'} chars (-${r.shrink_pct ?? '?'}%)`;
+  }
+  if (code === 'KDNA_REVIEW_DIFF_CATALOG_BUDGET_REGRESSED') {
+    return `**\`${code}\`**: catalog budget exceeded (${r.before_utf8_bytes ?? '?'} -> ${r.after_utf8_bytes ?? '?'} B / limit ${r.byte_threshold ?? '?'} B, ${r.before_weighted_units ?? '?'} -> ${r.after_weighted_units ?? '?'} / ${r.unit_threshold ?? '?'} units)`;
+  }
+  if (code === 'KDNA_REVIEW_DIFF_ASSET_UID_MISMATCH') {
+    return `**\`${code}\`**: baseline \`${r.baseline_asset_uid ?? '?'}\` vs candidate \`${r.candidate_asset_uid ?? '?'}\``;
+  }
+  return `**\`${code}\`**: ${JSON.stringify(r)}`;
+}
+
+// 1-page Markdown change-review sheet renderer (`kdna.review.diff/1`).
+function renderReviewDiffMarkdown(report) {
+  if (!isObject(report) || report.format !== 'kdna.review.diff/1') {
+    return fallback('review (diff): unexpected result', report);
+  }
+  const b = isObject(report.baseline) ? report.baseline : {};
+  const c = isObject(report.candidate) ? report.candidate : {};
+  const md = isObject(report.metrics_delta) ? report.metrics_delta : {};
+  const regs = Array.isArray(report.regressions) ? report.regressions : [];
+  const ch = isObject(report.changes) ? report.changes : {};
+
+  const out = [];
+  out.push(`# Change Review Sheet — ${c.asset_id ?? b.asset_id ?? 'KDNA Asset'}`);
+  out.push('');
+  const sideDesc = side => {
+    const bits = [
+      `\`${side.asset_id ?? '?'}\` @ \`${side.asset_version ?? '?'}\``,
+      side.source_kind ? `(${side.source_kind}${side.file ? `, \`${side.file}\`` : ''})` : (side.file ? `(\`${side.file}\`)` : null),
+      side.digest_A ? `Digest A \`${shortDigest(side.digest_A)}\`` : null,
+      pluralJudgments(side.judgment_count ?? 0),
+    ].filter(Boolean);
+    return bits.join(' · ');
+  };
+  out.push(`- **Baseline**: ${sideDesc(b)}`);
+  out.push(`- **Candidate**: ${sideDesc(c)}`);
+  out.push(`- **Asset UID Match**: ${report.asset_uid_match === true ? 'yes' : 'NO (mismatch)'}`);
+
+  const metricRows = [
+    ['judgment_count', 'Judgments'],
+    ['conflict_edges', 'Conflict edges'],
+    ['qualify_edges', 'Qualify edges'],
+    ['support_edges', 'Support edges'],
+    ['boundaries_total', 'Boundaries total'],
+    ['exceptions_total', 'Exceptions total'],
+    ['catalog_utf8_bytes', 'Catalog UTF-8 bytes'],
+    ['catalog_weighted_units', 'Catalog weighted units'],
+    ['max_closure_fanout', 'Max closure fanout'],
+  ];
+  out.push('', '## Metrics Delta', '');
+  out.push('| Metric | Before | After | Delta |');
+  out.push('| --- | ---: | ---: | ---: |');
+  for (const [key, label] of metricRows) {
+    const m = isObject(md[key]) ? md[key] : { before: '-', after: '-', delta: 0 };
+    out.push(`| ${label} | ${m.before} | ${m.after} | ${formatSignedDelta(m.delta)} |`);
+  }
+
+  if (regs.length > 0) {
+    out.push('', `## Objective Regressions (${regs.length})`, '');
+    for (const r of regs) {
+      out.push(`- ⚠ ${formatReviewDiffRegression(r)}`);
+    }
+  }
+
+  const manifestChanges = Array.isArray(ch.manifest) ? ch.manifest : [];
+  if (manifestChanges.length > 0) {
+    out.push('', `## Manifest Changes (${manifestChanges.length})`, '');
+    for (const item of manifestChanges) {
+      out.push(`- **\`${item.field}\`**: ${formatDiffFieldValue(item.before)} → ${formatDiffFieldValue(item.after)}`);
+    }
+  }
+
+  const added = Array.isArray(ch.judgments_added) ? ch.judgments_added : [];
+  const removed = Array.isArray(ch.judgments_removed) ? ch.judgments_removed : [];
+  const changed = Array.isArray(ch.judgments_changed) ? ch.judgments_changed : [];
+  const unchangedCount = Number.isInteger(ch.judgments_unchanged_count) ? ch.judgments_unchanged_count : 0;
+
+  out.push('', `## Judgment Changes (+${added.length} / -${removed.length} / ~${changed.length})`);
+  if (added.length > 0) {
+    out.push('', '### Added Judgments');
+    for (const j of added) {
+      out.push(`- + \`${j.judgment_id ?? '?'}\`${j.focus ? ` — ${j.focus}` : ''} (${j.chars ?? 0} chars)`);
+    }
+  }
+  if (removed.length > 0) {
+    out.push('', '### Removed Judgments');
+    for (const j of removed) {
+      out.push(`- - \`${j.judgment_id ?? '?'}\`${j.focus ? ` — ${j.focus}` : ''} (was ${j.before_chars ?? 0} chars)`);
+    }
+  }
+  if (changed.length > 0) {
+    out.push('', '### Changed Judgments');
+    for (const j of changed) {
+      const fieldsList = Array.isArray(j.changed_fields) ? j.changed_fields.join(', ') : '';
+      out.push('', `#### ~ \`${j.judgment_id ?? '?'}\` (${j.before_chars ?? 0} -> ${j.after_chars ?? 0} chars${fieldsList ? `; changed: ${fieldsList}` : ''})`);
+      for (const fd of (Array.isArray(j.field_diffs) ? j.field_diffs : [])) {
+        out.push(`- **${fd.field}**:`);
+        out.push(`  - before: ${formatDiffFieldValue(fd.before)}`);
+        out.push(`  - after: ${formatDiffFieldValue(fd.after)}`);
+      }
+      out.push('- **Human Decision**: [ ] Approve / [ ] Revise / [ ] Reject');
+    }
+  }
+  out.push('', `${unchangedCount} unchanged judgments omitted`);
+
+  const relAdded = Array.isArray(ch.relationships_added) ? ch.relationships_added : [];
+  const relRemoved = Array.isArray(ch.relationships_removed) ? ch.relationships_removed : [];
+  const relChanged = Array.isArray(ch.relationships_changed) ? ch.relationships_changed : [];
+  if (relAdded.length > 0 || relRemoved.length > 0 || relChanged.length > 0) {
+    out.push('', `## Relationship Changes (+${relAdded.length} / -${relRemoved.length} / ~${relChanged.length})`, '');
+    for (const r of relAdded) {
+      out.push(`- + [${r.kind ?? 'rel'}] \`${r.from ?? '?'}\` -> \`${r.to ?? '?'}\`${r.statement ? ` — ${r.statement}` : ''}`);
+    }
+    for (const r of relRemoved) {
+      out.push(`- - [${r.kind ?? 'rel'}] \`${r.from ?? '?'}\` -> \`${r.to ?? '?'}\`${r.statement ? ` — ${r.statement}` : ''}`);
+    }
+    for (const r of relChanged) {
+      out.push(`- ~ [${r.kind ?? 'rel'}] \`${r.from ?? '?'}\` -> \`${r.to ?? '?'}\`:`);
+      for (const fd of (Array.isArray(r.field_diffs) ? r.field_diffs : [])) {
+        out.push(`  - ${fd.field} before: ${formatDiffFieldValue(fd.before)}`);
+        out.push(`  - ${fd.field} after: ${formatDiffFieldValue(fd.after)}`);
+      }
+    }
+  }
+
+  out.push('');
+  out.push('> Objective change summary only (`stage_b_evaluated: false`, `action_authorized: false`). Explicit human Stage B approval is required before release.');
+  return out.join('\n') + '\n';
+}
+
+function fmtThousands(n) {
+  return typeof n === 'number' && Number.isFinite(n) ? n.toLocaleString('en-US') : String(n ?? '?');
+}
+
 function renderLint(report, options = {}) {
   if (!isObject(report) || report.format !== 'kdna.lint/1') return renderRejection('lint', report, options).trimEnd();
   const wrapOpts = { noWrap: options?.noWrap === true };
@@ -3609,7 +3950,8 @@ function renderLint(report, options = {}) {
   const advList = Array.isArray(report.craft_advisories) ? report.craft_advisories : [];
   lines.push(`  Tier B · Craft Advisories (${advList.length}):${advList.length === 0 ? ' clean' : ''}`);
   for (const a of advList) {
-    lines.push(wrap(`- [${a.code}] ${a.path}: ${a.message ?? 'craft advisory'}`, '    ', WIDTH, wrapOpts));
+    const loc = a.path ?? a.field ?? (Array.isArray(a.judgment_ids) ? a.judgment_ids.join(', ') : null);
+    lines.push(wrap(`- [${a.code}]${loc ? ` ${loc}` : ''}: ${a.message ?? 'craft advisory'}`, '    ', WIDTH, wrapOpts));
   }
   if (isObject(report.closure)) {
     const c = report.closure;
@@ -3656,6 +3998,42 @@ function renderLint(report, options = {}) {
       lines.push(wrap(`- [${sig.code}] ${sig.field}${spanInfo}${sig.matched_token ? ` -> "${sig.matched_token}"` : ''}`, '    ', WIDTH, wrapOpts));
     }
   }
+  if (isObject(report.catalog_preview)) {
+    const cp = report.catalog_preview;
+    const entries = Array.isArray(cp.entries) ? cp.entries : [];
+    const rs = isObject(cp.routing_summary) ? cp.routing_summary : null;
+    lines.push(`  Catalog Preview (offline, unattested) — engine=${cp.cue_engine ?? 'unknown'}, when_max=${cp.when_max_weighted_units ?? 12} units`);
+    if (isObject(cp.budget)) {
+      const b = cp.budget;
+      lines.push(`    Budget: ${fmtThousands(b.utf8_bytes)} / ${fmtThousands(b.byte_threshold)} B · ${fmtThousands(b.weighted_units)} / ${fmtThousands(b.unit_threshold)} units (${b.language_profile ?? '?'}${b.exceeds ? ', EXCEEDS' : ''})`);
+    }
+    for (const entry of entries) {
+      const flags = isObject(entry?.flags) ? entry.flags : {};
+      const flagTags = [];
+      if (flags.has_conflict) flagTags.push('[conflict]');
+      if (flags.has_qualify) flagTags.push('[qualify]');
+      if (flags.has_exception) flagTags.push('[exception]');
+      if (flags.has_boundary && rs?.all_have_boundary !== true) flagTags.push('[boundary]');
+      const secPart = entry?.section ? ` [${entry.section}]` : '';
+      const whenPart = entry?.when ? ` | [when: ${entry.when}]` : '';
+      const flagPart = flagTags.length ? ` ${flagTags.join(' ')}` : '';
+      lines.push(wrap(`- ${entry?.judgment_id ?? '?'}${secPart} | ${entry?.focus ?? ''}${whenPart}${flagPart}`, '    ', WIDTH, wrapOpts));
+      if (entry?.truncated === true) {
+        if (Array.isArray(entry.dropped_terms) && entry.dropped_terms.length > 0) {
+          lines.push(wrap(`⚠ dropped: ${entry.dropped_terms.join(', ')}${entry.truncated_tail ? ` (tail: "${entry.truncated_tail}")` : ''}`, '      ', WIDTH, wrapOpts));
+        } else if (entry.truncated_tail) {
+          lines.push(wrap(`⚠ dropped: ${entry.truncated_tail}`, '      ', WIDTH, wrapOpts));
+        }
+      }
+    }
+    if (Array.isArray(cp.defensive_disclaimer_echoes) && cp.defensive_disclaimer_echoes.length > 0) {
+      lines.push(`    Defensive disclaimer echoes (${cp.defensive_disclaimer_echoes.length}):`);
+      for (const echo of cp.defensive_disclaimer_echoes) {
+        const ids = Array.isArray(echo.judgment_ids) ? echo.judgment_ids.join(', ') : '';
+        lines.push(wrap(`- ${echo.canonical_pattern ?? '?'} (${echo.repeat_count ?? 0}x${ids ? `: ${ids}` : ''})`, '      ', WIDTH, wrapOpts));
+      }
+    }
+  }
   return lines.join('\n');
 }
 
@@ -3674,7 +4052,31 @@ function renderExportDraft(result, options = {}) {
 }
 
 function renderDraftPatch(result, options = {}) {
-  if (!isObject(result) || result.status !== 'saved') return renderRejection('draft-patch', result, options).trimEnd();
+  const wrapOpts = { noWrap: options?.noWrap === true };
+  if (isObject(result) && result.code === 'KDNA_PATCH_REGRESSION_GUARD') {
+    const lines = [
+      'draft-patch: BLOCKED KDNA_PATCH_REGRESSION_GUARD (no files written)',
+    ];
+    if (typeof result.message === 'string' && result.message) {
+      lines.push(wrap(result.message, '  ', WIDTH, wrapOpts));
+    }
+    for (const v of (Array.isArray(result.violations) ? result.violations : [])) {
+      lines.push(wrap(formatPatchGuardViolation(v), '  ', WIDTH, wrapOpts));
+    }
+    if (isObject(result.shrink_audit)) {
+      const sa = result.shrink_audit;
+      lines.push(
+        `  Shrink audit: judgments ${sa.judgment_count?.before ?? '?'}->${sa.judgment_count?.after ?? '?'}`
+        + `, conflicts ${sa.conflict_edges?.before ?? '?'}->${sa.conflict_edges?.after ?? '?'}`
+        + `, body chars ${sa.total_body_chars?.before ?? '?'}->${sa.total_body_chars?.after ?? '?'} (shrink ${sa.total_body_chars?.shrink_pct ?? 0}%, limit ${sa.max_shrink_pct ?? 40}%)`,
+      );
+    }
+    lines.push(wrap('Next: ' + nextStep('KDNA_PATCH_REGRESSION_GUARD', 'draft-patch'), '', WIDTH, wrapOpts));
+    return lines.join('\n');
+  }
+  if (!isObject(result) || (result.status !== 'saved' && result.status !== 'dry_run')) {
+    return renderRejection('draft-patch', result, options).trimEnd();
+  }
   const changed = Array.isArray(result.changed_judgment_ids) ? result.changed_judgment_ids : [];
   const downstream = Array.isArray(result.affected_by_change?.direct_downstream) ? result.affected_by_change.direct_downstream : [];
   const propTag = result.applied_proposal_id ? `, proposal=${result.applied_proposal_id}` : '';
@@ -3682,15 +4084,49 @@ function renderDraftPatch(result, options = {}) {
   const linTag = result.auto_lineage_added
     ? `, auto_lineage=${result.auto_lineage_added.source_asset_id}@${result.auto_lineage_added.source_version}`
     : '';
-  const lines = [
-    `Patched kdna.draft/1 (${pluralJudgments(result.judgment_count ?? 0)}, changed=${changed.length}, downstream_affected=${downstream.length}${propTag}${inPlaceTag}${linTag}) -> ${result.output?.file ?? '?'}`,
-  ];
+  const lines = result.status === 'dry_run'
+    ? [
+        `Dry-run kdna.draft/1 patch (written=false, ${pluralJudgments(result.judgment_count ?? 0)}, changed=${changed.length}, downstream_affected=${downstream.length}${propTag}${linTag})`,
+      ]
+    : [
+        `Patched kdna.draft/1 (${pluralJudgments(result.judgment_count ?? 0)}, changed=${changed.length}, downstream_affected=${downstream.length}${propTag}${inPlaceTag}${linTag}) -> ${result.output?.file ?? '?'}`,
+      ];
+  if (result.status === 'dry_run' && changed.length > 0) {
+    lines.push(wrap(`  Changed judgments: ${changed.join(', ')}`, '  ', WIDTH, wrapOpts));
+  }
+  if (result.status === 'dry_run' && Array.isArray(result.field_changes) && result.field_changes.length > 0) {
+    lines.push(`  Field changes (${result.field_changes.length}):`);
+    for (const fc of result.field_changes.slice(0, 20)) {
+      const scope = fc.judgment_id ?? fc.target ?? 'draft';
+      const countPart = typeof fc.count === 'number' ? ` (${fc.count})` : '';
+      lines.push(wrap(`- [${fc.action ?? 'edit'}] ${scope}.${fc.field ?? '?'}${countPart}`, '    ', WIDTH, wrapOpts));
+    }
+    if (result.field_changes.length > 20) {
+      lines.push(`    (+${result.field_changes.length - 20} more field change(s))`);
+    }
+  }
+  if (isObject(result.shrink_audit) && (result.status === 'dry_run' || isObject(result.regression_overrides))) {
+    const sa = result.shrink_audit;
+    lines.push(
+      `  Shrink audit: judgments ${sa.judgment_count?.before ?? '?'}->${sa.judgment_count?.after ?? '?'}`
+      + `, conflicts ${sa.conflict_edges?.before ?? '?'}->${sa.conflict_edges?.after ?? '?'}`
+      + `, body chars ${sa.total_body_chars?.before ?? '?'}->${sa.total_body_chars?.after ?? '?'} (shrink ${sa.total_body_chars?.shrink_pct ?? 0}%, limit ${sa.max_shrink_pct ?? 40}%)`,
+    );
+  }
+  if (isObject(result.regression_overrides)) {
+    const ro = result.regression_overrides;
+    const waivedCount = Array.isArray(ro.waived_violations) ? ro.waived_violations.length : 0;
+    lines.push(`  Regression overrides: allow_shrink=${Boolean(ro.allow_shrink)}, allow_drop_brake=${Boolean(ro.allow_drop_brake)}, waived=${waivedCount}`);
+  }
   for (const d of downstream) {
     lines.push(`  - downstream ${d.judgment_id} via ${(d.via ?? []).map(v => v.kind).join(', ')}`);
   }
   if (isObject(result.revision_guidance)) {
     const rg = result.revision_guidance;
-    lines.push(wrap(`  Revision guidance [${rg.code ?? 'KDNA_REVISION_LINEAGE_MISSING'}]: ${rg.lineage_hint ?? ''}`, '  ', WIDTH, { noWrap: options?.noWrap === true }));
+    lines.push(wrap(`  Revision guidance [${rg.code ?? 'KDNA_REVISION_LINEAGE_MISSING'}]: ${rg.lineage_hint ?? ''}`, '  ', WIDTH, wrapOpts));
+  }
+  if (result.status === 'dry_run') {
+    lines.push('  No files were written (--dry-run).');
   }
   return lines.join('\n');
 }
@@ -3934,6 +4370,8 @@ function renderResolve(result, options = {}) {
 function renderProtectHuman(result, options) { return safe(r => renderProtect(r, options), result, 'protect'); }
 function renderUnprotectHuman(result, options) { return safe(r => renderUnprotect(r, options), result, 'unprotect'); }
 function renderReviewHuman(review) { return safe(renderReviewMarkdown, review, 'review'); }
+function renderReviewStageAHuman(report) { return safe(renderReviewStageAMarkdown, report, 'review-stage-a'); }
+function renderReviewDiffHuman(report) { return safe(renderReviewDiffMarkdown, report, 'review-diff'); }
 function renderLintHuman(report, options) { return safe(r => renderLint(r, options), report, 'lint'); }
 function renderExportDraftHuman(result, options) { return safe(r => renderExportDraft(r, options), result, 'export-draft'); }
 function renderDraftPatchHuman(result, options) { return safe(r => renderDraftPatch(r, options), result, 'draft-patch'); }
@@ -3982,4 +4420,8 @@ module.exports = {
   buildReviewDocument,
   renderReviewMarkdown,
   renderReviewHuman,
+  renderReviewStageAMarkdown,
+  renderReviewStageAHuman,
+  renderReviewDiffMarkdown,
+  renderReviewDiffHuman,
 };
