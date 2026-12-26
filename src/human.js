@@ -961,13 +961,13 @@ const ERROR_CODES = Object.freeze({
     category: 'authoring',
     exit_code: 1,
     summary: 'The installed `@aikdna/kdna-core` writer does not support the requested `--compression` profile.',
-    next: 'Use `--compression none` (default `0.6.0` STORED) or upgrade `@aikdna/kdna-core` to a release supporting RFC-0024 compression.',
+    next: 'Pass `--uncompressed` (or `--compression none`) for STORED `0.6.0` output, or upgrade `@aikdna/kdna-core` to a release supporting RFC-0024 compression.',
   },
   KDNA_COMPRESSION_PROTECTED_CONTAINER: {
     category: 'authoring',
     exit_code: 1,
     summary: 'RFC-0024 compression was requested for a password-protected or `access: licensed` container, which the shipped Reader unlock paths cannot read when ZIP entries use method 8.',
-    next: 'Use `--compression none` (default) for protected containers, or pass `--allow-compressed-protected` only when every consumer supports compressed protected containers.',
+    next: 'Omit `--compression` (protected containers default to `none`) or pass `--uncompressed` / `--compression none`; pass `--allow-compressed-protected` only when every consumer supports compressed protected containers.',
   },
   KDNA_CRAFT_SINGLE_QUESTION_ONLY: {
     category: 'craft',
@@ -1329,6 +1329,24 @@ const ERROR_CODES = Object.freeze({
     summary: '`kdna extract-trace` failed while crystallizing traces into a draft.',
     next: 'Inspect the reported input diagnostics and supply valid pure-text trace records.',
   },
+  KDNA_DIFF_REGRESSION_DETECTED: {
+    category: 'diff',
+    exit_code: 1,
+    summary: '`kdna diff --audit-regression --fail-on-regression` detected one or more objective structural or safety regressions between baseline and candidate.',
+    next: 'Inspect the reported `regressions[]` (judgment shrinkage, dropped conflict brakes, regressed boundaries, catalog budget bloat, closure fan-out worsening, or asset UID mismatch) before human release review.',
+  },
+  KDNA_TRIAGE_DECISIONS_INVALID: {
+    category: 'authoring',
+    exit_code: 2,
+    summary: 'The `--decisions <triage.json>` file supplied to `kdna triage-apply` failed fail-closed schema or reference validation (unknown/duplicate judgment_id, invalid decision, or malformed structure).',
+    next: 'Provide `{ format?: "kdna.triage-decisions/1", reviewer?, decisions: [{ judgment_id, decision: "adopt"|"revise"|"reject", ... }] }` targeting existing draft judgment IDs with zero duplicates.',
+  },
+  KDNA_TRIAGE_EMPTY_DRAFT: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'Applying the human triage decisions would reject every judgment and leave an empty draft (0 judgments).',
+    next: 'Adopt or revise at least one judgment so the resulting draft contains at least one judgment.',
+  },
   KDNA_TRIAGE_ACTION_INVALID: {
     category: 'authoring',
     exit_code: 1,
@@ -1414,6 +1432,11 @@ const CONFLICT_REASON_NEXT_STEPS = Object.freeze({
   cannot_combine_in_place_and_output: 'Pass either `--in-place` or `--output <next.json>`, not both.',
   cannot_combine_global_and_dir: 'Pass either `--global` or `--dir <repo>`, not both.',
   conflicting_review_modes: 'Pass either `--stage-a` OR `--diff-against <baseline>`, not both.',
+  uncompressed_conflicts_with_compression: 'Pass either `--uncompressed` (equivalent to `--compression none`) or `--compression <mode>`, not both.',
+  audit_regression_conflicts_with_structural_parity: 'Pass either `--audit-regression` or `--structural-parity`, not both.',
+  audit_regression_conflicts_with_compact: 'Pass either `--audit-regression` or `--compact`, not both.',
+  audit_regression_conflicts_with_git_external_diff: 'Pass either `--audit-regression` or `--git-external-diff`, not both.',
+  cannot_combine_init_target_and_output: 'Pass either a positional `<dir-or-file>` or `--output <path>` with `kdna init --with-suite`, not both.',
 });
 
 const CODE_NEXT_STEPS = Object.freeze(
@@ -4367,6 +4390,110 @@ function renderResolve(result, options = {}) {
   return lines.join('\n');
 }
 
+function renderDiffRegressionAudit(report, options = {}) {
+  if (!isObject(report) || report.format !== 'kdna.diff.regression-audit/1') {
+    return renderRejection('diff', report, options).trimEnd();
+  }
+  const wrapOpts = { noWrap: options?.noWrap === true };
+  const s = isObject(report.summary) ? report.summary : {};
+  const b = isObject(report.baseline) ? report.baseline : {};
+  const c = isObject(report.candidate) ? report.candidate : {};
+  const regs = Array.isArray(report.regressions) ? report.regressions : [];
+  const sev = isObject(s.severity_counts) ? s.severity_counts : {};
+  const tag = report.status === 'failed'
+    ? 'FAILED'
+    : (regs.length > 0 ? 'REGRESSIONS_DETECTED' : 'CLEAN');
+  const lines = [
+    `KDNA Diff Regression Audit [${tag}] — ${regs.length} regression(s) (high=${sev.high ?? 0}, medium=${sev.medium ?? 0}, low=${sev.low ?? 0})`,
+    `  Baseline:  ${b.asset_id ?? '?'}@${b.asset_version ?? '?'} (${b.source_kind ?? '?'}${b.file ? `, ${b.file}` : ''})`,
+    `  Candidate: ${c.asset_id ?? '?'}@${c.asset_version ?? '?'} (${c.source_kind ?? '?'}${c.file ? `, ${c.file}` : ''})`,
+    `  Asset UID match: ${report.asset_uid_match === true ? 'yes' : 'NO (mismatch)'}`,
+    `  Judgments:       ${s.baseline_judgments ?? '?'} -> ${s.candidate_judgments ?? '?'} (${formatSignedDelta(s.judgment_delta ?? 0)})`,
+    `  Conflict brakes: ${s.baseline_conflict_brakes ?? '?'} -> ${s.candidate_conflict_brakes ?? '?'} (${formatSignedDelta(s.conflict_brake_delta ?? 0)})`,
+    `  Catalog bytes:   ${s.baseline_catalog_bytes ?? '?'} -> ${s.candidate_catalog_bytes ?? '?'} B (${formatSignedDelta(s.catalog_bytes_delta ?? 0)} B; limit ${s.catalog_budget_bytes_threshold ?? '?'} B)`,
+    `  Closure fan-out: ${s.max_closure_fanout_baseline ?? '?'} -> ${s.max_closure_fanout_candidate ?? '?'} (${formatSignedDelta(s.closure_fanout_delta ?? 0)})`,
+  ];
+  if (regs.length > 0) {
+    lines.push('', `Regressions (${regs.length}):`);
+    for (const r of regs) {
+      lines.push(wrap(`  ! [${String(r.severity ?? 'medium').toUpperCase()}] (${r.kind ?? r.code ?? 'regression'}) ${r.message ?? ''}`, '', WIDTH, wrapOpts));
+    }
+  }
+  lines.push('', 'Human approval required (human_approval_required=true, action_authorized=false).');
+  return lines.join('\n');
+}
+
+function renderTriageApply(result, options = {}) {
+  const wrapOpts = { noWrap: options?.noWrap === true };
+  if (isObject(result) && result.code === 'KDNA_PATCH_REGRESSION_GUARD') {
+    const lines = [
+      'triage-apply: BLOCKED KDNA_PATCH_REGRESSION_GUARD (no files written)',
+    ];
+    if (typeof result.message === 'string' && result.message) {
+      lines.push(wrap(result.message, '  ', WIDTH, wrapOpts));
+    }
+    for (const v of (Array.isArray(result.violations) ? result.violations : [])) {
+      lines.push(wrap(formatPatchGuardViolation(v), '  ', WIDTH, wrapOpts));
+    }
+    if (isObject(result.triage_summary)) {
+      const ts = result.triage_summary;
+      lines.push(`  Triage: adopted=${ts.adopted ?? 0}, revised=${ts.revised ?? 0}, rejected=${ts.rejected ?? 0}, untouched=${ts.untouched ?? 0}`);
+    }
+    lines.push(wrap('Next: ' + nextStep('KDNA_PATCH_REGRESSION_GUARD', 'triage-apply'), '', WIDTH, wrapOpts));
+    return lines.join('\n');
+  }
+  if (!isObject(result) || !['saved', 'dry_run', 'emitted'].includes(result.status)) {
+    return renderRejection('triage-apply', result, options).trimEnd();
+  }
+  const ts = isObject(result.triage_summary) ? result.triage_summary : {};
+  const header = result.status === 'dry_run'
+    ? `KDNA Triage Apply [DRY RUN] (written=false, mode=${result.mode ?? 'apply'})`
+    : (result.mode === 'emit_patch'
+      ? `KDNA Triage Apply [PATCH ${result.status === 'saved' ? 'SAVED' : 'EMITTED'}]${result.output?.file ? ` -> ${result.output.file}` : ''}`
+      : `KDNA Triage Apply [SAVED] -> ${result.output?.file ?? '?'}`);
+  const lines = [
+    header,
+    `  Triage summary: total=${ts.total_judgments ?? '?'}, adopted=${ts.adopted ?? 0}, revised=${ts.revised ?? 0}, rejected=${ts.rejected ?? 0}, untouched=${ts.untouched ?? 0}${ts.reviewer ? `, reviewer=${ts.reviewer}` : ''}`,
+  ];
+  if (typeof result.judgment_count === 'number') {
+    lines.push(`  Resulting judgments: ${pluralJudgments(result.judgment_count)}`);
+  }
+  if (Array.isArray(result.changed_judgment_ids) && result.changed_judgment_ids.length > 0) {
+    lines.push(wrap(`  Changed judgments: ${result.changed_judgment_ids.join(', ')}`, '  ', WIDTH, wrapOpts));
+  }
+  if (isObject(result.regression_overrides)) {
+    const ro = result.regression_overrides;
+    const waivedCount = Array.isArray(ro.waived_violations) ? ro.waived_violations.length : 0;
+    lines.push(`  Regression overrides: allow_shrink=${Boolean(ro.allow_shrink)}, allow_drop_brake=${Boolean(ro.allow_drop_brake)}, waived=${waivedCount}`);
+  }
+  if (result.status === 'dry_run') {
+    lines.push('  No files were written (--dry-run).');
+  }
+  lines.push('  Human approval required (human_approval_required=true, action_authorized=false).');
+  return lines.join('\n');
+}
+
+function renderInitWithSuite(result, options = {}) {
+  if (!isObject(result) || result.status !== 'saved') {
+    return renderRejection('init', result, options).trimEnd();
+  }
+  const wrapOpts = { noWrap: options?.noWrap === true };
+  const files = Array.isArray(result.files) ? result.files : [];
+  const lines = [
+    `Initialized KDNA starter project (${result.asset_id ?? '?'}@${result.version ?? '?'}${result.asset_uid ? `, uid=${result.asset_uid}` : ''}${result.bilingual ? ', bilingual' : ''})`,
+  ];
+  for (const f of files) {
+    lines.push(wrap(`  + [${f.role ?? 'file'}] ${f.file} (${f.bytes ?? 0} bytes)`, '', WIDTH, wrapOpts));
+  }
+  if (result.next_steps) {
+    lines.push('', wrap(`Next: ${result.next_steps}`, '', WIDTH, wrapOpts));
+  }
+  return lines.join('\n');
+}
+
+function renderDiffRegressionAuditHuman(report, options) { return safe(r => renderDiffRegressionAudit(r, options), report, 'diff'); }
+function renderTriageApplyHuman(result, options) { return safe(r => renderTriageApply(r, options), result, 'triage-apply'); }
+function renderInitWithSuiteHuman(result, options) { return safe(r => renderInitWithSuite(r, options), result, 'init'); }
 function renderProtectHuman(result, options) { return safe(r => renderProtect(r, options), result, 'protect'); }
 function renderUnprotectHuman(result, options) { return safe(r => renderUnprotect(r, options), result, 'unprotect'); }
 function renderReviewHuman(review) { return safe(renderReviewMarkdown, review, 'review'); }
@@ -4424,4 +4551,7 @@ module.exports = {
   renderReviewStageAHuman,
   renderReviewDiffMarkdown,
   renderReviewDiffHuman,
+  renderDiffRegressionAuditHuman,
+  renderTriageApplyHuman,
+  renderInitWithSuiteHuman,
 };

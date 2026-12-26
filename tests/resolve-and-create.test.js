@@ -462,7 +462,7 @@ test('kdna resolve: security guards (symlink refusal, directory refusal, duplica
   }
 });
 
-test('kdna create --compression: none default parity, invalid value rejection, and RFC-0024 behavior on the bound Core', async () => {
+test('kdna create --compression: rfc0024-tier1 default, --uncompressed / none parity, invalid value & conflict rejection, and RFC-0024 behavior on the bound Core', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-create-comp-'));
   try {
     const draft = makeLayerDraft({
@@ -490,26 +490,42 @@ test('kdna create --compression: none default parity, invalid value rejection, a
     assert.equal(invalidComp.code, 2);
     assert.equal(invalidComp.json.code, 'KDNA_ARGUMENT_INVALID');
 
-    // 2. Explicit --compression none matches default omitted --compression byte-for-byte (with --no-checksums or full)
-    const defaultOut = path.join(dir, 'default.kdna');
-    const noneOut = path.join(dir, 'none.kdna');
-    const rDef = await invoke(['create', '--draft', draftPath, '--output', defaultOut, '--allow-create']);
-    const rNone = await invoke(['create', '--draft', draftPath, '--output', noneOut, '--compression', 'none', '--allow-create']);
-    assert.equal(rDef.code, 0, rDef.text);
-    assert.equal(rNone.code, 0, rNone.text);
-    assert.equal(rDef.json.compression, undefined);
-    assert.equal(rNone.json.compression, undefined);
-    assert.equal(fs.readFileSync(defaultOut).equals(fs.readFileSync(noneOut)), true);
+    // 1b. Combining --uncompressed with --compression rfc0024-tier0/tier1 fails closed with KDNA_ARGUMENT_CONFLICT
+    const conflictComp = await invoke([
+      'create', '--draft', draftPath,
+      '--output', path.join(dir, 'conflict.kdna'),
+      '--uncompressed', '--compression', 'rfc0024-tier1',
+      '--allow-create',
+    ]);
+    assert.equal(conflictComp.code, 2);
+    assert.equal(conflictComp.json.code, 'KDNA_ARGUMENT_CONFLICT');
 
-    // 3. The bound Core either writes RFC-0024 bytes or fails closed; it must never
-    // write an uncompressed file under a compression request.
+    // 2. Explicit --uncompressed matches --compression none byte-for-byte (STORED 0.6.0)
+    const uncompOut = path.join(dir, 'uncompressed.kdna');
+    const noneOut = path.join(dir, 'none.kdna');
+    const rUncomp = await invoke(['create', '--draft', draftPath, '--output', uncompOut, '--uncompressed', '--allow-create']);
+    const rNone = await invoke(['create', '--draft', draftPath, '--output', noneOut, '--compression', 'none', '--allow-create']);
+    assert.equal(rUncomp.code, 0, rUncomp.text);
+    assert.equal(rNone.code, 0, rNone.text);
+    assert.equal(rUncomp.json.compression, undefined);
+    assert.equal(rNone.json.compression, undefined);
+    assert.equal(fs.readFileSync(uncompOut).equals(fs.readFileSync(noneOut)), true);
+
+    // 3. Default omitted --compression defaults to rfc0024-tier1 for plaintext public assets
+    const defaultOut = path.join(dir, 'default.kdna');
     const tier0Out = path.join(dir, 'tier0.kdna');
     const tier1Out = path.join(dir, 'tier1.kdna');
+    const rDef = await invoke(['create', '--draft', draftPath, '--output', defaultOut, '--allow-create']);
     const rTier0 = await invoke(['create', '--draft', draftPath, '--output', tier0Out, '--compression', 'rfc0024-tier0', '--allow-create']);
     const rTier1 = await invoke(['create', '--draft', draftPath, '--output', tier1Out, '--compression', 'rfc0024-tier1', '--allow-create']);
 
     const corePkg = require('@aikdna/kdna-core/package.json');
     if (corePkg.version === '0.37.16') {
+      assert.equal(rDef.code, 1, rDef.text);
+      assert.equal(rDef.json.code, 'KDNA_COMPRESSION_UNSUPPORTED');
+      assert.equal(rDef.json.compression, 'rfc0024-tier1');
+      assert.equal(fs.existsSync(defaultOut), false);
+
       assert.equal(rTier0.code, 1, rTier0.text);
       assert.equal(rTier0.json.code, 'KDNA_COMPRESSION_UNSUPPORTED');
       assert.equal(rTier0.json.compression, 'rfc0024-tier0');
@@ -520,12 +536,16 @@ test('kdna create --compression: none default parity, invalid value rejection, a
       assert.equal(rTier1.json.compression, 'rfc0024-tier1');
       assert.equal(fs.existsSync(tier1Out), false, 'must NOT write uncompressed output when rfc0024-tier1 is unsupported');
     } else {
+      assert.equal(rDef.code, 0, rDef.text);
+      assert.equal(rDef.json.compression, 'rfc0024-tier1');
+      assert.equal(verifyRfc0024Container(fs.readFileSync(defaultOut), 'rfc0024-tier1').ok, true);
       assert.equal(rTier0.code, 0, rTier0.text);
       assert.equal(rTier0.json.compression, 'rfc0024-tier0');
       assert.equal(verifyRfc0024Container(fs.readFileSync(tier0Out), 'rfc0024-tier0').ok, true);
       assert.equal(rTier1.code, 0, rTier1.text);
       assert.equal(rTier1.json.compression, 'rfc0024-tier1');
       assert.equal(verifyRfc0024Container(fs.readFileSync(tier1Out), 'rfc0024-tier1').ok, true);
+      assert.equal(fs.readFileSync(defaultOut).equals(fs.readFileSync(tier1Out)), true);
     }
 
     // 4. explain KDNA_COMPRESSION_UNSUPPORTED
@@ -733,7 +753,7 @@ test('kdna create --compression rfc0024-tier1 succeeds when Wave 2 RFC-0024 Core
     const env = { ...process.env, NODE_PATH: `${path.join(dir, 'node_modules')}:${hostModules}` };
     const runSub = (args) => spawnSync(process.execPath, [CLI_BIN, ...args], { encoding: 'utf8', env });
 
-    const rNone = runSub(['create', '--draft', draftPath, '--output', outNone, '--allow-create', '--no-checksums']);
+    const rNone = runSub(['create', '--draft', draftPath, '--output', outNone, '--uncompressed', '--allow-create', '--no-checksums']);
     assert.equal(rNone.status, 0, rNone.stderr + rNone.stdout);
 
     const rTier0 = runSub(['create', '--draft', draftPath, '--output', outTier0, '--compression', 'rfc0024-tier0', '--allow-create', '--no-checksums']);

@@ -17,7 +17,7 @@ const target = process.env.KDNA_CLI_TARGET_ROOT || path.resolve(__dirname, "..")
 const pkg = require(path.join(target, "package.json"));
 const bin = path.join(target, pkg.bin.kdna);
 const binding = require(path.join(target, "public-contract-binding.json"));
-const { readStoredContainer, classifySourceContainer, containerHasEntry, withoutEntry } = require(path.join(target, "src/source-input.js"));
+const { readRewritableContainer, classifySourceContainer, containerHasEntry, withoutEntry } = require(path.join(target, "src/source-input.js"));
 const { admitSectionRequest, createSectionReadAuthority, createSectionChecksumsNode } = require("@aikdna/kdna-core/sections-node");
 
 const run = (args) => spawnSync(process.execPath, [bin, ...args], { encoding: "utf8" });
@@ -36,7 +36,7 @@ async function embedChecksums(file) {
 // container; the signature bytes are never verified because the CLI refuses
 // before Core is asked to repack).
 function appendStoredEntry(bytes, name, data) {
-  const container = readStoredContainer(bytes);
+  const container = readRewritableContainer(bytes);
   assert.ok(container);
   const nameBytes = Buffer.from(name, "utf8");
   const crc = zlib.crc32(data);

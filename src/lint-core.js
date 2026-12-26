@@ -1248,7 +1248,20 @@ const WHEN_TRIGGER_EN_EXTRA_EXCLUDE = new Set([
 ]);
 
 const WHEN_TRIGGER_ZH_BREAK_CHAR = new Set([
-  ...'的了着过地得和与或及并而但且即则若如在于对把被将向从为给让使由以之时中内上下前后等也都就才又再还很更最太只仅已各每某该此其这那哪谁吗呢吧啊呀哦',
+  ...'的了着过地得和与或及并而但且即则若如在于对把被将向从为给让使由以之时中内上下前后等也都就才又再还很更最太只仅已各每某该此其这那哪谁吗呢吧啊呀哦'
+  + '却虽既便乃故因遂仍尚竟偏倒反亦纵宁岂何倘凡不没无非未别勿莫是有会能可要应须必敢愿想当正刚曾跟同替帮往朝到至起自离经按照据凭靠连除像似比所者们个种类些点件条次项份位',
+]);
+
+const WHEN_TRIGGER_ZH_PRODUCTIVE_PREFIX = new Set([
+  ...'高低强弱硬软冷热全半多单双跨超反非伪重轻新旧长短大小严盲乱误越代',
+]);
+
+const WHEN_TRIGGER_ZH_PRODUCTIVE_SUFFIX = new Set([
+  ...'感欲性化度率权法式型期层端面线点口区群人方员者体品款单案书信件',
+]);
+
+const WHEN_TRIGGER_ZH_POSSESSIVE_DE_STEM = new Set([
+  ...'人我你他她它谁这那好坏大小多少',
 ]);
 
 const WHEN_TRIGGER_ZH_STOPWORDS = new Set([
@@ -1263,6 +1276,8 @@ const WHEN_TRIGGER_ZH_STOPWORDS = new Set([
   '处于', '面对', '针对', '关于', '对于', '通过', '基于', '根据', '按照', '用于',
   '其中', '其他', '其它', '一些', '某些', '任何', '所有', '全部', '各种', '不同', '相同',
   '自己', '对方', '别人', '他人', '人们', '大家', '某个', '某种', '这样', '那样',
+  '你好', '您好', '名义', '以为', '认为', '觉得', '因为', '由于', '导致', '造成', '产生',
+  '引起', '带来', '容易', '尚未', '直接', '遭遇', '遇到', '碰到',
 ]);
 
 const WHEN_QUOTED_TERM_RE = /“([^”\n]{2,16})”|「([^」\n]{2,16})」|『([^』\n]{2,16})』|《([^》\n]{2,16})》|（([^）\n]{2,16})）|\(([^()\n]{2,16})\)/gu;
@@ -1343,10 +1358,17 @@ function extractDroppedTriggerTerms(truncatedTail, focus, projectedWhen, maxTerm
   }
 
   // 3. High-signal ZH/CJK 2-4 char content phrases via Intl.Segmenter('zh', { granularity: 'word' })
+  // Segment FIRST with Intl.Segmenter (collecting isWordLike segments), THEN filter Chinese
+  // stopwords and clause/function break chars so we never produce broken character-subtraction
+  // fragments such as "你好却伤" from "为你好却伤人".
   if (dropped.length < maxTerms && /[\p{Script=Han}]/u.test(tail)) {
-    const rawSegs = WORD_SEGMENTER_ZH
-      ? [...WORD_SEGMENTER_ZH.segment(tail)].map(s => s.segment)
-      : (tail.match(/[\p{Script=Han}]+|[^\p{Script=Han}]+/gu) || []);
+    const rawSegEntries = WORD_SEGMENTER_ZH
+      ? [...WORD_SEGMENTER_ZH.segment(tail)].map(s => ({ segment: s.segment, isWordLike: s.isWordLike !== false }))
+      : (tail.match(/[\p{Script=Han}]+|[^\p{Script=Han}]+/gu) || []).map(seg => ({
+          segment: seg,
+          isWordLike: /^[\p{Script=Han}]+$/u.test(seg),
+        }));
+
     const flushRun = run => {
       if (run.length === 0 || dropped.length >= maxTerms) return;
       let buf = '';
@@ -1366,18 +1388,58 @@ function extractDroppedTriggerTerms(truncatedTail, focus, projectedWhen, maxTerm
         buf = '';
         bufTokens = [];
       };
-      for (const tok of run) {
-        if (dropped.length >= maxTerms) break;
+
+      for (let i = 0; i < run.length && dropped.length < maxTerms; i++) {
+        const tok = run[i];
         const tokChars = [...tok];
-        if (tokChars.length > 4) {
+        const tokLen = tokChars.length;
+        if (tokLen > 4) {
           emitBuf();
-          for (let i = 0; i + 2 <= tokChars.length && dropped.length < maxTerms; i += 4) {
-            const chunk = tokChars.slice(i, i + 4).join('');
+          for (let j = 0; j + 2 <= tokChars.length && dropped.length < maxTerms; j += 4) {
+            const chunk = tokChars.slice(j, j + 4).join('');
             if ([...chunk].length >= 2 && !WHEN_TRIGGER_ZH_STOPWORDS.has(chunk)) addTerm(chunk);
           }
           continue;
         }
-        if (buf && ([...buf].length + tokChars.length > 4)) {
+        if (!buf) {
+          if (tokLen >= 2) {
+            buf = tok;
+            bufTokens = [tok];
+            continue;
+          }
+          // Single-char Han token: only form a clean 2-char lexical compound with an adjacent
+          // 1-char content token (e.g. 伤+人 -> 伤人, 灰+度 -> 灰度) or attach a known productive
+          // prefix to a 2-3 char content word (e.g. 高+风险 -> 高风险, 冷+暴力 -> 冷暴力).
+          const nextTok = i + 1 < run.length ? run[i + 1] : null;
+          const nextLen = nextTok ? [...nextTok].length : 0;
+          if (nextLen === 1) {
+            buf = tok + nextTok;
+            bufTokens = [tok, nextTok];
+            i += 1;
+            continue;
+          }
+          if (nextLen >= 2 && nextLen <= 3 && WHEN_TRIGGER_ZH_PRODUCTIVE_PREFIX.has(tok)) {
+            buf = tok + nextTok;
+            bufTokens = [tok, nextTok];
+            i += 1;
+            continue;
+          }
+          continue;
+        }
+
+        const bufLen = [...buf].length;
+        if (tokLen === 1) {
+          if (bufLen + 1 <= 4 && WHEN_TRIGGER_ZH_PRODUCTIVE_SUFFIX.has(tok)) {
+            buf += tok;
+            bufTokens.push(tok);
+            emitBuf();
+          } else {
+            emitBuf();
+            i -= 1;
+          }
+          continue;
+        }
+        if (bufLen + tokLen > 4) {
           emitBuf();
         }
         buf += tok;
@@ -1387,7 +1449,13 @@ function extractDroppedTriggerTerms(truncatedTail, focus, projectedWhen, maxTerm
     };
 
     let currentRun = [];
-    for (const seg of rawSegs) {
+    for (const entry of rawSegEntries) {
+      if (!entry.isWordLike) {
+        flushRun(currentRun);
+        currentRun = [];
+        continue;
+      }
+      const seg = entry.segment;
       if (!/^[\p{Script=Han}]+$/u.test(seg)) {
         flushRun(currentRun);
         currentRun = [];
@@ -1399,6 +1467,16 @@ function extractDroppedTriggerTerms(truncatedTail, focus, projectedWhen, maxTerm
         continue;
       }
       const segChars = [...seg];
+      // Handle ICU 2-char possessive tokens ending in 的 (e.g. "人的" in "伤人的名义"):
+      // retain content stem "人" so "伤"+"人" forms "伤人", then break on "的".
+      if (segChars.length === 2 && segChars[1] === '的' && WHEN_TRIGGER_ZH_POSSESSIVE_DE_STEM.has(segChars[0])) {
+        if (!WHEN_TRIGGER_ZH_BREAK_CHAR.has(segChars[0])) {
+          currentRun.push(segChars[0]);
+        }
+        flushRun(currentRun);
+        currentRun = [];
+        continue;
+      }
       if (segChars.length === 1 && WHEN_TRIGGER_ZH_BREAK_CHAR.has(segChars[0])) {
         flushRun(currentRun);
         currentRun = [];
@@ -1406,7 +1484,7 @@ function extractDroppedTriggerTerms(truncatedTail, focus, projectedWhen, maxTerm
       }
       if (!WORD_SEGMENTER_ZH && segChars.length > 1) {
         // Fallback when Intl.Segmenter is unavailable: split raw Han chunks around pure particles
-        const fallbackParticles = new Set([...'的了着过地得和与或及并而但且即则若如在于把被向由之时']);
+        const fallbackParticles = new Set([...'的了着过地得和与或及并而但却且即则若如在于把被向由之时']);
         let sub = '';
         for (const ch of segChars) {
           if (fallbackParticles.has(ch)) {
@@ -4258,6 +4336,7 @@ module.exports = {
   analyzeClosureCascades,
   measureCatalogBudgetMetrics,
   evaluateTierBAdvisories,
+  extractDroppedTriggerTerms,
   buildCatalogPreview,
   verifyVerbatimQuotes,
   checkDerivationLicense,
