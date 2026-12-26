@@ -165,6 +165,37 @@ function withPrecedenceNotice(obj) {
   return { precedence_notice: PRECEDENCE_NOTICE, ...obj };
 }
 
+const VOLATILE_TAIL_KEYS = new Set(['request_id', 'snapshot_id']);
+
+// Keep volatile per-call identifiers (`request_id`, `snapshot_id`, and body-view
+// `fingerprint` objects carrying them) at the very end of emitted JSON objects so
+// repeated reads of the same asset preserve a maximal byte-identical prefix for
+// prompt caching. Pure key reordering preserves exact UTF-8 byte length (0 B drift).
+function moveVolatileIdsToTail(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
+  const keys = Object.keys(obj);
+  const hasTopVolatile = keys.some(k => VOLATILE_TAIL_KEYS.has(k));
+  const hasVolatileFingerprint = Boolean(
+    obj.fingerprint
+    && typeof obj.fingerprint === 'object'
+    && !Array.isArray(obj.fingerprint)
+    && (Object.hasOwn(obj.fingerprint, 'request_id') || Object.hasOwn(obj.fingerprint, 'snapshot_id')),
+  );
+  if (!hasTopVolatile && !hasVolatileFingerprint) return obj;
+  const out = {};
+  for (const key of keys) {
+    if (VOLATILE_TAIL_KEYS.has(key)) continue;
+    if (hasVolatileFingerprint && key === 'fingerprint') continue;
+    out[key] = obj[key];
+  }
+  if (hasVolatileFingerprint) {
+    out.fingerprint = moveVolatileIdsToTail(obj.fingerprint);
+  }
+  if (Object.hasOwn(obj, 'request_id')) out.request_id = obj.request_id;
+  if (Object.hasOwn(obj, 'snapshot_id')) out.snapshot_id = obj.snapshot_id;
+  return out;
+}
+
 function isDoubleSerializedJsonString(value) {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
@@ -511,7 +542,7 @@ function attachTruncationMetadata(obj, { mode, rawResult = null, viewObj = null,
   if (!truncated) {
     const out = { ...obj, truncated: false, omitted_fields: [] };
     delete out.full_read_hint;
-    return out;
+    return moveVolatileIdsToTail(out);
   }
   const upstreamHint = typeof obj.full_read_hint === 'string' && obj.full_read_hint.trim() ? obj.full_read_hint.trim() : null;
   let full_read_hint = (upstreamHint && (!upstreamHint.includes('--include-examples') || omitted_fields.includes('examples') || effectiveMode === 'catalog'))
@@ -520,12 +551,12 @@ function attachTruncationMetadata(obj, { mode, rawResult = null, viewObj = null,
   if (upstreamHint && omitted_fields.includes('examples') && effectiveMode === 'exact_selection' && !full_read_hint.includes('--include-examples')) {
     full_read_hint = `${full_read_hint} Pass --include-examples with --mode exact_selection to inline linked examples.`;
   }
-  return {
+  return moveVolatileIdsToTail({
     ...obj,
     truncated: true,
     omitted_fields,
     full_read_hint,
-  };
+  });
 }
 
 function convergeDiagnosticBytes(obj, { budgetBytes = undefined, untruncatedBytes = undefined } = {}) {

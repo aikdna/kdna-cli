@@ -8,7 +8,7 @@ together; a matching version string alone is insufficient.
 
 ```sh
 kdna read ./asset.kdna --mode catalog --allow-read
-kdna read ./asset.kdna --all
+kdna read ./compact-work.kdna --all   # compact works only (<= 25 judgments, <= 32 KiB; pass --max-all-bytes to override)
 kdna read ./asset.kdna --mode overview --budget 6000 --budget-strategy degrade --allow-read
 kdna read ./asset.kdna --mode exact_selection --asset-id asset:example \
   --asset-version 1.0.0 --judgment-id j:example --allow-read --compact
@@ -20,7 +20,10 @@ kdna read --assets ./work.zh-CN.kdna,./work.en.kdna \
 
 Catalog is metadata; `overview` (`kdna.read.overview/1.0.0`) delivers bounded
 orientation, sections, worldview, `value_order`, boundaries/misuse, conflicts,
-and deferred target counts in a single call. `--budget` defaults to `1000000`
+and deferred target counts in a single call. `--all` reads every judgment in
+one step for compact works (`<= 25` judgments and `<= 32 KiB` default
+`--max-all-bytes`); larger works use the two-step `catalog` ->
+`exact_selection` workflow. `--budget` defaults to `1000000`
 bytes on `catalog`, `overview`, and `exact_selection` (`4000000` bytes on
 `whole_asset`), and `--budget-strategy degrade` degrades cleanly while
 preserving Tier-0 safety floors. `--artifact-digest <sha256:...>` asserts the

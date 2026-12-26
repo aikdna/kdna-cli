@@ -2430,7 +2430,6 @@ function renderOverview(result, options = {}) {
   const counts = isObject(result.counts) ? result.counts : {};
   const label = assetLine(result.asset, { judgmentCount: counts.judgments ?? (Array.isArray(result.catalog) ? result.catalog.length : undefined) });
   if (label) out.push('Asset: ' + label);
-  if (result.request_id) out.push('Request: ' + result.request_id);
   if (options?.includeRealityHeader !== false) out.push(wrap(REALITY_PRECEDENCE_HEADER, '', WIDTH, wrapOpts));
   if (isObject(result.trust)) {
     const parts = Object.entries(result.trust).map(([k, v]) => `${k}=${v}`);
@@ -2506,6 +2505,7 @@ function renderOverview(result, options = {}) {
   }
   if (result.truncation_diagnostic) out.push('', ...renderTruncationDiagnosticLine(result.truncation_diagnostic, wrapOpts));
   if (result.attested) out.push('Attested: ' + Object.entries(result.attested).map(([k, v]) => `${k} ${shortDigest(v)}`).join('  '));
+  if (result.request_id) out.push('Request: ' + result.request_id);
   return out.join('\n') + '\n';
 }
 
@@ -2564,7 +2564,6 @@ function renderRead(result, options = {}) {
   );
   const asset = assetLine(enrichedAsset, { judgmentCount: isCatalogView && Array.isArray(catalogList) ? catalogList.length : undefined });
   if (asset) out.push('Asset: ' + asset);
-  if (n.request_id) out.push('Request: ' + n.request_id);
   const code = codeOf(result);
   const failed = !['ready', 'catalog_only', 'accepted', 'complete'].includes(n.status);
   if (!failed && !code) {
@@ -2807,6 +2806,7 @@ function renderRead(result, options = {}) {
   if (result.truncation_diagnostic && n.shape !== 'compact') {
     out.push(...renderTruncationDiagnosticLine(result.truncation_diagnostic, wrapOpts));
   }
+  if (n.request_id) out.push('Request: ' + n.request_id);
   if (failed) {
     out.push(wrap('Next: ' + readNextStep, '', WIDTH, wrapOpts));
   }
@@ -2869,8 +2869,6 @@ function compactReadResult(projected, options = {}) {
     view_contract: projected.view_contract,
     view: projected.view,
     status: projected.status,
-    request_id: fp.request_id,
-    snapshot_id: fp.snapshot_id,
     asset,
   };
   if (fp.attested) out.attested = fp.attested;
@@ -2931,6 +2929,8 @@ function compactReadResult(projected, options = {}) {
   const handles = handleIds(content);
   if (handles.length) out.expansion_handles = handles;
   if (Array.isArray(content.missing) && content.missing.length) out.missing = content.missing;
+  if (fp.request_id !== undefined) out.request_id = fp.request_id;
+  if (fp.snapshot_id !== undefined) out.snapshot_id = fp.snapshot_id;
   for (const key of Object.keys(out)) if (out[key] === undefined) delete out[key];
   return out;
 }
