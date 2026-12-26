@@ -1822,6 +1822,8 @@ function hasOpposingConceptPair(stmtA, stmtB) {
 // ---- Deterministic Trace-Check Static Lint (`kdna lint --trace-check`) --------------
 
 const PLACEHOLDER_TEXT_RE = /^(?:todo\b.*|tbd\b.*|n\/?a|none|placeholder|fixme\b.*|xxx+|\.+|-+|待补充.*|待定.*|暂无.*|略)$/iu;
+const PLACEHOLDER_BOUNDARY_RE = /^(?:无|暂无|没有|不适用|略|待补充|待定|none|n\/?a|nil|null|tbd|todo|placeholder|fixme|xxx+|\.+|-+|—+)[.。!！?？;；:：,\s]*$/iu;
+const BOUNDARY_MIN_MEANINGFUL_CHARS = 6;
 const EXPLICIT_BRAKE_SIGNAL_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|forbid|forbidden|prohibit|prohibited|ban|banned|reject|rejected|refuse|refused|block|blocked|deny|denied|stop|halt|avoid|unless|except|instead\s+of|rather\s+than)\b|(?:绝不|不要|不得|不允许|不可|不准|禁止|严禁|拒绝|阻断|停用|停止|避免|除非|除了|宁可|而不是)/iu;
 const BEFORE_LABEL_RE = /^(?:rejected\s+before|改前（退回写法）|改前|before)\s*[:：]\s*/iu;
 const AFTER_LABEL_RE = /^(?:accepted\s+after|改后（采用写法）|改后|after)\s*[:：]\s*/iu;
@@ -1880,6 +1882,19 @@ function normalizeForPairCompare(text) {
 function meaningfulCharCount(text) {
   const matches = String(text || '').match(/[\p{L}\p{N}]/gu);
   return matches ? matches.length : 0;
+}
+
+function isPlaceholderBoundaryText(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return true;
+  if (PLACEHOLDER_TEXT_RE.test(raw) || PLACEHOLDER_BOUNDARY_RE.test(raw)) return true;
+  const stripped = raw.replace(/[.。!！?？;；:：,\s]+$/gu, '').trim();
+  if (!stripped || PLACEHOLDER_TEXT_RE.test(stripped) || PLACEHOLDER_BOUNDARY_RE.test(stripped)) return true;
+  return meaningfulCharCount(raw) < BOUNDARY_MIN_MEANINGFUL_CHARS;
+}
+
+function isSubstantiveBoundaryText(text) {
+  return !isPlaceholderBoundaryText(text) && !hasUnresolvedMarker(text);
 }
 
 function extractQuotedLiterals(text) {
@@ -1958,13 +1973,13 @@ function normalizeJudgmentForTrace(j, isDraft) {
     const rawB = j.boundaries;
     const list = Array.isArray(rawB) ? rawB : (rawB !== undefined && rawB !== null ? [rawB] : []);
     for (const item of list) {
-      if (typeof item === 'string' && item.trim()) boundaries.push({ statement: item.trim(), effect: 'limit' });
-      else if (isObj(item) && isText(item.statement)) boundaries.push({ statement: item.statement.trim(), effect: item.effect ?? 'limit' });
+      if (typeof item === 'string') boundaries.push({ statement: item.trim(), effect: 'limit' });
+      else if (isObj(item) && typeof item.statement === 'string') boundaries.push({ statement: item.statement.trim(), effect: item.effect ?? 'limit' });
     }
   } else if (j.boundaries?.state === 'provided' && Array.isArray(j.boundaries.value)) {
     for (const item of j.boundaries.value) {
-      if (typeof item === 'string' && item.trim()) boundaries.push({ statement: item.trim(), effect: 'limit' });
-      else if (isObj(item) && isText(item.statement)) boundaries.push({ statement: item.statement.trim(), effect: item.effect ?? 'limit' });
+      if (typeof item === 'string') boundaries.push({ statement: item.trim(), effect: 'limit' });
+      else if (isObj(item) && typeof item.statement === 'string') boundaries.push({ statement: item.statement.trim(), effect: item.effect ?? 'limit' });
     }
   }
 
@@ -2196,6 +2211,7 @@ function detectExemplarProseContradiction(endorsedText, parent) {
   // 2. Violation of parent boundaries
   for (const b of parent.boundaries) {
     const bText = b.statement;
+    if (!bText) continue;
     const bStance = classifyStance(bText);
     const bTokens = extractTopicTokens(bText);
     const shared = intersectSets(bTokens, acceptedTokens);
@@ -2570,7 +2586,8 @@ function runTraceCheck(input, options = {}) {
         });
       } else {
         const combinedOpenText = [j.statement, defText].join(' ');
-        if (j.boundaries.length === 0 && !OPEN_QUESTION_DEFERRAL_RE.test(combinedOpenText)) {
+        const hasSubstantiveOpenBoundaries = j.boundaries.some(b => isSubstantiveBoundaryText(b.statement));
+        if (!hasSubstantiveOpenBoundaries && !OPEN_QUESTION_DEFERRAL_RE.test(combinedOpenText)) {
           warnings.push({
             code: 'KDNA_LINT_OPEN_QUESTION_HYGIENE',
             severity: 'warning',
@@ -2585,26 +2602,55 @@ function runTraceCheck(input, options = {}) {
     }
 
     // Settled judgment carrying stray unresolved/open-question authoring markers
-    const settledFieldsToCheck = [
-      { field: `${jField}.statement`, text: j.statement },
-      ...j.boundaries.map((b, bIdx) => ({ field: `${jField}.boundaries[${bIdx}]`, text: b.statement })),
-    ];
-    for (const entry of settledFieldsToCheck) {
-      if (entry.text && (hasUnresolvedMarker(entry.text) || PLACEHOLDER_TEXT_RE.test(entry.text))) {
+    let emittedSettledUnresolved = false;
+    if (j.statement && (hasUnresolvedMarker(j.statement) || PLACEHOLDER_TEXT_RE.test(j.statement))) {
+      warnings.push({
+        code: 'KDNA_LINT_OPEN_QUESTION_HYGIENE',
+        severity: 'warning',
+        judgment_id: j.id,
+        field: `${jField}.statement`,
+        reason: 'unresolved_marker_in_settled_judgment',
+        message: `Settled judgment "${j.id}" contains an unresolved/open-question authoring marker; resolve the prose or explicitly mark answer_kind: "other" with answer_other.`,
+      });
+      emittedSettledUnresolved = true;
+    }
+
+    let emittedPlaceholderBoundary = false;
+    for (let bIdx = 0; bIdx < j.boundaries.length; bIdx += 1) {
+      const bText = j.boundaries[bIdx].statement;
+      const bField = `${jField}.boundaries[${bIdx}]`;
+      if (bText && hasUnresolvedMarker(bText)) {
+        if (!emittedSettledUnresolved) {
+          warnings.push({
+            code: 'KDNA_LINT_OPEN_QUESTION_HYGIENE',
+            severity: 'warning',
+            judgment_id: j.id,
+            field: bField,
+            reason: 'unresolved_marker_in_settled_judgment',
+            message: `Settled judgment "${j.id}" contains an unresolved/open-question authoring marker; resolve the prose or explicitly mark answer_kind: "other" with answer_other.`,
+          });
+          emittedSettledUnresolved = true;
+        }
+        continue;
+      }
+      if (!emittedPlaceholderBoundary && isPlaceholderBoundaryText(bText)) {
+        const bChars = meaningfulCharCount(bText);
         warnings.push({
           code: 'KDNA_LINT_OPEN_QUESTION_HYGIENE',
           severity: 'warning',
           judgment_id: j.id,
-          field: entry.field,
-          reason: 'unresolved_marker_in_settled_judgment',
-          message: `Settled judgment "${j.id}" contains an unresolved/open-question authoring marker; resolve the prose or explicitly mark answer_kind: "other" with answer_other.`,
+          field: bField,
+          reason: 'placeholder_boundary_in_settled_judgment',
+          meaningful_chars: bChars,
+          min_meaningful_chars: BOUNDARY_MIN_MEANINGFUL_CHARS,
+          message: `Settled judgment "${j.id}" carries an empty, placeholder, or underspecified boundary entry at ${bField} (observed ${bChars} meaningful chars, minimum ${BOUNDARY_MIN_MEANINGFUL_CHARS}); replace with a concrete limit or omit boundaries.`,
         });
-        break;
+        emittedPlaceholderBoundary = true;
       }
     }
 
-    // 4. Unbraked platitude warning: positive guidance lacking boundaries, exceptions, misuse, and native 0.6.0 examples
-    const hasBoundaries = j.boundaries.length > 0;
+    // 4. Unbraked platitude warning: positive guidance lacking substantive boundaries, exceptions, misuse, and native 0.6.0 examples
+    const hasBoundaries = j.boundaries.some(b => isSubstantiveBoundaryText(b.statement));
     const hasExceptions = j.exception_count > 0;
     const hasMisuse = j.misuse.length > 0;
     const hasExamples = (validExampleCountByJudgment.get(j.id) ?? 0) > 0;
@@ -2617,7 +2663,7 @@ function runTraceCheck(input, options = {}) {
       judgment_id: j.id,
       field: jField,
       reason: 'unbraked_positive_guidance',
-      message: `Judgment "${j.id}" states positive guidance without boundaries, conditional exceptions, misuse warnings, or native 0.6.0 examples; add a concrete limit or contrastive example.`,
+      message: `Judgment "${j.id}" states positive guidance without substantive boundaries, conditional exceptions, misuse warnings, or native 0.6.0 examples; add a concrete limit or contrastive example.`,
     });
   });
 
@@ -2669,7 +2715,7 @@ function runTraceCheck(input, options = {}) {
   };
 }
 
-// ---- Deterministic CRAFT_CHECKED Engine (8 rules, zero LLM, zero node:*) ----------
+// ---- Deterministic CRAFT_CHECKED Engine (9 rules, zero LLM, zero node:*) ----------
 
 const WORD_SEGMENTER_ZH = typeof Intl === 'object' && typeof Intl.Segmenter === 'function'
   ? new Intl.Segmenter('zh', { granularity: 'word' })
@@ -2958,6 +3004,36 @@ function evaluateCraftChecks(input, options = {}) {
         input?.payload?.declarations?.scope?.statement,
       ].filter(Boolean).join(' ');
   const isSoftNonTechDomain = SOFT_DOMAIN_RE.test(assetMetaText) && !TECH_DOMAIN_RE.test(assetMetaText);
+
+  // Rule 9: highest_question_form (warning only; permits single or compound multi-question framing)
+  const rawHighestQuestion = isDraft
+    ? (typeof input.highest_question === 'string' ? input.highest_question : null)
+    : (src.declarations?.highest_question?.value ?? (typeof src.declarations?.highest_question === 'string' ? src.declarations.highest_question : null));
+  const highestQuestion = typeof rawHighestQuestion === 'string' ? rawHighestQuestion.normalize('NFC').trim() : '';
+  if (highestQuestion) {
+    const hqField = isDraft ? 'highest_question' : '/payload/declarations/highest_question';
+    if (!/[?？]/u.test(highestQuestion)) {
+      warnings.push(craftFinding(
+        'highest_question_form',
+        'warning',
+        hqField,
+        'missing_question_mark',
+        `highest_question "${highestQuestion}" is written as a declarative statement (missing ? / ？).`,
+        'Rewrite highest_question as a genuine question (single or compound) ending with ? or ？.',
+        fOpts,
+      ));
+    } else if (!/[?？]\s*$/u.test(highestQuestion)) {
+      warnings.push(craftFinding(
+        'highest_question_form',
+        'warning',
+        hqField,
+        'question_mark_not_trailing',
+        `highest_question "${highestQuestion}" contains a question mark before the end without a trailing ? / ？.`,
+        'End highest_question with ? or ？ so the asset frames an authentic overarching question.',
+        fOpts,
+      ));
+    }
+  }
 
   const normalizedFocuses = [];
   let yonghuCount = 0;
@@ -3249,7 +3325,11 @@ module.exports = {
   normalizeJudgmentForTrace,
   normalizeForPairCompare,
   meaningfulCharCount,
+  isPlaceholderBoundaryText,
+  isSubstantiveBoundaryText,
   PLACEHOLDER_TEXT_RE,
+  PLACEHOLDER_BOUNDARY_RE,
+  BOUNDARY_MIN_MEANINGFUL_CHARS,
   EXPLICIT_BRAKE_SIGNAL_RE,
   BEFORE_LABEL_RE,
   AFTER_LABEL_RE,

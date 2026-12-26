@@ -654,8 +654,8 @@ const ERROR_CODES = Object.freeze({
   KDNA_LINT_OPEN_QUESTION_HYGIENE: {
     category: 'authoring',
     exit_code: 0,
-    summary: '`kdna lint --trace-check` detected a stray unresolved/open-question marker in a settled judgment or an underspecified/unguarded native 0.6.0 `answer_kind: "other"` open question.',
-    next: 'Resolve stray markers in settled judgments, or mark open items with `answer_kind: "other"` plus a concrete `answer_other` definition (>= 12 meaningful chars) and explicit deferral/boundary guard.',
+    summary: '`kdna lint --trace-check` detected a stray unresolved/open-question marker or placeholder/underspecified boundary entry in a settled judgment, or an underspecified/unguarded native 0.6.0 `answer_kind: "other"` open question.',
+    next: 'Resolve stray markers, replace placeholder/underspecified boundaries (< 6 meaningful chars or tokens like 无 / N/A) with concrete limits, or mark open items with `answer_kind: "other"` plus a concrete `answer_other` definition (>= 12 meaningful chars) and explicit deferral/boundary guard.',
   },
   KDNA_ACTIVATE_EXPECT_MISMATCH: {
     category: 'source',
@@ -1016,6 +1016,12 @@ const ERROR_CODES = Object.freeze({
     exit_code: 0,
     summary: 'Two judgment focus questions are exact or near duplicates after normalization.',
     next: 'Clarify how the two questions differ or merge overlapping judgment entries.',
+  },
+  KDNA_CRAFT_HIGHEST_QUESTION_FORM: {
+    category: 'craft',
+    exit_code: 0,
+    summary: 'Asset-level `highest_question` is written as a declarative statement or does not end with a trailing question mark (`?` or `？`).',
+    next: 'Rewrite `highest_question` as a genuine question (single or compound) ending with `?` or `？`.',
   },
   KDNA_SYSTEM_SUPPORT_CYCLE: {
     category: 'system',
