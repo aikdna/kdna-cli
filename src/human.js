@@ -855,11 +855,23 @@ const ERROR_CODES = Object.freeze({
     summary: '`kdna.lock` declares zero locked layers or assets.',
     next: 'Declare at least one entry in `layers[]` or `assets[]`.',
   },
+  KDNA_CONTAINER_INVALID: {
+    category: 'security',
+    exit_code: 1,
+    summary: 'The `.kdna` ZIP container failed pre-scan security or structural checks (malformed ZIP, duplicate entry, >128 entries, >24 MiB uncompressed, or >100x DEFLATE ratio).',
+    next: 'Inspect or rebuild the `.kdna` file from a clean authored draft using `kdna create`.',
+  },
+  KDNA_CONTAINER_TOO_LARGE: {
+    category: 'security',
+    exit_code: 1,
+    summary: 'The `.kdna` container exceeds the unified 16 MiB single-file ceiling.',
+    next: 'Trim oversized attachments/content or split the asset into smaller domain `.kdna` files <= 16 MiB.',
+  },
   KDNA_LOCK_TOO_LARGE: {
     category: 'security',
     exit_code: 2,
-    summary: '`kdna.lock` exceeded 1 MiB or a locked layer exceeded 64 MiB.',
-    next: 'Keep `kdna.lock` <= 1 MiB and each locked `.kdna` layer <= 64 MiB.',
+    summary: '`kdna.lock` exceeded 1 MiB or a locked layer exceeded 16 MiB.',
+    next: 'Keep `kdna.lock` <= 1 MiB and each locked `.kdna` layer <= 16 MiB.',
   },
   KDNA_LOCK_TOO_MANY_ASSETS: {
     category: 'resolution',

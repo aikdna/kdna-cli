@@ -2290,6 +2290,16 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           return 1;
         }
         const classified = classifySourceContainer(bytes);
+        if (classified.kind === 'rejected' || classified.kind === 'unsupported') {
+          await emit({
+            status: 'rejected',
+            code: classified.code ?? 'KDNA_CONTAINER_INVALID',
+            reason: classified.reason ?? 'unsupported_container',
+            action_authorized: false,
+            creation_accepted: false,
+          });
+          return 1;
+        }
         if (classified.kind === 'signed') {
           await emit({
             status: 'rejected',
@@ -2416,6 +2426,16 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     let packInput = bytes, packRequest = request;
     if (command === 'source-pack') {
       const classified = classifySourceContainer(bytes);
+      if (classified.kind === 'rejected' || classified.kind === 'unsupported') {
+        await emit({
+          status: 'rejected',
+          code: classified.code ?? 'KDNA_CONTAINER_INVALID',
+          reason: classified.reason ?? 'unsupported_container',
+          action_authorized: false,
+          creation_accepted: false,
+        });
+        return 1;
+      }
       if (classified.kind === 'signed' && containerHasEntry(bytes, CHECKSUMS_ENTRY)) {
         await emit({ status: 'rejected', code: 'KDNA_SOURCE_SIGNED_CHECKSUMS_REFUSED',
           reason: 'the original container is signed; its checksums.json is covered by the signature and cannot be regenerated',
@@ -3058,6 +3078,15 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     catch { assertActive(); return unavailable('KDNA_ASSET_INPUT_INVALID', { value: file, reason: 'unreadable_or_not_regular_file' }, { human: expHuman, commandName: 'export-draft', noWrap }); }
     assertActive();
     const classified = classifySourceContainer(bytes);
+    if (classified.kind === 'rejected' || classified.kind === 'unsupported') {
+      await emitExport({
+        status: 'rejected',
+        code: classified.code ?? 'KDNA_CONTAINER_INVALID',
+        reason: classified.reason ?? 'unsupported_container',
+        action_authorized: false,
+      }, r => renderRejectionHuman('export-draft', r, { noWrap }).trimEnd());
+      return 1;
+    }
     let sourceBundle = null;
     if (isProtectedBytes(bytes)) {
       let password;
@@ -3133,7 +3162,20 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     catch { assertActive(); return { status: 'rejected', code: 'KDNA_ASSET_INPUT_INVALID', action_authorized: false }; }
     assertActive();
     const protectionProbe = inspectProtectionProbe(bytes);
-    if (protectionProbe.protected && protectionProbe.reason !== 'corrupt_manifest' && protectionProbe.reason !== 'unreadable_manifest') {
+    if (protectionProbe.invalid_reason === 'container_too_large') {
+      return {
+        status: 'rejected',
+        code: 'KDNA_CONTAINER_TOO_LARGE',
+        reason: 'container_too_large',
+        action_authorized: false,
+      };
+    }
+    if (
+      protectionProbe.protected
+      && protectionProbe.reason !== 'corrupt_manifest'
+      && protectionProbe.reason !== 'unreadable_manifest'
+      && protectionProbe.reason !== 'duplicate_manifest'
+    ) {
       let password;
       try { password = await passwordBytes(side); } catch (error) { return passwordRefusal(error); }
       if (!password) return buildPasswordRequiredRefusal(bytes);

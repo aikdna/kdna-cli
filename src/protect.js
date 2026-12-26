@@ -53,38 +53,93 @@ const HARDWARE_OR_ASYMMETRIC_SLOT_FIELDS = [
   'device_id',
   'phone_id',
 ];
-const MAX_ENVELOPE_DECODE_BYTES = 25 * 1024 * 1024;
+// Core 0.38.0 security-parity limits (`section-container.js`) + unified 16 MiB single-file ceiling.
+const MAX_CONTAINER_BYTES = 16 * 1024 * 1024;
+const MAX_ENTRY_BYTES = 16 * 1024 * 1024;
+const MAX_TOTAL_UNCOMPRESSED_BYTES = 24 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 128;
+const MAX_DEFLATE_RATIO = 100;
+const MAX_ENVELOPE_DECODE_BYTES = 16 * 1024 * 1024;
 
 function zipEntries(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 22) return null;
   const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const hasPkHeader = buf[0] === 0x50 && buf[1] === 0x4b
+    && (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x01 || buf[2] === 0x07);
   const min = Math.max(0, buf.length - 65557);
   let eocd = -1;
-  for (let i = buf.length - 22; i >= min; i--) if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
-  if (eocd < 0) return null;
+  for (let i = buf.length - 22; i >= min; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50 && i + 22 + buf.readUInt16LE(i + 20) === buf.length) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0 && !hasPkHeader) return null;
+  const invalid = (reason) => ({ buf, entries: new Map(), duplicates: new Set(), invalid: true, reason });
+  if (buf.length > MAX_CONTAINER_BYTES) return invalid('container_too_large');
+  if (eocd < 0) return invalid('missing_eocd');
+  if (buf.readUInt16LE(eocd + 4) !== 0 || buf.readUInt16LE(eocd + 6) !== 0) return invalid('multidisk_unsupported');
   const count = buf.readUInt16LE(eocd + 10);
-  let p = buf.readUInt32LE(eocd + 16);
+  if (count === 0 || count !== buf.readUInt16LE(eocd + 8) || count === 0xffff) return invalid('invalid_entry_count');
+  if (count > MAX_ZIP_ENTRIES) return invalid('too_many_entries');
+  const cdSize = buf.readUInt32LE(eocd + 12);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  if (cdOffset === 0xffffffff || cdSize === 0xffffffff || cdOffset + cdSize !== eocd) return invalid('invalid_central_directory');
+  let p = cdOffset;
+  let totalUncompressed = 0;
   const out = new Map();
   const duplicates = new Set();
   for (let n = 0; n < count; n++) {
-    if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) return null;
-    const method = buf.readUInt16LE(p + 10), csize = buf.readUInt32LE(p + 20);
+    if (p + 46 > eocd || buf.readUInt32LE(p) !== 0x02014b50) return invalid('corrupt_central_header');
+    const flags = buf.readUInt16LE(p + 8);
+    const method = buf.readUInt16LE(p + 10);
+    const csize = buf.readUInt32LE(p + 20);
+    const usize = buf.readUInt32LE(p + 24);
     const nlen = buf.readUInt16LE(p + 28), xlen = buf.readUInt16LE(p + 30), clen = buf.readUInt16LE(p + 32);
     const local = buf.readUInt32LE(p + 42);
-    if (p + 46 + nlen + xlen + clen > buf.length) return null;
+    const centralEnd = p + 46 + nlen + xlen + clen;
+    if (centralEnd > eocd) return invalid('truncated_central_header');
+    if ((flags & 0x0008) !== 0 || csize === 0xffffffff || usize === 0xffffffff || local === 0xffffffff) return invalid('unsupported_zip_feature');
+    if (usize > MAX_ENTRY_BYTES) return invalid('entry_too_large');
+    if (method === 0 && csize !== usize) return invalid('stored_size_mismatch');
+    if (method === 8 && (csize === 0 || usize / csize > MAX_DEFLATE_RATIO)) return invalid('deflate_ratio_exceeded');
+    totalUncompressed += usize;
+    if (totalUncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES) return invalid('total_uncompressed_exceeded');
+    if (local + 30 > cdOffset || buf.readUInt32LE(local) !== 0x04034b50) return invalid('corrupt_local_header');
+    const dataStart = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+    if (dataStart + csize > cdOffset) return invalid('truncated_local_data');
     const name = buf.toString('utf8', p + 46, p + 46 + nlen);
     if (out.has(name)) duplicates.add(name);
-    out.set(name, { method, csize, local });
-    p += 46 + nlen + xlen + clen;
+    out.set(name, { method, csize, usize, local });
+    p = centralEnd;
   }
-  return { buf, entries: out, duplicates };
+  if (p !== eocd) return invalid('central_directory_trailing_bytes');
+  return { buf, entries: out, duplicates, invalid: false, reason: null };
 }
 function entryBytes(zip, name) {
+  if (!zip || zip.invalid) return null;
   const e = zip.entries.get(name);
   if (!e || e.local + 30 > zip.buf.length || zip.buf.readUInt32LE(e.local) !== 0x04034b50) return null;
   const start = e.local + 30 + zip.buf.readUInt16LE(e.local + 26) + zip.buf.readUInt16LE(e.local + 28);
   if (start + e.csize > zip.buf.length) return null;
+  if (!Number.isSafeInteger(e.usize) || e.usize < 0 || e.usize > MAX_ENTRY_BYTES) return null;
   const raw = zip.buf.subarray(start, start + e.csize);
-  return e.method === 0 ? raw : e.method === 8 ? zlib.inflateRawSync(raw, { maxOutputLength: 8 * 1024 * 1024 }) : null;
+  if (e.method === 0) return raw.length === e.usize ? raw : null;
+  if (e.method === 8) {
+    if (raw.length === 0 || e.usize / raw.length > MAX_DEFLATE_RATIO) return null;
+    const cap = Math.min(Math.max(1, e.usize), MAX_ENTRY_BYTES);
+    try {
+      const res = zlib.inflateRawSync(raw, { maxOutputLength: cap, info: true });
+      const inflated = res && res.buffer ? Buffer.from(res.buffer.buffer, res.buffer.byteOffset, res.buffer.byteLength) : null;
+      if (!inflated || inflated.length !== e.usize) return null;
+      if (res.engine && Number.isSafeInteger(res.engine.bytesWritten) && res.engine.bytesWritten !== raw.length) return null;
+      if (inflated.length / raw.length > MAX_DEFLATE_RATIO) return null;
+      return inflated;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 // Cheap, non-authoritative protection probe. Fails closed (protected: true) on
 // unreadable, corrupt, or duplicated kdna.json entries and on encrypted
@@ -102,13 +157,19 @@ function inspectProtectionProbe(bytes) {
     return { protected: false, reason: 'not_zip' };
   }
   const zip = zipEntries(bytes);
-  if (!zip || !zip.entries.has('kdna.json')) {
+  if (!zip) {
+    return { protected: false, reason: 'no_manifest' };
+  }
+  if (zip.invalid) {
+    return { protected: true, reason: 'unreadable_manifest', invalid_reason: zip.reason };
+  }
+  if (!zip.entries.has('kdna.json')) {
     return { protected: false, reason: 'no_manifest' };
   }
   if (zip.entries.has('protection.json')) {
     return { protected: true, reason: 'protection_json' };
   }
-  if (zip.duplicates.has('kdna.json') || zip.duplicates.has('protection.json')) {
+  if (zip.duplicates.has('kdna.json') || zip.duplicates.has('protection.json') || zip.duplicates.size > 0) {
     return { protected: true, reason: 'duplicate_manifest' };
   }
   if (zip.entries.has('payload.kdnab')) {
@@ -169,10 +230,12 @@ function isProtectedBytes(bytes) {
 
 // Non-authoritative pre-unlock manifest reader: reads ONLY unencrypted outer
 // kdna.json metadata and container entry names without touching payload.kdnab.
+// Fails closed (returns null) on invalid, over-limit, bomb, or duplicate-entry ZIPs.
 function readUnencryptedManifestSummary(bytes) {
   try {
     const zip = zipEntries(bytes);
-    if (!zip || !zip.entries.has('kdna.json')) return null;
+    if (!zip || zip.invalid || !zip.entries.has('kdna.json')) return null;
+    if (zip.duplicates.has('kdna.json') || zip.duplicates.has('protection.json') || zip.duplicates.size > 0) return null;
     const raw = entryBytes(zip, 'kdna.json');
     if (!raw) return null;
     const manifest = JSON.parse(raw.toString('utf8'));
@@ -405,8 +468,12 @@ async function readPasswordPrompt({
 // ---- protect / unprotect -----------------------------------------------------------
 async function protectAsset(plainBytes, passwordBytes, { expectedA, now } = {}) {
   try {
-    if (!(plainBytes instanceof Uint8Array) || !(passwordBytes instanceof Uint8Array) || passwordBytes.length === 0) return failure('KDNA_PROTECT_INPUT_INVALID');
-    if (isProtectedBytes(plainBytes)) return failure('KDNA_ALREADY_PROTECTED');
+    if (!(plainBytes instanceof Uint8Array) || plainBytes.length === 0 || !(passwordBytes instanceof Uint8Array) || passwordBytes.length === 0) return failure('KDNA_PROTECT_INPUT_INVALID');
+    if (plainBytes.length > MAX_CONTAINER_BYTES) return failure('KDNA_CONTAINER_TOO_LARGE', { limit_bytes: MAX_CONTAINER_BYTES, actual_bytes: plainBytes.length });
+    const probe = inspectProtectionProbe(plainBytes);
+    if (probe.invalid_reason) return failure('KDNA_CONTAINER_INVALID', { reason: probe.invalid_reason });
+    if (probe.reason === 'duplicate_manifest') return failure('KDNA_CONTAINER_INVALID', { reason: 'duplicate_manifest' });
+    if (probe.protected) return failure('KDNA_ALREADY_PROTECTED');
     const source = getSource();
     const A = expectedA || digestOf(plainBytes);
     const authority = source.createNativeSourceOperationAuthority(() => true);
@@ -429,8 +496,12 @@ async function protectAsset(plainBytes, passwordBytes, { expectedA, now } = {}) 
 async function unprotectAsset(protectedBytes, passwordBytes, { expectedA, now, slotIndex = 0 } = {}) {
   const clock = now || Date.now;
   try {
-    if (!(protectedBytes instanceof Uint8Array) || !(passwordBytes instanceof Uint8Array) || passwordBytes.length === 0) return failure('KDNA_UNPROTECT_INPUT_INVALID');
-    if (!isProtectedBytes(protectedBytes)) return failure('KDNA_NOT_PROTECTED');
+    if (!(protectedBytes instanceof Uint8Array) || protectedBytes.length === 0 || !(passwordBytes instanceof Uint8Array) || passwordBytes.length === 0) return failure('KDNA_UNPROTECT_INPUT_INVALID');
+    if (protectedBytes.length > MAX_CONTAINER_BYTES) return failure('KDNA_CONTAINER_TOO_LARGE', { limit_bytes: MAX_CONTAINER_BYTES, actual_bytes: protectedBytes.length });
+    const probe = inspectProtectionProbe(protectedBytes);
+    if (probe.invalid_reason) return failure('KDNA_CONTAINER_INVALID', { reason: probe.invalid_reason });
+    if (probe.reason === 'duplicate_manifest') return failure('KDNA_CONTAINER_INVALID', { reason: 'duplicate_manifest' });
+    if (!probe.protected) return failure('KDNA_NOT_PROTECTED');
     const source = getSource(), creation = getCreation();
     const A = expectedA || digestOf(protectedBytes);
     const authority = source.createNativeSourceOperationAuthority(() => true);
@@ -665,10 +736,10 @@ function inspectProtectedSourcePackCompatibility(protectedBytes) {
     return refuse('unreadable_protection_envelope', 'could not inspect protected container bytes before repacking');
   }
   const zip = zipEntries(protectedBytes);
-  if (!zip || !zip.entries.has('kdna.json')) {
+  if (!zip || zip.invalid || !zip.entries.has('kdna.json')) {
     return refuse('unreadable_protection_envelope', 'could not read protected container ZIP entries before repacking');
   }
-  if (zip.duplicates.has('kdna.json') || zip.duplicates.has('protection.json')) {
+  if (zip.duplicates.has('kdna.json') || zip.duplicates.has('protection.json') || zip.duplicates.size > 0) {
     return refuse('unsupported_protected_container_layout', 'protected container declares duplicate metadata entries; refusing fail-closed before repacking');
   }
 
@@ -917,10 +988,14 @@ function inspectProtectedSourcePackCompatibility(protectedBytes) {
 async function openProtectedSource(protectedBytes, passwordBytes, { expectedA, now, slotIndex = 0 } = {}) {
   const clock = now || Date.now;
   try {
-    if (!(protectedBytes instanceof Uint8Array) || !(passwordBytes instanceof Uint8Array) || passwordBytes.length === 0) {
+    if (!(protectedBytes instanceof Uint8Array) || protectedBytes.length === 0 || !(passwordBytes instanceof Uint8Array) || passwordBytes.length === 0) {
       return failure('KDNA_PROTECTED_INPUT_INVALID');
     }
-    if (!isProtectedBytes(protectedBytes)) return failure('KDNA_NOT_PROTECTED');
+    if (protectedBytes.length > MAX_CONTAINER_BYTES) return failure('KDNA_CONTAINER_TOO_LARGE', { limit_bytes: MAX_CONTAINER_BYTES, actual_bytes: protectedBytes.length });
+    const probe = inspectProtectionProbe(protectedBytes);
+    if (probe.invalid_reason) return failure('KDNA_CONTAINER_INVALID', { reason: probe.invalid_reason });
+    if (probe.reason === 'duplicate_manifest') return failure('KDNA_CONTAINER_INVALID', { reason: 'duplicate_manifest' });
+    if (!probe.protected) return failure('KDNA_NOT_PROTECTED');
     const source = getSource();
     const A = expectedA || digestOf(protectedBytes);
     const authority = source.createNativeSourceOperationAuthority(() => true);
@@ -974,9 +1049,10 @@ async function openProtectedSource(protectedBytes, passwordBytes, { expectedA, n
 async function packProtectedSource(protectedBytes, passwordBytes, editsInput, { expectedA, now, slotIndex = 0, prepareEdits = null } = {}) {
   const clock = now || Date.now;
   try {
-    if (!(protectedBytes instanceof Uint8Array) || !(passwordBytes instanceof Uint8Array) || passwordBytes.length === 0) {
+    if (!(protectedBytes instanceof Uint8Array) || protectedBytes.length === 0 || !(passwordBytes instanceof Uint8Array) || passwordBytes.length === 0) {
       return failure('KDNA_PROTECTED_INPUT_INVALID');
     }
+    if (protectedBytes.length > MAX_CONTAINER_BYTES) return failure('KDNA_CONTAINER_TOO_LARGE', { limit_bytes: MAX_CONTAINER_BYTES, actual_bytes: protectedBytes.length });
     if (!isProtectedBytes(protectedBytes)) return failure('KDNA_NOT_PROTECTED');
     const compatibility = inspectProtectedSourcePackCompatibility(protectedBytes);
     if (!compatibility.ok) {
@@ -1086,7 +1162,11 @@ async function admitProtectedWithPassword(bytes, passwordBytes, { now, slotIndex
   const sections = getSections(), read = getRead();
   let operation = null;
   try {
-    if (!(bytes instanceof Uint8Array) || !(passwordBytes instanceof Uint8Array) || passwordBytes.length === 0) return failure('KDNA_PROTECTED_INPUT_INVALID');
+    if (!(bytes instanceof Uint8Array) || bytes.length === 0 || !(passwordBytes instanceof Uint8Array) || passwordBytes.length === 0) return failure('KDNA_PROTECTED_INPUT_INVALID');
+    if (bytes.length > MAX_CONTAINER_BYTES) return failure('KDNA_CONTAINER_TOO_LARGE', { limit_bytes: MAX_CONTAINER_BYTES, actual_bytes: bytes.length });
+    const probe = inspectProtectionProbe(bytes);
+    if (probe.invalid_reason) return failure('KDNA_CONTAINER_INVALID', { reason: probe.invalid_reason });
+    if (probe.reason === 'duplicate_manifest') return failure('KDNA_CONTAINER_INVALID', { reason: 'duplicate_manifest' });
     const request = wholeRequest();
     if (request.channel !== 'admitted_request') return failure('KDNA_PROTECTED_REQUEST_REJECTED');
     const authority = sections.createProtectedPayloadReadAuthority(() => true);
@@ -1169,4 +1249,10 @@ module.exports = {
   resolvePasswordCmd,
   POLICY_ID,
   UNSUPPORTED_KEY_SLOT_CODE,
+  MAX_CONTAINER_BYTES,
+  MAX_ENTRY_BYTES,
+  MAX_TOTAL_UNCOMPRESSED_BYTES,
+  MAX_ZIP_ENTRIES,
+  MAX_DEFLATE_RATIO,
+  MAX_ENVELOPE_DECODE_BYTES,
 };
