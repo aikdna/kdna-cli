@@ -1849,6 +1849,7 @@ function buildHubManifest({
   sysWarnings = null,
   closure = null,
   craftAdvisories = [],
+  craftCheck = null,
   cliVersion,
   owner,
   slug,
@@ -1939,6 +1940,7 @@ function buildHubManifest({
   const relationCount = relationships.length;
   const conflictCount = relationships.filter(r => (r?.kind?.term ?? r?.kind) === 'conflict').length;
   const sysWarnCount = Number.isInteger(sysWarnings?.warning_count) ? sysWarnings.warning_count : 0;
+  const craftErrorCount = Number.isInteger(craftCheck?.error_count) ? craftCheck.error_count : 0;
   const closureStatus = closure?.status ?? 'unknown';
   const maxClosure = closure?.max_closure_judgment_count;
   const maxCatalogRatio = closure?.max_catalog_ratio;
@@ -1957,6 +1959,17 @@ function buildHubManifest({
         closure_status: closureStatus,
         system_warnings: sysWarnings?.warnings ?? [],
         cascade_warnings: closure?.cascade_warnings ?? [],
+      },
+    );
+  }
+  if (craftErrorCount > 0) {
+    return fail(
+      'KDNA_HUB_MANIFEST_LINT_FAILED',
+      'craft_errors_present',
+      `KDNA Hub requires 0 CRAFT_CHECKED blocking errors (observed craft_error_count=${craftErrorCount}). Run \`kdna lint <asset.kdna> --allow-read --format human\` to inspect.`,
+      {
+        craft_error_count: craftErrorCount,
+        craft_errors: Array.isArray(craftCheck?.errors) ? craftCheck.errors : [],
       },
     );
   }

@@ -11,7 +11,7 @@ const {
 } = require('./draft.js');
 const {
   systemWarnings, affectedByChange, analyzeClosureCascades, scanStalenessSpans,
-  runTraceCheck, evaluateCraftChecks, QUALITY_CONTRACT,
+  runTraceCheck, evaluateCraftChecks, evaluateTierBAdvisories, QUALITY_CONTRACT,
 } = require('./lint-core.js');
 const {
   validateAttributionTrace, validateProposalEnvelope, compileProposalsFromAttribution,
@@ -142,23 +142,583 @@ const RAW_PROJECTED_CEILING = 32_000_000;
 const READ_MODES = Object.freeze(['catalog', 'overview', 'whole_asset', 'exact_selection', 'expand']);
 const READ_ALL_MAX_JUDGMENTS = 25;
 const READ_ALL_MAX_BYTES = 32768;
+const PRECEDENCE_NOTICE = (() => {
+  const cv = loadCompactView();
+  const candidate = cv?.REALITY_FIRST_PREAMBLE;
+  if (typeof candidate === 'string' && candidate.startsWith('Reality > File:') && !candidate.includes('current codebase')) {
+    return candidate;
+  }
+  return REALITY_PRECEDENCE_HEADER;
+})();
 const PRECEDENCE_NOTICE_FIELD_BYTES = Buffer.byteLength(
-  `"precedence_notice":${JSON.stringify(REALITY_PRECEDENCE_HEADER)},`,
+  `"precedence_notice":${JSON.stringify(PRECEDENCE_NOTICE)},`,
   'utf8',
 );
+
+function utf8JsonBytes(value) {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8');
+}
 
 function withPrecedenceNotice(obj) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
   if (Object.hasOwn(obj, 'precedence_notice')) return obj;
-  return { precedence_notice: REALITY_PRECEDENCE_HEADER, ...obj };
+  return { precedence_notice: PRECEDENCE_NOTICE, ...obj };
 }
 
-function adjustBudgetErrForPrecedence(err) {
-  if (!err || typeof err !== 'object') return err;
+function isDoubleSerializedJsonString(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return false;
+  try {
+    const inner = JSON.parse(trimmed);
+    return inner !== null && typeof inner === 'object';
+  } catch {
+    return false;
+  }
+}
+
+function buildDoubleSerializedRejection(filePath) {
   return {
-    ...err,
-    ...(Number.isSafeInteger(err.requiredBytes) ? { requiredBytes: err.requiredBytes + PRECEDENCE_NOTICE_FIELD_BYTES } : {}),
-    ...(Number.isSafeInteger(err.floorBytes) ? { floorBytes: err.floorBytes + PRECEDENCE_NOTICE_FIELD_BYTES } : {}),
+    status: 'rejected',
+    code: 'KDNA_DRAFT_DOUBLE_SERIALIZED',
+    ...(filePath ? { file: filePath } : {}),
+    diagnostic: {
+      field: '/',
+      reason: 'double_serialized_json_string',
+      hint: 'The JSON file contains a JSON-encoded string ("{\\"...\\"}") instead of a raw JSON object. Unwrap one JSON.parse() layer (write the JSON object directly without double-stringifying) and retry.',
+    },
+    action_authorized: false,
+    creation_accepted: false,
+  };
+}
+
+function isIncrementedVersionWithoutLineage(version, { previousVersion = null, historyCount = 0 } = {}) {
+  const v = typeof version === 'string' ? version.trim() : '';
+  if (!v) return false;
+  if (previousVersion && v !== previousVersion) return true;
+  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(v);
+  if (!m) return false;
+  const major = Number(m[1]), minor = Number(m[2]), patch = Number(m[3]);
+  if (major > 1 || (major === 1 && (minor > 0 || patch > 0))) return true;
+  if (historyCount > 0 && v !== '0.1.0' && v !== '1.0.0') return true;
+  return false;
+}
+
+function buildRevisionGuidance({ version, previousVersion = null, lineage = [], command = 'create', historyCount = 0 } = {}) {
+  if (Array.isArray(lineage) && lineage.length > 0) return null;
+  if (!isIncrementedVersionWithoutLineage(version, { previousVersion, historyCount })) return null;
+  return {
+    code: 'KDNA_REVISION_LINEAGE_MISSING',
+    missing_lineage: true,
+    version,
+    ...(previousVersion ? { previous_version: previousVersion } : {}),
+    path_contract: {
+      draft_revision: 'Revise drafts in place with `kdna draft-patch <draft.json> --patch <patch.json> --in-place --auto-lineage` (preserving asset_uid/created_at) instead of creating ad-hoc `-r2`/`-v0.2.0` shadow copies.',
+      live_container_update: 'Pack a candidate `.kdna` and promote atomically onto the canonical live path with `kdna activate <candidate.kdna> --target <live.kdna>` (which archives the prior version read-only) rather than leaving stray shadow files beside the live asset.',
+      archival_save_as: 'Use versioned save-as filenames only for intentional immutable release archives (for example `<slug>-<semver>.kdna`), never ad-hoc `-r2` scratch duplicates.',
+    },
+    lineage_hint: command === 'draft-patch'
+      ? 'Pass `--auto-lineage` to `kdna draft-patch` (or set `patch.asset.lineage`) when incrementing `asset.version` so version ancestry is recorded.'
+      : 'Record prior version ancestry in `asset.lineage` (e.g. `[{ source_asset_id, source_version, relationship: "revised_from" }]`) before packing incremented versions (or use `kdna draft-patch --auto-lineage`).',
+  };
+}
+
+function buildSyntheticInputFromView(view, outerSummary = null, outerManifest = null) {
+  const nodes = Array.isArray(view?.ir?.nodes) ? view.ir.nodes : [];
+  const decl = nodes.find(n => n?.role === 'asset_declaration')?.value ?? {};
+  const exampleResultsByOwner = new Map();
+  for (const n of nodes) {
+    if (n?.role === 'example_result' && n.value && typeof n.owner?.id === 'string') {
+      if (!exampleResultsByOwner.has(n.owner.id)) exampleResultsByOwner.set(n.owner.id, []);
+      exampleResultsByOwner.get(n.owner.id).push(n.value);
+    }
+  }
+  const examples = nodes
+    .filter(n => n?.role === 'example' && n.value)
+    .map(n => {
+      const val = n.value;
+      if (Array.isArray(val.results) && val.results.length > 0) return val;
+      const attached = exampleResultsByOwner.get(val.id);
+      return attached ? { ...val, results: attached } : val;
+    });
+  const sharedDeclarations = nodes.filter(n => n?.role === 'shared_declaration' && n.value).map(n => n.value);
+  const reasons = nodes.filter(n => n?.role === 'reason' && n.value).map(n => n.value);
+  const extraExceptions = nodes.filter(n => n?.role === 'exception' && n.value).map(n => n.value);
+  const extraRelationships = nodes.filter(n => n?.role === 'relationship' && n.value).map(n => n.value);
+  const syntheticInput = {
+    manifest: {
+      asset_id: view?.asset?.asset_id ?? outerSummary?.asset?.asset_id ?? outerManifest?.asset_id ?? null,
+      version: view?.asset?.asset_version ?? outerSummary?.asset?.asset_version ?? outerManifest?.version ?? null,
+      title: outerSummary?.asset?.title ?? outerManifest?.title ?? decl.title ?? null,
+      summary: outerSummary?.asset?.summary ?? outerManifest?.summary ?? decl.summary ?? null,
+      languages: view?.asset?.languages ?? outerSummary?.asset?.languages ?? outerManifest?.languages ?? [],
+      lineage: Array.isArray(outerManifest?.lineage) ? outerManifest.lineage : [],
+      updated_at: outerSummary?.asset?.updated_at ?? outerManifest?.updated_at ?? null,
+    },
+    payload: {
+      scope: decl.scope ?? null,
+      declarations: decl.declarations ?? {},
+      shared_declarations: sharedDeclarations,
+      conditions: nodes.filter(n => n?.role === 'condition' && n.value).map(n => n.value),
+      exceptions: Array.isArray(decl.exceptions) ? decl.exceptions : [],
+      sources: nodes.filter(n => n?.role === 'source' && n.value).map(n => n.value),
+      source_uses: nodes.filter(n => n?.role === 'source_use' && n.value).map(n => n.value),
+      relationships: Array.isArray(view?.ir?.relationships) ? view.ir.relationships : [],
+      reasons,
+      examples,
+      extensions: Array.isArray(decl.extensions) ? decl.extensions : [],
+      judgments: nodes.filter(n => n?.role === 'judgment' && n.value).map(n => n.value),
+    },
+  };
+  return { syntheticInput, extraExceptions, extraRelationships, extraReasons: reasons, extraExamples: examples };
+}
+
+function collectSelectedExamplesFromView(viewObj, selectedIds) {
+  if (!viewObj || !Array.isArray(viewObj?.ir?.nodes) || !Array.isArray(selectedIds) || selectedIds.length === 0) return [];
+  const selectedSet = new Set(selectedIds);
+  const resultsByExample = new Map();
+  for (const n of viewObj.ir.nodes) {
+    if (n?.role === 'example_result' && n.value && typeof n.owner?.id === 'string') {
+      if (!resultsByExample.has(n.owner.id)) resultsByExample.set(n.owner.id, []);
+      resultsByExample.get(n.owner.id).push(n.value);
+    }
+  }
+  const out = [];
+  const seen = new Set();
+  for (const n of viewObj.ir.nodes) {
+    if (n?.role !== 'example' || !n.value || typeof n.value !== 'object') continue;
+    const ex = n.value;
+    const exId = ex.id ?? n.target?.id ?? n.id;
+    if (!exId || seen.has(exId)) continue;
+    const adopted = Array.isArray(ex.adopted_judgments) ? ex.adopted_judgments : [];
+    if (!adopted.some(a => typeof a?.judgment_id === 'string' && selectedSet.has(a.judgment_id))) continue;
+    seen.add(exId);
+    const copy = structuredClone(ex);
+    if ((!Array.isArray(copy.results) || copy.results.length === 0) && resultsByExample.has(exId)) {
+      copy.results = structuredClone(resultsByExample.get(exId));
+    }
+    out.push(copy);
+  }
+  return out;
+}
+
+function pruneInlinedExamplesFromDeferredSummary(deferredSummary, inlinedIds) {
+  if (!deferredSummary || typeof deferredSummary !== 'object' || !(inlinedIds instanceof Set) || inlinedIds.size === 0) {
+    return deferredSummary;
+  }
+  const rawItems = Array.isArray(deferredSummary.items) ? deferredSummary.items : [];
+  const kept = rawItems.filter(item => !(item?.kind === 'example' && inlinedIds.has(item.id)));
+  const removedCount = rawItems.length - kept.length;
+  if (removedCount === 0) return deferredSummary;
+  const counts = deferredSummary.counts_by_kind && typeof deferredSummary.counts_by_kind === 'object'
+    ? { ...deferredSummary.counts_by_kind }
+    : {};
+  if (typeof counts.example === 'number') {
+    counts.example = Math.max(0, counts.example - removedCount);
+    if (counts.example === 0) delete counts.example;
+  }
+  const nextTotal = Math.max(0, (deferredSummary.total ?? rawItems.length) - removedCount);
+  if (nextTotal === 0 && !(deferredSummary.revisions_omitted > 0)) return undefined;
+  return {
+    ...deferredSummary,
+    total: nextTotal,
+    counts_by_kind: counts,
+    items: kept,
+  };
+}
+
+function injectSelectedExamplesIntoCompact(compactObj, selectedExamples) {
+  if (!compactObj || typeof compactObj !== 'object' || !Array.isArray(selectedExamples) || selectedExamples.length === 0) {
+    return compactObj;
+  }
+  const existing = Array.isArray(compactObj.examples) ? compactObj.examples : [];
+  const existingIds = new Set(existing.map(e => e?.id).filter(Boolean));
+  const merged = [...existing];
+  for (const ex of selectedExamples) {
+    if (!existingIds.has(ex.id)) {
+      existingIds.add(ex.id);
+      merged.push(ex);
+    }
+  }
+  const next = { ...compactObj, examples: merged };
+  if (next.deferred_summary) {
+    const pruned = pruneInlinedExamplesFromDeferredSummary(next.deferred_summary, existingIds);
+    if (pruned === undefined) delete next.deferred_summary;
+    else next.deferred_summary = pruned;
+  }
+  return next;
+}
+
+function injectSelectedExamplesIntoBody(bodyObj, selectedExamples) {
+  if (!bodyObj || typeof bodyObj !== 'object' || !bodyObj.content || !Array.isArray(selectedExamples) || selectedExamples.length === 0) {
+    return bodyObj;
+  }
+  const closure = Array.isArray(bodyObj.content.closure) ? [...bodyObj.content.closure] : [];
+  const existingIds = new Set(
+    closure.filter(n => n?.role === 'example').map(n => n?.value?.id ?? n?.target?.id).filter(Boolean),
+  );
+  for (const ex of selectedExamples) {
+    if (!existingIds.has(ex.id)) {
+      existingIds.add(ex.id);
+      closure.push({ role: 'example', target: { kind: 'example', id: ex.id }, value: ex });
+    }
+  }
+  const nextContent = { ...bodyObj.content, closure };
+  if (nextContent.deferred_summary) {
+    const pruned = pruneInlinedExamplesFromDeferredSummary(nextContent.deferred_summary, existingIds);
+    if (pruned === undefined) delete nextContent.deferred_summary;
+    else nextContent.deferred_summary = pruned;
+  }
+  return { ...bodyObj, content: nextContent };
+}
+
+function buildFullReadHint({ mode, omittedFields, obj }) {
+  const hasExamples = omittedFields.includes('examples');
+  const hasDegrade = Boolean(obj?.truncation_diagnostic);
+  const hasFolded = omittedFields.includes('folded_transitive_judgments');
+  const parts = [];
+  if (hasDegrade) {
+    const needed = obj.truncation_diagnostic.untruncated_bytes;
+    parts.push(`Increase --budget${needed ? ` (untruncated requires ${needed} bytes)` : ''} or omit --budget-strategy degrade for complete output.`);
+  }
+  if (hasExamples && mode === 'exact_selection') {
+    parts.push('Pass --include-examples with --mode exact_selection (or --expand-target example:<id>) to inline linked examples.');
+  }
+  if (hasFolded) {
+    parts.push('Omit --max-inline-brake-hops or use --expand-target judgment:<id> to inspect folded closure peers.');
+  }
+  if (mode === 'whole_asset' && !hasDegrade) {
+    parts.push('Use --mode exact_selection --judgment-id <id>, --expand-target <kind>:<id>, or --view raw to inspect deferred entries.');
+  }
+  if (parts.length === 0) {
+    parts.push(`Use --expand-target <kind>:<id> or --view raw to inspect omitted fields (${omittedFields.join(', ')}).`);
+  }
+  return parts.join(' ');
+}
+
+function attachTruncationMetadata(obj, { mode, rawResult = null, viewObj = null, isOverview = false } = {}) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
+  const effectiveMode = isOverview ? 'overview' : (mode ?? rawResult?.envelope?.mode ?? (Array.isArray(obj.catalog) && !obj.judgments ? 'catalog' : (obj.expanded_target ? 'expand' : 'exact_selection')));
+  const omittedSet = new Set(Array.isArray(obj.omitted_fields) ? obj.omitted_fields.filter(s => typeof s === 'string' && s) : []);
+
+  // Collect RFC-0005 degrade omissions
+  if (Array.isArray(obj.truncation_diagnostic?.omitted)) {
+    for (const tierEntry of obj.truncation_diagnostic.omitted) {
+      for (const f of (Array.isArray(tierEntry?.fields) ? tierEntry.fields : [])) {
+        if (typeof f === 'string' && f) omittedSet.add(f);
+      }
+    }
+  }
+  // Collect folded transitive peers
+  if (Array.isArray(obj.folded_transitive_judgments) && obj.folded_transitive_judgments.length > 0) {
+    omittedSet.add('folded_transitive_judgments');
+  }
+
+  const rawOmissions = Array.isArray(rawResult?.envelope?.content?.omissions) ? rawResult.envelope.content.omissions : [];
+
+  if (effectiveMode === 'catalog') {
+    if (obj.deferred_summary?.truncated === true) omittedSet.add('deferred_summary.items');
+  } else if (effectiveMode === 'overview') {
+    // Overview contract intentionally returns headers; only degraded/upstream omissions count.
+  } else if (effectiveMode === 'exact_selection') {
+    const selectedIds = Array.isArray(obj.judgments)
+      ? obj.judgments.map(j => j?.id).filter(Boolean)
+      : (Array.isArray(obj.content?.selected?.judgment_ids)
+        ? obj.content.selected.judgment_ids
+        : (obj.content?.selected?.judgment_id ? [obj.content.selected.judgment_id] : []));
+    const linkedExamples = collectSelectedExamplesFromView(viewObj, selectedIds);
+    const inlineExampleIds = new Set(
+      Array.isArray(obj.examples)
+        ? obj.examples.map(e => e?.id).filter(Boolean)
+        : (Array.isArray(obj.content?.closure)
+          ? obj.content.closure.filter(n => n?.role === 'example').map(n => n?.value?.id ?? n?.target?.id).filter(Boolean)
+          : []),
+    );
+    if (linkedExamples.some(ex => !inlineExampleIds.has(ex.id))) {
+      omittedSet.add('examples');
+    }
+    if (Array.isArray(obj.declarations?.shared_declarations) && obj.declarations.shared_declarations.some(sd => sd?.deferred === true)) {
+      omittedSet.add('shared_declarations.worldview');
+    }
+    if (Array.isArray(obj.materials) && obj.materials.some(m => m?.deferred === true)) {
+      omittedSet.add('materials');
+    }
+    if (Array.isArray(obj.sources) && obj.sources.some(s => s?.deferred === true)) {
+      omittedSet.add('sources');
+    }
+    if (obj.deferred_summary?.revisions_omitted > 0) {
+      omittedSet.add('revisions');
+    }
+    const hasReducedPeer = (Array.isArray(obj.related_judgments) && obj.related_judgments.some(rj => rj?.state === 'reduced'))
+      || (Array.isArray(obj.content?.closure) && obj.content.closure.some(n => n?.role === 'judgment' && (n?.state === 'reduced' || n?.body_delivery === 'deferred')));
+    if (hasReducedPeer) {
+      omittedSet.add('related_judgments.reduced_fields');
+    }
+  } else if (effectiveMode === 'whole_asset') {
+    const closureNodes = Array.isArray(obj.content?.closure) ? obj.content.closure : [];
+    const declNodes = Array.isArray(obj.content?.declarations) ? obj.content.declarations : [];
+    const assetIdx = Array.isArray(rawResult?.envelope?.content?.asset_index) ? rawResult.envelope.content.asset_index : [];
+    if (
+      closureNodes.some(n => n?.body_delivery === 'deferred' || n?.state === 'reduced')
+      || declNodes.some(n => n?.body_delivery === 'deferred' || n?.state === 'reduced')
+      || assetIdx.some(e => e?.target?.kind === 'judgment' && e?.body_delivery === 'deferred')
+    ) {
+      omittedSet.add('judgment_bodies');
+    }
+    if (assetIdx.some(e => e?.target?.kind === 'example' && e?.body_delivery === 'deferred') || (obj.deferred_summary?.counts_by_kind?.example > 0)) {
+      omittedSet.add('examples');
+    }
+    if (assetIdx.some(e => e?.target?.kind === 'revision' && e?.body_delivery === 'deferred') || (obj.deferred_summary?.counts_by_kind?.revision > 0)) {
+      omittedSet.add('revisions');
+    }
+    for (const om of rawOmissions) {
+      if (om?.state === 'explicitly_omitted' && typeof om.field === 'string' && om.field) omittedSet.add(om.field);
+    }
+  } else if (effectiveMode === 'expand') {
+    if (Array.isArray(obj.missing) && obj.missing.length > 0) omittedSet.add('missing_target');
+    for (const om of rawOmissions) {
+      if (om?.state === 'explicitly_omitted' && typeof om.field === 'string' && om.field) omittedSet.add(om.field);
+    }
+  }
+
+  const omitted_fields = [...omittedSet].sort();
+  const truncated = Boolean(obj.truncated === true || omitted_fields.length > 0);
+  if (!truncated) {
+    const out = { ...obj, truncated: false, omitted_fields: [] };
+    delete out.full_read_hint;
+    return out;
+  }
+  const upstreamHint = typeof obj.full_read_hint === 'string' && obj.full_read_hint.trim() ? obj.full_read_hint.trim() : null;
+  let full_read_hint = upstreamHint ?? buildFullReadHint({ mode: effectiveMode, omittedFields: omitted_fields, obj });
+  if (upstreamHint && omitted_fields.includes('examples') && effectiveMode === 'exact_selection' && !upstreamHint.includes('--include-examples')) {
+    full_read_hint = `${upstreamHint} Pass --include-examples with --mode exact_selection to inline linked examples.`;
+  }
+  return {
+    ...obj,
+    truncated: true,
+    omitted_fields,
+    full_read_hint,
+  };
+}
+
+function convergeDiagnosticBytes(obj, { budgetBytes = undefined, untruncatedBytes = undefined } = {}) {
+  if (!obj || typeof obj !== 'object' || !obj.truncation_diagnostic) {
+    return utf8JsonBytes(obj);
+  }
+  const diag = { ...obj.truncation_diagnostic };
+  if (budgetBytes !== undefined) diag.budget_bytes = budgetBytes;
+  if (untruncatedBytes !== undefined) diag.untruncated_bytes = untruncatedBytes;
+  obj.truncation_diagnostic = diag;
+  let bytes = utf8JsonBytes(obj);
+  for (let i = 0; i < 6; i++) {
+    obj.truncation_diagnostic.actual_bytes = bytes;
+    const next = utf8JsonBytes(obj);
+    if (next === bytes) break;
+    bytes = next;
+  }
+  return bytes;
+}
+
+function convergeFloorBytes(floorObj, untruncatedBytes) {
+  const probe = structuredClone(floorObj);
+  if (!probe.truncation_diagnostic) return utf8JsonBytes(probe);
+  probe.truncation_diagnostic.untruncated_bytes = untruncatedBytes;
+  let est = utf8JsonBytes(probe);
+  for (let i = 0; i < 6; i++) {
+    probe.truncation_diagnostic.budget_bytes = est;
+    probe.truncation_diagnostic.actual_bytes = est;
+    const next = utf8JsonBytes(probe);
+    if (next === est) break;
+    est = next;
+  }
+  return est;
+}
+
+// Fixed-point budget wrapper around upstream @aikdna/kdna-read compact/overview projections.
+// Works seamlessly against both 0.14.0 (CLI injects precedence_notice & C1 fields) and
+// Wave 2 kdna-read (upstream embeds them), guaranteeing zero double-charging and exact
+// agreement between budget.floor_bytes, truncation_diagnostic.actual_bytes, and true UTF-8 length.
+function runUpstreamWithBudget({ invoke, decorate, limit, budgetStrategy, hasExamples = false, attachExamples = null }) {
+  const fullInnerRaw = invoke(undefined, 'reject', hasExamples);
+  const fullInner = (hasExamples && typeof attachExamples === 'function')
+    ? attachExamples(fullInnerRaw)
+    : fullInnerRaw;
+  const fullDecorated = decorate(fullInner);
+  const fullBytes = utf8JsonBytes(fullDecorated);
+  if (limit === null || limit === undefined || fullBytes <= limit) {
+    return { ok: true, payload: fullDecorated };
+  }
+  if (budgetStrategy !== 'degrade') {
+    return {
+      ok: false,
+      err: { code: 'READ_BUDGET_INSUFFICIENT', requiredBytes: fullBytes },
+    };
+  }
+
+  const baseNoExInner = hasExamples ? invoke(undefined, 'reject', false) : fullInnerRaw;
+  // If caller attached --include-examples (Tier 4 extra), drop examples FIRST under degrade!
+  if (hasExamples) {
+    const baseProbe = structuredClone(baseNoExInner);
+    baseProbe.truncation_diagnostic = {
+      code: 'READ_COMPACT_DEGRADED',
+      policy: 'rfc-0005-safety-first',
+      budget_bytes: limit,
+      untruncated_bytes: fullBytes,
+      actual_bytes: 0,
+      tiers_applied: ['tier4_examples_and_background_materials'],
+      omitted: [{ tier: 4, fields: ['examples'] }],
+      safety_floor_preserved: true,
+    };
+    const reDecorated = decorate(baseProbe);
+    const bytesAfterExampleDrop = convergeDiagnosticBytes(reDecorated, { budgetBytes: limit, untruncatedBytes: fullBytes });
+    if (bytesAfterExampleDrop <= limit) {
+      return { ok: true, payload: reDecorated };
+    }
+  }
+
+  const mergeDroppedExampleTier = (obj) => {
+    if (!hasExamples || !obj || typeof obj !== 'object') return obj;
+    if (!obj.truncation_diagnostic) {
+      obj.truncation_diagnostic = {
+        code: 'READ_COMPACT_DEGRADED',
+        policy: 'rfc-0005-safety-first',
+        budget_bytes: limit,
+        untruncated_bytes: fullBytes,
+        actual_bytes: 0,
+        tiers_applied: ['tier4_examples_and_background_materials'],
+        omitted: [{ tier: 4, fields: ['examples'] }],
+        safety_floor_preserved: true,
+      };
+      return obj;
+    }
+    const diag = { ...obj.truncation_diagnostic };
+    const tiers = Array.isArray(diag.tiers_applied) ? [...diag.tiers_applied] : [];
+    const omitted = Array.isArray(diag.omitted) ? diag.omitted.map(o => ({ ...o, fields: [...(o.fields ?? [])] })) : [];
+    if (!tiers.includes('tier4_examples_and_background_materials')) {
+      tiers.push('tier4_examples_and_background_materials');
+    }
+    const t4 = omitted.find(o => o.tier === 4);
+    if (t4) {
+      if (!t4.fields.includes('examples')) t4.fields.unshift('examples');
+    } else {
+      omitted.push({ tier: 4, fields: ['examples'] });
+    }
+    obj.truncation_diagnostic = { ...diag, tiers_applied: tiers, omitted };
+    return obj;
+  };
+
+  const prepareDecoratedDegraded = (degInner) => {
+    mergeDroppedExampleTier(degInner);
+    if (degInner?.truncation_diagnostic) {
+      degInner.truncation_diagnostic = {
+        ...degInner.truncation_diagnostic,
+        budget_bytes: limit,
+        untruncated_bytes: fullBytes,
+      };
+    }
+    return decorate(degInner);
+  };
+
+  const innerBaseBytes = utf8JsonBytes(baseNoExInner);
+  const decoratedBase = decorate(baseNoExInner);
+  const decoratedBaseBytes = utf8JsonBytes(decoratedBase);
+  let overhead = Math.max(0, decoratedBaseBytes - innerBaseBytes);
+  if (decoratedBase?.truncated !== true) overhead += 120;
+
+  let lastFloorErr = null;
+  let lastAttemptInnerLimit = null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const innerLimit = Math.max(0, limit - overhead);
+    lastAttemptInnerLimit = innerLimit;
+    try {
+      const degInner = invoke(innerLimit, 'degrade', false);
+      const degFinal = prepareDecoratedDegraded(degInner);
+      const actual = convergeDiagnosticBytes(degFinal, { budgetBytes: limit, untruncatedBytes: fullBytes });
+      if (actual <= limit) {
+        return { ok: true, payload: degFinal };
+      }
+      overhead += (actual - limit) + 16;
+    } catch (err) {
+      if (err?.code !== 'READ_BUDGET_INSUFFICIENT') throw err;
+      lastFloorErr = err;
+      break;
+    }
+  }
+
+  // Reached Tier-0 safety floor: obtain exact degraded floor object from upstream at err.floorBytes
+  // so budget.floor_bytes === truncation_diagnostic.actual_bytes === true serialized byte length!
+  let floorInner = null;
+  let floorFinal = null;
+  if (Number.isSafeInteger(lastFloorErr?.floorBytes)) {
+    try {
+      floorInner = invoke(lastFloorErr.floorBytes, 'degrade', false);
+      floorFinal = prepareDecoratedDegraded(floorInner);
+    } catch {
+      floorInner = null;
+      floorFinal = null;
+    }
+  }
+  if (floorFinal && floorInner) {
+    // If initial overhead guess was slightly too conservative, check once with exact measured overhead
+    // so we don't jump past a higher tier that actually fits within limit.
+    const realOverhead = Math.max(0, utf8JsonBytes(floorFinal) - utf8JsonBytes(floorInner));
+    const relaxedInnerLimit = Math.max(0, limit - realOverhead);
+    if (lastAttemptInnerLimit !== null && relaxedInnerLimit > lastAttemptInnerLimit) {
+      try {
+        const retryInner = invoke(relaxedInnerLimit, 'degrade', false);
+        const retryFinal = prepareDecoratedDegraded(retryInner);
+        const retryActual = convergeDiagnosticBytes(retryFinal, { budgetBytes: limit, untruncatedBytes: fullBytes });
+        if (retryActual <= limit) {
+          return { ok: true, payload: retryFinal };
+        }
+      } catch (err) {
+        if (err?.code !== 'READ_BUDGET_INSUFFICIENT') throw err;
+      }
+    }
+    const exactFloorBytes = convergeFloorBytes(floorFinal, fullBytes);
+    if (exactFloorBytes <= limit) {
+      const actualAtLimit = convergeDiagnosticBytes(floorFinal, { budgetBytes: limit, untruncatedBytes: fullBytes });
+      if (actualAtLimit <= limit) {
+        return { ok: true, payload: floorFinal };
+      }
+    }
+    const diag = {
+      ...(floorFinal.truncation_diagnostic ?? {}),
+      budget_bytes: limit,
+      untruncated_bytes: fullBytes,
+      actual_bytes: exactFloorBytes,
+    };
+    return {
+      ok: false,
+      err: {
+        code: 'READ_BUDGET_INSUFFICIENT',
+        requiredBytes: fullBytes,
+        floorBytes: exactFloorBytes,
+        truncation_diagnostic: diag,
+      },
+    };
+  }
+
+  // Fallback when upstream did not provide floorBytes
+  const fallbackFloor = Number.isSafeInteger(lastFloorErr?.floorBytes)
+    ? lastFloorErr.floorBytes + Math.max(0, decoratedBaseBytes - innerBaseBytes)
+    : fullBytes;
+  const fallbackDiag = lastFloorErr?.truncation_diagnostic
+    ? {
+        ...lastFloorErr.truncation_diagnostic,
+        budget_bytes: limit,
+        untruncated_bytes: fullBytes,
+        actual_bytes: fallbackFloor,
+      }
+    : undefined;
+  return {
+    ok: false,
+    err: {
+      code: 'READ_BUDGET_INSUFFICIENT',
+      requiredBytes: fullBytes,
+      floorBytes: fallbackFloor,
+      ...(fallbackDiag ? { truncation_diagnostic: fallbackDiag } : {}),
+    },
   };
 }
 const independentStates = () => ({ writer: 'not_evaluated', confirmation: 'not_evaluated', read_permission: 'not_evaluated', action_authorization: 'not_evaluated' });
@@ -187,20 +747,25 @@ const COMMAND_HELP = {
   ],
   lint: [
     'kdna lint <file.kdna | draft.json | authored.json> [--closure|--no-closure] [--trace-check]',
-    '  [--staleness [--as-of <YYYY-MM-DD>] [--stale-after-days <N>]] [--format-only]',
+    '  [--staleness [--as-of <YYYY-MM-DD>] [--stale-after-days <N>]] [--format-only] [--require-craft-clean]',
     '  [--fail-on error|system|advisory] [--allow-read] [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
     '  Three-tier read-only check: FORMAT_VALID (container/digests/schema), CRAFT_CHECKED (8 deterministic',
     '  prose/semantic rules, exit 1 on blocking errors unless --format-only), and HUMAN_APPROVED (always',
     '  not_evaluated — requires named human review outside Runtime). Also runs Tier B 5-class system-integrity',
-    '  graph warnings, mandatory closure cascade analysis, opt-in --trace-check, and opt-in Tier C',
-    '  --staleness span locators. Never quotes .kdna prose without --allow-read.',
+    '  graph warnings, calibrated closure cascade & 2-3 ID blast-radius analysis with top_amplifying_edges/fix_hint,',
+    '  dual-metric multi-language catalog budget & disclaimer-echo advisories, opt-in --trace-check, and opt-in',
+    '  Tier C --staleness span locators. Never leaks .kdna prose or IDs without --allow-read.',
   ],
   create: [
     'kdna create --draft <draft.json> --output <new-asset.kdna> [--compression none|rfc0024-tier0|rfc0024-tier1] [--allow-compressed-protected] [--format json|human] [--no-checksums]',
     '  Same as compile then create in one step, embedding checksums.json by default.',
     'kdna create <authored.json> --output <new-asset.kdna> [--compression none|rfc0024-tier0|rfc0024-tier1] [--allow-compressed-protected] [--format json|human] [--no-checksums]',
     '  Input: {manifest,payload,members:[{name,type:"file",mode,bytes_base64}]}; never replaces a file.',
+    '  Revision path contract: revise drafts in place via `kdna draft-patch --in-place --auto-lineage` and',
+    '  promote live `.kdna` containers via `kdna activate <candidate.kdna> --target <live.kdna>` instead of',
+    '  creating ad-hoc `-r2`/`-v0.2.0` shadow copies; reserve versioned save-as filenames (`<slug>-<semver>.kdna`)',
+    '  for intentional immutable release archives, and record prior ancestry in `asset.lineage`.',
     '  --compression defaults to "none" (0.6.0 STORED); rfc0024-tier0/rfc0024-tier1 fail closed (KDNA_COMPRESSION_UNSUPPORTED) if the loaded Core lacks RFC-0024 writer support.',
     '  Protected containers (payload.kdnab / manifest.encryption / manifest.protection / access: licensed) refuse RFC-0024 compression by default (KDNA_COMPRESSION_PROTECTED_CONTAINER) because the shipped macOS Reader and iOS unlock paths reject method != 0; --allow-compressed-protected is the explicit opt-in.',
   ],
@@ -219,6 +784,8 @@ const COMMAND_HELP = {
     '  kdna.proposal/1.0.0 envelope) and revision history to a kdna.draft/1 file while preserving asset_uid/created_at.',
     '  --auto-lineage appends {source_asset_id, source_version, relationship:"revised_from"} when version changes',
     '  and patch.asset.lineage is omitted; --in-place atomically replaces <draft.json> (refusing symlinks).',
+    '  Prefer --in-place --auto-lineage for canonical draft revisions (avoiding ad-hoc `-r2`/`-v0.2.0` shadow copies);',
+    '  use --output only for planned immutable release snapshots.',
     '  Fails closed on active relationship, section, or value_order collisions unless explicit disposition is supplied.',
   ],
   activate: [
@@ -290,14 +857,16 @@ const COMMAND_HELP = {
     '  container, preserving manifest, payload and attachment members; never replaces an existing file.',
   ],
   diff: [
-    'kdna diff <left.kdna> <right.kdna> [--format json|human] [--verbose] [--no-wrap]',
+    'kdna diff <left.kdna> <right.kdna> [--structural-parity] [--format json|human] [--verbose] [--no-wrap]',
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  [--left-password-env <var> | --left-password-keychain <spec> | --left-password-cmd <cmd> | --left-password-prompt | --left-password-fd <fd> | --left-password-file <path>]',
     '  [--right-password-env <var> | --right-password-keychain <spec> | --right-password-cmd <cmd> | --right-password-prompt | --right-password-fd <fd> | --right-password-file <path>]',
     'kdna diff --git-external-diff <path> <old-file> <old-hex> <old-mode> <new-file> <new-hex> <new-mode>',
     '  Compares two assets: identity, digests, judgments added/removed/changed, conditions,',
-    '  relations and downstream affected judgments. --format human suppresses internal IR edge',
-    '  and ID wiring noise by default; pass --verbose (or --format json) for complete details.',
+    '  relations and downstream affected judgments. --structural-parity ignores natural-language prose',
+    '  and checks 100% structural isomorphism (asset_uid, version, judgment_ids, sections, relationships,',
+    '  boundaries, example counts), exiting 0 on match and 1 on any mismatch. --format human suppresses',
+    '  internal IR edge and ID wiring noise by default; pass --verbose (or --format json) for complete details.',
     '  --git-external-diff adapts Git’s 7-argument diff.<driver>.command protocol directly.',
     '  Shared --password-* serves every protected side; use --left-password-* / --right-password-* for rotated passphrases.',
     '  Use --slot-index <0-15> with a shared password, or --left-slot-index and --right-slot-index with side-specific passwords.',
@@ -329,7 +898,7 @@ const COMMAND_HELP = {
   read: [
     'kdna read <asset.kdna> [--mode catalog|overview|whole_asset|exact_selection] [--budget <bytes>]',
     '  [--budget-strategy strict|degrade] [--max-inline-brake-hops <int>] [--expand-target <kind>:<id>] [--artifact-digest <sha256:...>]',
-    '  [--asset-id <id> --asset-version <version>] [--judgment-id <id[,id...]>] [--section <id>] [--all] [--max-all-bytes <bytes>]',
+    '  [--asset-id <id> --asset-version <version>] [--judgment-id <id[,id...]>] [--section <id>] [--all] [--max-all-bytes <bytes>] [--include-examples]',
     '  [--view body|full|raw] [--view-accept <model-view-contract>] [--compact] [--format json|human] [--json] [--no-wrap]',
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  [--slot-index <0-15>] Selects the password slot (default 0), including in a session.',
@@ -622,10 +1191,10 @@ function parse(argv, stdoutIsTTY = false) {
     '--allow-compressed-protected', '--allow-private-index', '--confirm-human', '--allow-warnings',
     '--report-only', '--force', '--strict',
     '--auto-lineage', '--in-place',
-    '--global', '--no-gitattributes', '--dry-run', '--git-external-diff',
-    '--json', '--session', '--all',
+    '--global', '--no-gitattributes', '--dry-run', '--git-external-diff', '--structural-parity',
+    '--json', '--session', '--all', '--include-examples',
     '--system', '--compact', '--example', '--verbose', '--metadata',
-    '--closure', '--no-closure', '--staleness', '--trace-check', '--format-only',
+    '--closure', '--no-closure', '--staleness', '--trace-check', '--format-only', '--require-craft-clean',
     '--no-wrap', '--no-checksums', '--list',
     '--password-prompt', '--left-password-prompt', '--right-password-prompt',
   ]);
@@ -758,7 +1327,7 @@ function parse(argv, stdoutIsTTY = false) {
   const allowed = command === 'init' ? ['--output', '--mode', '--template', '--lang', '--example', '--json']
     : command === 'compile' ? ['--output', '--format', '--no-wrap', '--json']
     : command === 'validate-input' ? ['--format', '--no-wrap', '--json']
-    : command === 'lint' ? ['--closure', '--no-closure', '--trace-check', '--staleness', '--as-of', '--stale-after-days', '--fail-on', '--format-only', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
+    : command === 'lint' ? ['--closure', '--no-closure', '--trace-check', '--staleness', '--as-of', '--stale-after-days', '--fail-on', '--format-only', '--require-craft-clean', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'create' ? ['--output', '--allow-create', '--allow-compressed-protected', '--json', '--draft', '--compression', '--format', '--no-wrap', '--no-checksums']
     : command === 'export-draft' ? ['--output', '--allow-lossy', '--allow-source', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'draft-patch' ? ['--patch', '--output', '--auto-lineage', '--in-place', '--format', '--no-wrap', '--json']
@@ -779,12 +1348,12 @@ function parse(argv, stdoutIsTTY = false) {
     ]
     : command === 'protect' ? ['--output', '--format', '--no-wrap', '--json', ...sharedPw]
     : command === 'unprotect' ? ['--output', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
-    : command === 'diff' ? ['--git-external-diff', '--format', '--verbose', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
+    : command === 'diff' ? ['--git-external-diff', '--structural-parity', '--format', '--verbose', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
     : command === 'review' ? ['--allow-read', '--format', '--output', '--json', '--slot-index', ...sharedPw]
     : command === 'source-open' ? ['--expected-a', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'source-pack' ? ['--expected-a', '--edits', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'convert' ? ['--expected-a', '--output', '--allow-source', '--json']
-    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--all', '--max-all-bytes', '--assets', '--artifact-digest', '--budget', '--budget-strategy', '--max-inline-brake-hops', '--expand-target', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', '--slot-index', ...sharedPw]
+    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--all', '--max-all-bytes', '--include-examples', '--assets', '--artifact-digest', '--budget', '--budget-strategy', '--max-inline-brake-hops', '--expand-target', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', '--slot-index', ...sharedPw]
     : command === 'validate' ? ['--json', '--system', '--format', '--no-wrap', '--slot-index', ...sharedPw]
     : command === 'doctor' ? ['--json', '--format', '--no-wrap']
     : command === 'explain' ? ['--list', '--json', '--format', '--no-wrap']
@@ -1162,12 +1731,29 @@ function parse(argv, stdoutIsTTY = false) {
       return badArg('--patch', options['--patch'], options['--patch'] ? 'invalid_patch_extension' : 'missing_required_flag', '`kdna draft-patch` requires `--patch <patch.json>` ending in ".json".');
     }
   }
+  if (command === 'diff' && options['--structural-parity'] === true && options['--git-external-diff'] === true) {
+    return conflict(['--structural-parity', '--git-external-diff'], 'cannot_combine_structural_parity_and_git_external_diff', 'Pass either `--structural-parity` or `--git-external-diff`, not both.');
+  }
   if (command === 'lint') {
     if (options['--closure'] && options['--no-closure']) {
       return conflict(['--closure', '--no-closure'], 'conflicting_closure_flags', 'Pass either --closure or --no-closure, not both.');
     }
     if (options['--fail-on'] !== undefined && !['error', 'system', 'advisory'].includes(options['--fail-on'])) {
       return badArg('--fail-on', options['--fail-on'], 'invalid_fail_on', 'Allowed --fail-on values: error, system, advisory.');
+    }
+    if (options['--format-only'] === true && options['--require-craft-clean'] === true) {
+      return fail('KDNA_LINT_FORMAT_ONLY_NOT_CRAFT_CLEAN', {
+        flags: ['--format-only', '--require-craft-clean'],
+        reason: 'format_only_skips_craft_checked',
+        hint: '`--format-only` skips CRAFT_CHECKED; omit `--format-only` to require craft-clean verification.',
+      });
+    }
+    if (options['--format-only'] === true && options['--fail-on'] === 'advisory') {
+      return fail('KDNA_LINT_FORMAT_ONLY_NOT_CRAFT_CLEAN', {
+        flags: ['--format-only', '--fail-on advisory'],
+        reason: 'format_only_skips_craft_checked',
+        hint: '`--format-only` skips CRAFT_CHECKED; omit `--format-only` when gating on craft/advisory quality.',
+      });
     }
     if ((options['--as-of'] !== undefined || options['--stale-after-days'] !== undefined) && options['--staleness'] !== true) {
       const f = options['--as-of'] !== undefined ? '--as-of' : '--stale-after-days';
@@ -1213,6 +1799,9 @@ function parse(argv, stdoutIsTTY = false) {
     if (options['--all'] === true) {
       return badArg('--all', undefined, 'flag_not_allowed_with_session', '--all cannot be combined with --session; send per-request fields on stdin instead.');
     }
+    if (options['--include-examples'] === true) {
+      return badArg('--include-examples', undefined, 'flag_not_allowed_with_session', '--include-examples cannot be combined with --session; pass `"include_examples": true` in per-request JSON or use one-shot `--mode exact_selection --include-examples`.');
+    }
     const disallowedInSession = Object.keys(options).find(k => !['--view', '--view-accept', '--format', '--assets', '--budget-strategy', '--max-inline-brake-hops', '--password-fd', '--password-file', '--password-env', '--password-keychain', '--password-cmd', '--slot-index'].includes(k) && valued.has(k));
     if (disallowedInSession) {
       return badArg(disallowedInSession, options[disallowedInSession], 'flag_not_allowed_with_session', `${disallowedInSession} cannot be combined with --session; send per-request fields on stdin instead.`);
@@ -1227,6 +1816,14 @@ function parse(argv, stdoutIsTTY = false) {
     const hasSection = options['--section'] !== undefined;
     const hasAll = options['--all'] === true;
     const effectiveMode = options['--mode'] ?? (hasExpandTarget ? 'expand' : ((hasSection || hasAll) ? 'exact_selection' : 'catalog'));
+    if (options['--include-examples'] === true) {
+      if (effectiveMode !== 'exact_selection') {
+        return badArg('--include-examples', options['--mode'] ?? effectiveMode, 'include_examples_requires_exact_selection', '`--include-examples` is only allowed with `--mode exact_selection` (or `--section` / `--all`).');
+      }
+      if (options['--view'] !== undefined && options['--view'] !== 'body') {
+        return badArg('--include-examples', options['--view'], 'include_examples_requires_body_view', '`--include-examples` only applies to `--view body`.');
+      }
+    }
     if (['whole_asset', 'catalog', 'overview'].includes(effectiveMode)) {
       const badSelFlag = ['--asset-id', '--asset-version', '--judgment-id'].find(k => options[k] !== undefined);
       if (badSelFlag) {
@@ -1591,6 +2188,8 @@ function collectDoctorReport() {
   };
 }
 
+const EXPLAIN_GENERIC_PREFIX_TOKENS = new Set(['KDNA', 'READ', 'ERROR', 'ERR', 'CODE']);
+
 function buildExplainResult(codeArg, listAll) {
   const allCodes = Object.keys(ERROR_CODES).sort();
   if (listAll) {
@@ -1612,8 +2211,25 @@ function buildExplainResult(codeArg, listAll) {
       action_authorized: false,
     };
   }
-  const tokens = normalized.split(/[^A-Z0-9]+/).filter(Boolean);
-  const suggestions = allCodes.filter(c => tokens.some(t => t.length >= 3 && c.includes(t))).slice(0, 6);
+  const rawTokens = normalized.split(/[^A-Z0-9]+/).filter(Boolean);
+  const domainTokens = rawTokens.filter(t => t.length >= 2 && !EXPLAIN_GENERIC_PREFIX_TOKENS.has(t));
+  const queryPrefix2 = rawTokens.length >= 2 ? `${rawTokens[0]}_${rawTokens[1]}_` : null;
+  const scored = [];
+  if (domainTokens.length > 0) {
+    for (const candidate of allCodes) {
+      const cTokens = candidate.split('_').filter(Boolean);
+      const cDomainTokens = cTokens.filter(t => !EXPLAIN_GENERIC_PREFIX_TOKENS.has(t));
+      let score = 0;
+      if (queryPrefix2 && candidate.startsWith(queryPrefix2)) score += 20;
+      for (const qt of domainTokens) {
+        if (cDomainTokens.includes(qt)) score += 10;
+        else if (qt.length >= 3 && cDomainTokens.some(ct => ct.includes(qt) || (ct.length >= 3 && qt.includes(ct)))) score += 4;
+      }
+      if (score > 0) scored.push({ code: candidate, score });
+    }
+    scored.sort((a, b) => b.score - a.score || (a.code < b.code ? -1 : 1));
+  }
+  const suggestions = scored.slice(0, 6).map(x => x.code);
   return {
     format: 'kdna.explain/1',
     status: 'unknown_code',
@@ -2555,11 +3171,23 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       observation: result.observation, states: independentStates(), action_authorized: false, creation_accepted: false, adoption: 'not_observed' });
     return 0;
   }
-  const readJson = async path => {
+  const rejectDoubleSerialized = async (targetPath, { human = resolveHumanDefault(options, stdoutIsTTY), commandName = command } = {}) => {
+    const rej = buildDoubleSerializedRejection(targetPath);
+    if (human) await write(renderRejectionHuman(commandName, rej, { noWrap }));
+    else await emit(rej);
+    return 1;
+  };
+  const readJson = async (filePath, { human = resolveHumanDefault(options, stdoutIsTTY), commandName = command } = {}) => {
     let bytes;
-    try { bytes = await readBoundedFile(path, 20 * 1024 * 1024, 'KDNA_AUTHORED_INPUT_INVALID', assertActive); }
+    try { bytes = await readBoundedFile(filePath, 20 * 1024 * 1024, 'KDNA_AUTHORED_INPUT_INVALID', assertActive); }
     catch { assertActive(); return { error: unavailable('KDNA_AUTHORED_INPUT_INVALID', { field: null, reason: 'unreadable_or_over_limit' }) }; }
-    try { return { value: parseJsonBytes(bytes) }; }
+    try {
+      const parsed = parseJsonBytes(bytes);
+      if (isDoubleSerializedJsonString(parsed)) {
+        return { error: rejectDoubleSerialized(filePath, { human, commandName }) };
+      }
+      return { value: parsed };
+    }
     catch (error) { return { error: unavailable('KDNA_AUTHORED_INPUT_INVALID', error?.diagnostic ?? { field: '/', reason: 'not_json', expected: 'one UTF-8 JSON object' }) }; }
   };
   const saveJson = async (outputPath, value) => {
@@ -2664,7 +3292,16 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       }
     } else {
       try { input = await readAuthoredInput(file); }
-      catch (error) { return unavailable('KDNA_AUTHORED_INPUT_INVALID', error?.diagnostic ?? null, { human: createHuman, commandName: 'create', noWrap }); }
+      catch (error) {
+        try {
+          const rawProbe = await readBoundedFile(file, 20 * 1024 * 1024, 'KDNA_AUTHORED_INPUT_INVALID', assertActive);
+          const parsedProbe = parseJsonBytes(rawProbe);
+          if (isDoubleSerializedJsonString(parsedProbe)) {
+            return rejectDoubleSerialized(file, { human: createHuman, commandName: 'create' });
+          }
+        } catch { /* fall through to standard authored input error */ }
+        return unavailable('KDNA_AUTHORED_INPUT_INVALID', error?.diagnostic ?? null, { human: createHuman, commandName: 'create', noWrap });
+      }
     }
     const compression = options['--compression'] ?? 'none';
     const allowCompressedProtected = options['--allow-compressed-protected'] === true;
@@ -2776,6 +3413,12 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     let saved;
     try { saved = await saveNewAsset(options['--output'], produced.bytes, assertActive); }
     catch (error) { await emitCreate({ status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false }); return 1; }
+    const revisionGuidance = buildRevisionGuidance({
+      version: input?.manifest?.version,
+      lineage: input?.manifest?.lineage,
+      command: 'create',
+      historyCount: Array.isArray(input?.payload?.revisions) ? input.payload.revisions.length : 0,
+    });
     await emitCreate({
       status: 'saved',
       output: { file: options['--output'], bytes: produced.bytes.length, sha256: createHash('sha256').update(produced.bytes).digest('hex'), cleanup: saved.cleanup },
@@ -2783,6 +3426,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       ...(checksumsInfo ? { checksums: checksumsInfo } : {}),
       evidence: produced.evidence,
       states: independentStates(),
+      ...(revisionGuidance ? { revision_guidance: revisionGuidance } : {}),
       ...(draftCraftCheck ? {
         tiers: {
           FORMAT_VALID: true,
@@ -2854,12 +3498,19 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       await emitPatch(failObj, r => renderRejectionHuman('draft-patch', r, { noWrap }).trimEnd());
       return 1;
     }
+    const revisionGuidance = buildRevisionGuidance({
+      version: patched.draft?.asset?.version,
+      previousVersion: loadedDraft.value?.asset?.version ?? null,
+      lineage: patched.draft?.asset?.lineage,
+      command: 'draft-patch',
+    });
     const resultObj = {
       status: 'saved',
       format: DRAFT_FORMAT,
       ...(inPlace ? { in_place: true } : {}),
       ...(patched.applied_proposal_id ? { applied_proposal_id: patched.applied_proposal_id } : {}),
       ...(patched.auto_lineage_added ? { auto_lineage_added: patched.auto_lineage_added } : {}),
+      ...(revisionGuidance ? { revision_guidance: revisionGuidance } : {}),
       output: { file: targetPath, bytes: outBytes.length, sha256: createHash('sha256').update(outBytes).digest('hex'), cleanup: saved.cleanup },
       judgment_count: patched.draft.judgments.length,
       changed_judgment_ids: patched.changed_judgment_ids,
@@ -3292,31 +3943,23 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       const mEntry = entries?.get('kdna.json');
       if (mEntry?.decoded) outerManifest = JSON.parse(mEntry.decoded.toString('utf8'));
     } catch { outerManifest = null; }
-    const nodes = Array.isArray(view.ir?.nodes) ? view.ir.nodes : [];
-    const decl = nodes.find(n => n.role === 'asset_declaration')?.value ?? {};
-    const syntheticInput = {
-      manifest: {
-        asset_id: view.asset?.asset_id ?? outerManifest?.asset_id ?? null,
-        version: view.asset?.asset_version ?? outerManifest?.version ?? null,
-        title: outerManifest?.title ?? decl.title ?? null,
-        languages: view.asset?.languages ?? outerManifest?.languages ?? [],
-        lineage: Array.isArray(outerManifest?.lineage) ? outerManifest.lineage : [],
-        updated_at: outerManifest?.updated_at ?? null,
-      },
-      payload: {
-        declarations: decl.declarations ?? {},
-        conditions: nodes.filter(n => n.role === 'condition' && n.value).map(n => n.value),
-        exceptions: Array.isArray(decl.exceptions) ? decl.exceptions : [],
-        sources: nodes.filter(n => n.role === 'source' && n.value).map(n => n.value),
-        source_uses: nodes.filter(n => n.role === 'source_use' && n.value).map(n => n.value),
-        relationships: Array.isArray(view.ir?.relationships) ? view.ir.relationships : [],
-        extensions: Array.isArray(decl.extensions) ? decl.extensions : [],
-        judgments: nodes.filter(n => n.role === 'judgment' && n.value).map(n => n.value),
-      },
-    };
+    const {
+      syntheticInput,
+      extraExceptions,
+      extraRelationships,
+      extraReasons,
+      extraExamples,
+    } = buildSyntheticInputFromView(view, null, outerManifest);
     const sys = systemWarnings(view.ir);
     const rawAdvisories = computeAdvisories(syntheticInput, false);
-    const closure = analyzeClosureCascades(view.ir);
+    const craftCheck = evaluateCraftChecks(syntheticInput, {
+      allowRead: true,
+      extraExceptions,
+      extraRelationships,
+      extraReasons,
+      extraExamples,
+    });
+    const closure = analyzeClosureCascades(view.ir, { allowRead: true });
     const built = buildHubManifest({
       bytes,
       filePath: file,
@@ -3324,6 +3967,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       outerManifest,
       sysWarnings: sys,
       closure,
+      craftCheck,
       craftAdvisories: rawAdvisories,
       cliVersion: require('../package.json').version,
       owner: options['--owner'],
@@ -3542,13 +4186,23 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           includeHandles: false,
           envelope: rawResult.envelope,
         });
+        const decorated = attachTruncationMetadata(withPrecedenceNotice(compact), {
+          mode: 'exact_selection',
+          rawResult,
+          viewObj: view,
+        });
         const loadedIds = Array.isArray(compact?.loaded_judgment_ids)
           ? compact.loaded_judgment_ids
           : [...(compact?.judgments ?? []).map(j => j.id), ...(compact?.related_judgments ?? []).map(j => j.id)].filter(Boolean);
         const relTypes = (Array.isArray(compact?.relationships) ? compact.relationships : [])
           .map(r => r?.kind?.term ?? r?.kind)
           .filter(Boolean);
-        return { ok: true, loaded_judgment_ids: loadedIds, relationship_types: relTypes };
+        return {
+          ok: true,
+          loaded_judgment_ids: loadedIds,
+          relationship_types: relTypes,
+          compact_bytes: utf8JsonBytes(decorated),
+        };
       }
 
       const closure = Array.isArray(rawResult.envelope?.content?.closure) ? rawResult.envelope.content.closure : [];
@@ -3560,7 +4214,81 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         .filter(n => n?.role === 'relationship')
         .map(n => n.value?.kind?.term ?? n.value?.kind)
         .filter(Boolean);
-      return { ok: true, loaded_judgment_ids: loadedIds, relationship_types: relTypes };
+      return {
+        ok: true,
+        loaded_judgment_ids: loadedIds,
+        relationship_types: relTypes,
+        compact_bytes: utf8JsonBytes(rawResult),
+      };
+    };
+
+    const measureBudget = async (kind) => {
+      if (kind === 'catalog') {
+        let catRaw;
+        if (admission.protectedAdmission) {
+          catRaw = await readProtected(admission.protectedAdmission, {
+            mode: 'catalog',
+            budget_bytes: RAW_PROJECTED_CEILING,
+            selection: null,
+            handle: null,
+          });
+        } else {
+          const catReq = admitRetainedSectionRequest({
+            request_id: 'cli:' + randomUUID(),
+            tuple: binding.tuple,
+            budget_bytes: RAW_PROJECTED_CEILING,
+            mode: 'catalog',
+            selection: null,
+            handle: null,
+          });
+          if (catReq.status !== 'admitted_request') {
+            return { ok: false, code: catReq.code ?? 'READ_INPUT_INVALID', message: catReq.reason ?? 'catalog request rejected' };
+          }
+          const prep = await prepareRetainedSectionRead(admission.snapshot, catReq.request, retainedAuthority);
+          if (prep.status !== 'prepared') {
+            return { ok: false, code: prep.code ?? 'READ_CORE_INVALID', message: prep.reason ?? 'catalog preparation rejected' };
+          }
+          retainedDeliveredRaw = null;
+          catRaw = await readRetainedSection(prep.prepared, retainedHost);
+          if (retainedDeliveredRaw) catRaw = retainedDeliveredRaw;
+        }
+        if (catRaw?.channel !== 'read_envelope' || !['ready', 'catalog_only'].includes(catRaw.envelope?.status)) {
+          return { ok: false, code: catRaw?.code ?? 'READ_FAILED', message: 'catalog read failed' };
+        }
+        if (modelView && compactView) {
+          const proj = modelView.projectModelView(catRaw, { view: 'body', mode: 'catalog', accept: REQUIRED_MODEL_VIEW });
+          const compact = compactView.compactReadResult(proj, { includeHandles: false, envelope: catRaw.envelope });
+          const decorated = attachTruncationMetadata(withPrecedenceNotice(compact), { mode: 'catalog', rawResult: catRaw, viewObj: view });
+          return { ok: true, bytes: utf8JsonBytes(decorated) };
+        }
+        return { ok: true, bytes: utf8JsonBytes(catRaw) };
+      }
+      if (kind === 'closure') {
+        if (catalogIds.length === 0) return { ok: true, bytes: 0, judgment_id: null };
+        let candidates = catalogIds;
+        if (catalogIds.length > 5) {
+          const closureEst = analyzeClosureCascades(view.ir, { allowRead: true });
+          const ranked = (closureEst?.per_judgment ?? [])
+            .filter(r => r?.judgment_id && catalogSet.has(r.judgment_id))
+            .sort((a, b) => (b.estimated_floor_bytes ?? 0) - (a.estimated_floor_bytes ?? 0))
+            .slice(0, 3)
+            .map(r => r.judgment_id);
+          if (ranked.length > 0) candidates = ranked;
+        }
+        let maxBytes = 0;
+        let worstId = candidates[0];
+        for (const jid of candidates) {
+          const res = await runExactSelection([jid]);
+          if (!res.ok) return { ok: false, code: res.code, message: res.message };
+          const b = Number.isFinite(res.compact_bytes) ? res.compact_bytes : 0;
+          if (b >= maxBytes) {
+            maxBytes = b;
+            worstId = jid;
+          }
+        }
+        return { ok: true, bytes: maxBytes, judgment_id: worstId };
+      }
+      return { ok: false, code: 'KDNA_TEST_SUITE_INVALID', message: `Unknown budget kind: ${kind}` };
     };
 
     const testRes = await runTestSuite({
@@ -3568,6 +4296,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       suiteFile: options['--suite'],
       view,
       runExactSelection,
+      measureBudget,
     });
     await emitResult(testRes, renderTestHuman);
     return testRes.status === 'passed' ? 0 : 1;
@@ -3798,7 +4527,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return 0;
   }
   if (command === 'diff') {
-    const { diffViews, renderDiffHuman } = getDiff();
+    const { diffViews, renderDiffHuman, diffStructuralParity, renderStructuralParityHuman } = getDiff();
     if (Array.isArray(options._gitExtDiffArgs)) {
       const [gitPath, oldFile, oldHex, _oldMode, newFile, newHex] = options._gitExtDiffArgs;
       const isNullSide = (f, hex) => f === '/dev/null' || /^0+$/.test(String(hex || '')) || (f.toLowerCase() === 'nul');
@@ -3842,6 +4571,11 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     if (right.status !== 'accepted') { await emitResult(right, result => renderRejectionHuman('diff', result, { noWrap })); return 1; }
     const leftView = viewOf(left), rightView = viewOf(right);
     if (!leftView || !rightView) { await emitResult({ status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' }, result => renderRejectionHuman('diff', result, { noWrap })); return 1; }
+    if (options['--structural-parity'] === true) {
+      const parityRes = diffStructuralParity(leftView, rightView);
+      await emitResult(parityRes, r => renderStructuralParityHuman(r, { noWrap }));
+      return parityRes.parity ? 0 : 1;
+    }
     const result = diffViews(leftView, rightView);
     const verbose = options['--verbose'] === true;
     await emitResult(result, r => renderDiffHuman(r, { verbose, noWrap }));
@@ -3909,6 +4643,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const runStaleness = options['--staleness'] === true;
     const runTrace = options['--trace-check'] === true;
     const formatOnly = options['--format-only'] === true;
+    const requireCraftClean = options['--require-craft-clean'] === true;
     const failOn = options['--fail-on'] ?? 'error';
     const allowReadLint = options['--allow-read'] === true;
     const staleAfterDays = options['--stale-after-days'] !== undefined ? Number(options['--stale-after-days']) : 365;
@@ -3925,7 +4660,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
 
     const decideLintExit = (errors, sysWarns, closureInfo, craftAdvisories, traceInfo = null) => {
       if (errors.length > 0 || (traceInfo?.error_count ?? 0) > 0) return 1;
-      const hasSystem = (sysWarns?.warning_count ?? 0) > 0 || ((closureInfo?.cascade_warnings?.length ?? 0) > 0);
+      const hasSystem = (sysWarns?.warning_count ?? 0) > 0
+        || ((closureInfo?.cascade_warnings?.length ?? 0) > 0)
+        || ((closureInfo?.joint_warnings?.length ?? 0) > 0);
       const hasAdvisory = craftAdvisories.length > 0 || ((traceInfo?.warning_count ?? 0) > 0);
       if (failOn === 'system' && hasSystem) return 1;
       if (failOn === 'advisory' && (hasSystem || hasAdvisory)) return 1;
@@ -3933,6 +4670,19 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     };
 
     if (isKdnaContainer) {
+      if (requireCraftClean && !allowReadLint) {
+        await emitResult({
+          status: 'rejected',
+          code: 'KDNA_LINT_UNDISCLOSED_CRAFT_CLAIM',
+          diagnostic: {
+            flags: ['--require-craft-clean'],
+            reason: 'allow_read_required_for_craft_clean_claim',
+            hint: 'Pass --allow-read alongside --require-craft-clean when asserting a .kdna container is craft-clean.',
+          },
+          action_authorized: false,
+        }, r => renderRejectionHuman('lint', r, { noWrap }));
+        return 2;
+      }
       const admission = await whole(file, 'whole_asset');
       if (admission.status !== 'accepted') {
         if (admission.code === 'KDNA_PASSWORD_REQUIRED' || String(admission.code || '').startsWith('KDNA_PASSWORD_')) {
@@ -3974,45 +4724,30 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         const mEntry = entries?.get('kdna.json');
         if (mEntry?.decoded) outerManifest = JSON.parse(mEntry.decoded.toString('utf8'));
       } catch { outerManifest = null; }
-      const nodes = Array.isArray(view.ir?.nodes) ? view.ir.nodes : [];
-      const decl = nodes.find(n => n.role === 'asset_declaration')?.value ?? {};
-      const syntheticInput = {
-        manifest: {
-          asset_id: view.asset?.asset_id ?? outerSummary?.asset?.asset_id ?? null,
-          version: view.asset?.asset_version ?? outerSummary?.asset?.asset_version ?? null,
-          title: outerSummary?.asset?.title ?? decl.title ?? null,
-          languages: view.asset?.languages ?? outerSummary?.asset?.languages ?? [],
-          lineage: Array.isArray(outerManifest?.lineage) ? outerManifest.lineage : [],
-          updated_at: outerSummary?.asset?.updated_at ?? outerManifest?.updated_at ?? null,
-        },
-        payload: {
-          declarations: decl.declarations ?? {},
-          conditions: nodes.filter(n => n.role === 'condition' && n.value).map(n => n.value),
-          exceptions: Array.isArray(decl.exceptions) ? decl.exceptions : [],
-          sources: nodes.filter(n => n.role === 'source' && n.value).map(n => n.value),
-          source_uses: nodes.filter(n => n.role === 'source_use' && n.value).map(n => n.value),
-          relationships: Array.isArray(view.ir?.relationships) ? view.ir.relationships : [],
-          extensions: Array.isArray(decl.extensions) ? decl.extensions : [],
-          judgments: nodes.filter(n => n.role === 'judgment' && n.value).map(n => n.value),
-        },
-      };
+      const {
+        syntheticInput,
+        extraExceptions,
+        extraRelationships,
+        extraReasons,
+        extraExamples,
+      } = buildSyntheticInputFromView(view, outerSummary, outerManifest);
       const sys = systemWarnings(view.ir);
       const rawAdvisories = computeAdvisories(syntheticInput, false);
+      const tierB = evaluateTierBAdvisories(syntheticInput, { allowRead: allowReadLint });
       // Enforce zero prose disclosure on .kdna when --allow-read is omitted:
       // keep only structural codes, JSON pointer paths, and non-prose structural metrics.
-      const safeAdvisories = allowReadLint
+      const baseSafeAdvisories = allowReadLint
         ? rawAdvisories
         : rawAdvisories.map(a => ({ code: a.code, path: a.path }));
-      const extraExceptions = nodes.filter(n => n.role === 'exception' && n.value).map(n => n.value);
-      const extraRelationships = nodes.filter(n => n.role === 'relationship' && n.value).map(n => n.value);
-      const extraReasons = nodes.filter(n => n.role === 'reason' && n.value).map(n => n.value);
+      const safeAdvisories = [...baseSafeAdvisories, ...tierB.advisories];
       const craftCheck = formatOnly ? null : evaluateCraftChecks(syntheticInput, {
         allowRead: allowReadLint,
         extraExceptions,
         extraRelationships,
         extraReasons,
+        extraExamples,
       });
-      const closure = runClosure ? analyzeClosureCascades(view.ir) : null;
+      const closure = runClosure ? analyzeClosureCascades(view.ir, { allowRead: allowReadLint }) : null;
       const traceCheck = runTrace ? runTraceCheck(view.ir, { allowRead: allowReadLint }) : null;
       const containerErrors = [
         ...(traceCheck ? traceCheck.errors : []),
@@ -4026,7 +4761,17 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           )
         : null;
       const exitCode = decideLintExit(containerErrors, sys, closure, allCraftAdvisories, traceCheck);
-      const hasWarnings = sys.warning_count > 0 || allCraftAdvisories.length > 0 || (closure?.cascade_warnings?.length ?? 0) > 0 || (traceCheck?.warning_count ?? 0) > 0;
+      const hasWarnings = sys.warning_count > 0
+        || allCraftAdvisories.length > 0
+        || (closure?.cascade_warnings?.length ?? 0) > 0
+        || (closure?.joint_warnings?.length ?? 0) > 0
+        || (traceCheck?.warning_count ?? 0) > 0;
+      const craftCleanClaimAllowed = !formatOnly && allowReadLint && (craftCheck?.error_count ?? 1) === 0;
+      const craftClaimRefusalCode = formatOnly
+        ? 'KDNA_LINT_FORMAT_ONLY_NOT_CRAFT_CLEAN'
+        : (!allowReadLint
+          ? 'KDNA_LINT_UNDISCLOSED_CRAFT_CLAIM'
+          : ((craftCheck?.error_count ?? 0) > 0 ? 'KDNA_LINT_CRAFT_FAILED' : null));
       const report = {
         format: 'kdna.lint/1',
         status: containerErrors.length > 0 ? 'errors' : (hasWarnings ? 'warnings' : 'clean'),
@@ -4035,6 +4780,8 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           CRAFT_CHECKED: formatOnly ? 'skipped' : (craftCheck.error_count === 0 ? 'passed' : 'failed'),
           HUMAN_APPROVED: 'not_evaluated',
         },
+        craft_clean_claim_allowed: craftCleanClaimAllowed,
+        ...(craftClaimRefusalCode ? { craft_claim_refusal_code: craftClaimRefusalCode } : {}),
         target_kind: 'container',
         asset: {
           asset_id: view.asset?.asset_id ?? null,
@@ -4050,6 +4797,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         ...(craftCheck ? { craft_check: craftCheck } : {}),
         system_warnings: sys,
         craft_advisories: safeAdvisories,
+        catalog_budget: tierB.catalog_metrics,
         ...(runClosure ? { closure } : {}),
         ...(runTrace ? { trace_check: traceCheck } : {}),
         ...(runStaleness ? { staleness } : {}),
@@ -4063,6 +4811,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     try { parsedInput = parseJsonBytes(probeBytes); }
     catch (error) {
       return unavailable('KDNA_AUTHORED_INPUT_INVALID', error?.diagnostic ?? { field: '/', reason: 'not_json', expected: 'one UTF-8 JSON object' }, { human: humanOutput, commandName: 'lint', noWrap });
+    }
+    if (isDoubleSerializedJsonString(parsedInput)) {
+      return rejectDoubleSerialized(file, { human: humanOutput, commandName: 'lint' });
     }
     const checked = await validateWithCore(parsedInput);
     if (checked.status !== 'valid') {
@@ -4087,9 +4838,10 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const unwrapped = parsedInput?.status === 'source_opened' && parsedInput?.edits ? parsedInput.edits : parsedInput;
     const compiled = unwrapped?.format === DRAFT_FORMAT ? compileDraft(unwrapped) : unwrapped;
     const sys = systemWarnings(compiled.payload);
-    const advisories = checked.advisories ?? [];
+    const tierB = evaluateTierBAdvisories(unwrapped, { allowRead: true });
+    const advisories = [...(checked.advisories ?? []), ...tierB.advisories];
     const craftCheck = formatOnly ? null : evaluateCraftChecks(unwrapped, { allowRead: true });
-    const closure = runClosure ? analyzeClosureCascades(compiled.payload) : null;
+    const closure = runClosure ? analyzeClosureCascades(compiled.payload, { allowRead: true }) : null;
     const traceCheck = runTrace ? runTraceCheck(unwrapped, { allowRead: true }) : null;
     const draftErrors = [
       ...(traceCheck ? traceCheck.errors : []),
@@ -4100,7 +4852,15 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       ? scanStalenessSpans(unwrapped, { asOf, staleAfterDays, allowRead: true })
       : null;
     const exitCode = decideLintExit(draftErrors, sys, closure, allDraftAdvisories, traceCheck);
-    const hasWarnings = sys.warning_count > 0 || allDraftAdvisories.length > 0 || (closure?.cascade_warnings?.length ?? 0) > 0 || (traceCheck?.warning_count ?? 0) > 0;
+    const hasWarnings = sys.warning_count > 0
+      || allDraftAdvisories.length > 0
+      || (closure?.cascade_warnings?.length ?? 0) > 0
+      || (closure?.joint_warnings?.length ?? 0) > 0
+      || (traceCheck?.warning_count ?? 0) > 0;
+    const craftCleanClaimAllowed = !formatOnly && (craftCheck?.error_count ?? 1) === 0;
+    const craftClaimRefusalCode = formatOnly
+      ? 'KDNA_LINT_FORMAT_ONLY_NOT_CRAFT_CLEAN'
+      : ((craftCheck?.error_count ?? 0) > 0 ? 'KDNA_LINT_CRAFT_FAILED' : null);
     const report = {
       format: 'kdna.lint/1',
       status: draftErrors.length > 0 ? 'errors' : (hasWarnings ? 'warnings' : 'clean'),
@@ -4109,6 +4869,8 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         CRAFT_CHECKED: formatOnly ? 'skipped' : (craftCheck.error_count === 0 ? 'passed' : 'failed'),
         HUMAN_APPROVED: 'not_evaluated',
       },
+      craft_clean_claim_allowed: craftCleanClaimAllowed,
+      ...(craftClaimRefusalCode ? { craft_claim_refusal_code: craftClaimRefusalCode } : {}),
       target_kind: checked.input_kind ?? 'draft',
       asset: {
         asset_id: compiled.manifest?.asset_id ?? null,
@@ -4122,6 +4884,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       ...(craftCheck ? { craft_check: craftCheck } : {}),
       system_warnings: sys,
       craft_advisories: advisories,
+      catalog_budget: tierB.catalog_metrics,
       ...(runClosure ? { closure } : {}),
       ...(runTrace ? { trace_check: traceCheck } : {}),
       ...(runStaleness ? { staleness } : {}),
@@ -4384,6 +5147,14 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       reqMaxInlineBrakeHops = clean.max_inline_brake_hops;
       delete clean.max_inline_brake_hops;
     }
+    let reqIncludeExamples = false;
+    if (clean.include_examples !== undefined) {
+      if (typeof clean.include_examples !== 'boolean') {
+        return { error: { status: 'rejected', code: 'KDNA_ARGUMENT_INVALID', diagnostic: { flag: 'include_examples', value: clean.include_examples, reason: 'invalid_include_examples' }, action_authorized: false } };
+      }
+      reqIncludeExamples = clean.include_examples;
+      delete clean.include_examples;
+    }
     return {
       clean,
       directives: {
@@ -4393,6 +5164,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         expandTarget: reqExpandTarget,
         target: reqTarget,
         maxInlineBrakeHops: reqMaxInlineBrakeHops,
+        includeExamples: reqIncludeExamples,
       },
     };
   };
@@ -4410,6 +5182,19 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const target = opts.target ?? undefined;
     const maxInlineBrakeHops = opts.maxInlineBrakeHops !== undefined ? opts.maxInlineBrakeHops : defaultMaxInlineBrakeHops;
     const includeHandles = opts.includeHandles !== undefined ? opts.includeHandles : (target ? false : true);
+    const includeExamples = opts.includeExamples !== undefined ? opts.includeExamples : (options['--include-examples'] === true);
+    const rawMode = rawResult?.envelope?.mode ?? (Array.isArray(result?.content?.catalog) ? 'catalog' : undefined);
+    const getSelectedIds = () => {
+      const sel = rawResult?.envelope?.content?.selected ?? result?.content?.selected;
+      if (Array.isArray(sel?.judgment_ids)) return sel.judgment_ids.filter(id => typeof id === 'string');
+      if (typeof sel?.judgment_id === 'string') return [sel.judgment_id];
+      if (Array.isArray(result?.judgments)) return result.judgments.map(j => j?.id).filter(Boolean);
+      return [];
+    };
+    const decorateJson = (obj, { overview = false, modeOverride = undefined } = {}) => attachTruncationMetadata(
+      withPrecedenceNotice(obj),
+      { mode: modeOverride ?? rawMode, rawResult, viewObj, isOverview: overview },
+    );
 
     if (isOverview) {
       const okRaw = rawResult?.channel === 'read_envelope' && ['ready', 'catalog_only'].includes(rawResult?.envelope?.status);
@@ -4421,7 +5206,6 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         await emitResult({ status: 'unavailable', code: 'KDNA_MODEL_VIEW_UNAVAILABLE', message: 'Installed @aikdna/kdna-read/compact-view does not provide projectAssetOverview.', action_authorized: false }, renderReadHuman);
         return;
       }
-      const upstreamStrategy = budgetStrategy === 'degrade' ? 'degrade' : 'reject';
       if (humanOutput) {
         let ovObj;
         try {
@@ -4468,35 +5252,39 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         await write(rendered);
         return;
       }
-      let ovObj;
-      const ovInnerLimit = limit !== null ? Math.max(0, limit - PRECEDENCE_NOTICE_FIELD_BYTES) : null;
-      try {
-        ovObj = compactView.projectAssetOverview(rawResult, {
-          ...(ovInnerLimit !== null ? { maxBytes: ovInnerLimit } : {}),
-          budgetStrategy: upstreamStrategy,
+      const run = runUpstreamWithBudget({
+        invoke: (innerMax, innerStrat) => compactView.projectAssetOverview(rawResult, {
+          ...(innerMax !== undefined ? { maxBytes: innerMax } : {}),
+          budgetStrategy: innerStrat,
           includeHandles,
-        });
-      } catch (err) {
-        if (err?.code === 'READ_BUDGET_INSUFFICIENT') {
-          projectedBudgetExceeded = true;
-          await emit(buildProjectedBudgetRejection(adjustBudgetErrForPrecedence(err), limit, budgetStrategy, 'overview'));
-          return;
-        }
-        throw err;
+        }),
+        decorate: obj => decorateJson(obj, { overview: true, modeOverride: 'overview' }),
+        limit,
+        budgetStrategy,
+      });
+      if (!run.ok) {
+        projectedBudgetExceeded = true;
+        await emit(buildProjectedBudgetRejection(run.err, limit, budgetStrategy, 'overview'));
+        return;
       }
-      await write(JSON.stringify(withPrecedenceNotice(ovObj)) + '\n');
+      await write(JSON.stringify(run.payload) + '\n');
       return;
     }
 
+    const isExactSelection = rawMode === 'exact_selection' && !target;
+    const selectedExamples = (includeExamples && isExactSelection)
+      ? collectSelectedExamplesFromView(viewObj, getSelectedIds())
+      : [];
+
     if (humanOutput) {
-      let renderSource = result;
+      let baseRenderSource = result;
       if ((target || maxInlineBrakeHops !== undefined) && view === 'body' && result?.view === 'body' && compactView) {
         try {
-          renderSource = compactView.compactReadResult(result, {
+          baseRenderSource = compactView.compactReadResult(result, {
             ...(target ? { target } : {}),
             includeHandles: false,
             ...(maxInlineBrakeHops !== undefined ? { maxInlineBrakeHops } : {}),
-            ...(limit !== null && budgetStrategy === 'degrade' ? { maxBytes: limit, budgetStrategy: 'degrade' } : {}),
+            ...(limit !== null && budgetStrategy === 'degrade' && selectedExamples.length === 0 ? { maxBytes: limit, budgetStrategy: 'degrade' } : {}),
             envelope: rawResult?.envelope,
           });
         } catch (err) {
@@ -4507,42 +5295,66 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           }
         }
       }
-      const rendered = renderReadHuman(renderSource, { noWrap, context: ctx }) + '\n';
+      let renderSource = baseRenderSource;
+      let renderCtx = ctx;
+      if (selectedExamples.length > 0 && view === 'body' && result?.view === 'body') {
+        const inlinedIds = new Set(selectedExamples.map(e => e.id).filter(Boolean));
+        renderSource = baseRenderSource?.compact
+          ? injectSelectedExamplesIntoCompact(baseRenderSource, selectedExamples)
+          : injectSelectedExamplesIntoBody(baseRenderSource, selectedExamples);
+        if (ctx.deferredSummary) {
+          const pruned = pruneInlinedExamplesFromDeferredSummary(ctx.deferredSummary, inlinedIds);
+          renderCtx = { ...ctx };
+          if (pruned === undefined) delete renderCtx.deferredSummary;
+          else renderCtx.deferredSummary = pruned;
+        }
+      }
+      const rendered = renderReadHuman(renderSource, { noWrap, context: renderCtx }) + '\n';
       if (limit !== null && ['ready', 'catalog_only'].includes(result?.status ?? result?.envelope?.status)) {
         const outBytes = Buffer.byteLength(rendered, 'utf8');
         if (outBytes > limit) {
-          if (budgetStrategy === 'degrade' && view === 'body' && result?.view === 'body' && compactView) {
-            let probe = limit;
-            let fitted = null;
-            let lastErr = null;
-            for (let step = 0; step < 4; step++) {
-              try {
-                const deg = compactView.compactReadResult(result, {
-                  maxBytes: probe,
-                  budgetStrategy: 'degrade',
-                  includeHandles: false,
-                  ...(target ? { target } : {}),
-                  ...(maxInlineBrakeHops !== undefined ? { maxInlineBrakeHops } : {}),
-                  envelope: rawResult?.envelope,
-                });
-                const cand = renderReadHuman(deg, { noWrap, context: ctx }) + '\n';
-                if (Buffer.byteLength(cand, 'utf8') <= limit) { fitted = cand; break; }
-                probe = Math.max(0, Math.floor(probe * (limit / Buffer.byteLength(cand, 'utf8')) * 0.92));
-              } catch (err) {
-                lastErr = err;
-                break;
+          if (budgetStrategy === 'degrade' && view === 'body' && result?.view === 'body') {
+            // Drop --include-examples FIRST before degrading judgment bodies!
+            if (selectedExamples.length > 0) {
+              const noExRendered = renderReadHuman(baseRenderSource, { noWrap, context: ctx }) + '\n';
+              if (Buffer.byteLength(noExRendered, 'utf8') <= limit) {
+                await write(noExRendered);
+                return;
               }
             }
-            if (fitted !== null) {
-              await write(fitted);
+            if (compactView) {
+              let probe = limit;
+              let fitted = null;
+              let lastErr = null;
+              for (let step = 0; step < 4; step++) {
+                try {
+                  const deg = compactView.compactReadResult(result, {
+                    maxBytes: probe,
+                    budgetStrategy: 'degrade',
+                    includeHandles: false,
+                    ...(target ? { target } : {}),
+                    ...(maxInlineBrakeHops !== undefined ? { maxInlineBrakeHops } : {}),
+                    envelope: rawResult?.envelope,
+                  });
+                  const cand = renderReadHuman(deg, { noWrap, context: ctx }) + '\n';
+                  if (Buffer.byteLength(cand, 'utf8') <= limit) { fitted = cand; break; }
+                  probe = Math.max(0, Math.floor(probe * (limit / Buffer.byteLength(cand, 'utf8')) * 0.92));
+                } catch (err) {
+                  lastErr = err;
+                  break;
+                }
+              }
+              if (fitted !== null) {
+                await write(fitted);
+                return;
+              }
+              projectedBudgetExceeded = true;
+              const rej = lastErr?.code === 'READ_BUDGET_INSUFFICIENT'
+                ? buildProjectedBudgetRejection(lastErr, limit, 'degrade', 'human')
+                : buildProjectedBudgetRejection({ requiredBytes: outBytes }, limit, 'degrade', 'human');
+              await write(renderReadHuman(rej, { noWrap }) + '\n');
               return;
             }
-            projectedBudgetExceeded = true;
-            const rej = lastErr?.code === 'READ_BUDGET_INSUFFICIENT'
-              ? buildProjectedBudgetRejection(lastErr, limit, 'degrade', 'human')
-              : buildProjectedBudgetRejection({ requiredBytes: outBytes }, limit, 'degrade', 'human');
-            await write(renderReadHuman(rej, { noWrap }) + '\n');
-            return;
           }
           projectedBudgetExceeded = true;
           const rej = {
@@ -4563,57 +5375,98 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
 
     let shown = result;
     const isProjectableBody = view === 'body' && result?.view === 'body' && ['ready', 'catalog_only'].includes(result.status);
-    const compactInnerLimit = limit !== null ? Math.max(0, limit - PRECEDENCE_NOTICE_FIELD_BYTES) : null;
     if ((useCompact || target !== undefined || maxInlineBrakeHops !== undefined) && isProjectableBody) {
       if (compactView) {
-        const upstreamStrategy = budgetStrategy === 'degrade' ? 'degrade' : 'reject';
-        try {
-          shown = compactView.compactReadResult(result, {
-            ...(compactInnerLimit !== null ? { maxBytes: compactInnerLimit } : {}),
-            budgetStrategy: upstreamStrategy,
+        const run = runUpstreamWithBudget({
+          invoke: (innerMax, innerStrat, useEx) => compactView.compactReadResult(result, {
+            ...(innerMax !== undefined ? { maxBytes: innerMax } : {}),
+            budgetStrategy: innerStrat,
             includeHandles,
+            ...(useEx ? { includeExamples: true } : {}),
             ...(target ? { target } : {}),
             ...(maxInlineBrakeHops !== undefined ? { maxInlineBrakeHops } : {}),
             envelope: rawResult?.envelope,
-          });
-        } catch (err) {
-          if (err?.code === 'READ_BUDGET_INSUFFICIENT') {
-            projectedBudgetExceeded = true;
-            await emit(buildProjectedBudgetRejection(adjustBudgetErrForPrecedence(err), limit, budgetStrategy, target ? 'expand' : 'compact'));
-            return;
-          }
-          shown = result;
+          }),
+          decorate: obj => decorateJson(obj, { modeOverride: target ? 'expand' : rawMode }),
+          limit,
+          budgetStrategy,
+          hasExamples: includeExamples && isExactSelection && selectedExamples.length > 0,
+          attachExamples: inner => injectSelectedExamplesIntoCompact(inner, selectedExamples),
+        });
+        if (!run.ok) {
+          projectedBudgetExceeded = true;
+          await emit(buildProjectedBudgetRejection(run.err, limit, budgetStrategy, target ? 'expand' : 'compact'));
+          return;
         }
-        await write(JSON.stringify(withPrecedenceNotice(shown)) + '\n');
+        await write(JSON.stringify(run.payload) + '\n');
         return;
       }
       try { shown = compactReadResult(result, { context: ctx }); } catch { shown = result; }
-    } else if (budgetStrategy === 'degrade' && limit !== null && isProjectableBody && compactView) {
-      const bodyJson = JSON.stringify(withPrecedenceNotice(result));
-      if (Buffer.byteLength(bodyJson, 'utf8') > limit) {
-        try {
-          shown = compactView.compactReadResult(result, {
-            maxBytes: compactInnerLimit,
-            budgetStrategy: 'degrade',
-            includeHandles,
-            ...(maxInlineBrakeHops !== undefined ? { maxInlineBrakeHops } : {}),
-            envelope: rawResult?.envelope,
-          });
-        } catch (err) {
-          if (err?.code === 'READ_BUDGET_INSUFFICIENT') {
-            projectedBudgetExceeded = true;
-            await emit(buildProjectedBudgetRejection(adjustBudgetErrForPrecedence(err), limit, 'degrade', 'compact'));
+      if (selectedExamples.length > 0) shown = injectSelectedExamplesIntoCompact(shown, selectedExamples);
+    } else if (isProjectableBody) {
+      const bodyWithEx = selectedExamples.length > 0
+        ? injectSelectedExamplesIntoBody(result, selectedExamples)
+        : result;
+      shown = decorateJson(bodyWithEx, { modeOverride: rawMode });
+      const bodyBytes = utf8JsonBytes(shown);
+      if (limit !== null && bodyBytes > limit) {
+        if (budgetStrategy === 'degrade') {
+          if (selectedExamples.length > 0) {
+            const noExProbe = structuredClone(result);
+            noExProbe.truncation_diagnostic = {
+              code: 'READ_COMPACT_DEGRADED',
+              policy: 'rfc-0005-safety-first',
+              budget_bytes: limit,
+              untruncated_bytes: bodyBytes,
+              actual_bytes: 0,
+              tiers_applied: ['tier4_examples_and_background_materials'],
+              omitted: [{ tier: 4, fields: ['examples'] }],
+              safety_floor_preserved: true,
+            };
+            const noExDecorated = decorateJson(noExProbe, { modeOverride: rawMode });
+            const noExBytes = convergeDiagnosticBytes(noExDecorated, { budgetBytes: limit, untruncatedBytes: bodyBytes });
+            if (noExBytes <= limit) {
+              await write(JSON.stringify(noExDecorated) + '\n');
+              return;
+            }
+          }
+          if (compactView) {
+            const run = runUpstreamWithBudget({
+              invoke: (innerMax, innerStrat, useEx) => compactView.compactReadResult(result, {
+                ...(innerMax !== undefined ? { maxBytes: innerMax } : {}),
+                budgetStrategy: innerStrat,
+                includeHandles,
+                ...(useEx ? { includeExamples: true } : {}),
+                ...(maxInlineBrakeHops !== undefined ? { maxInlineBrakeHops } : {}),
+                envelope: rawResult?.envelope,
+              }),
+              decorate: obj => decorateJson(obj, { modeOverride: rawMode }),
+              limit,
+              budgetStrategy: 'degrade',
+              hasExamples: includeExamples && isExactSelection && selectedExamples.length > 0,
+              attachExamples: inner => injectSelectedExamplesIntoCompact(inner, selectedExamples),
+            });
+            if (!run.ok) {
+              projectedBudgetExceeded = true;
+              await emit(buildProjectedBudgetRejection(run.err, limit, 'degrade', 'compact'));
+              return;
+            }
+            await write(JSON.stringify(run.payload) + '\n');
             return;
           }
-          throw err;
         }
-        await write(JSON.stringify(withPrecedenceNotice(shown)) + '\n');
-        return;
+        if (includeExamples) {
+          projectedBudgetExceeded = true;
+          await emit(buildProjectedBudgetRejection({ requiredBytes: bodyBytes }, limit, budgetStrategy, 'body'));
+          return;
+        }
       }
+      await write(JSON.stringify(shown) + '\n');
+      return;
     }
 
     if (isProjectableBody) {
-      shown = withPrecedenceNotice(shown);
+      shown = decorateJson(shown, { modeOverride: rawMode });
     }
     const serialized = JSON.stringify(shown) + '\n';
     if (limit !== null && useCompact && ['ready', 'catalog_only'].includes(shown?.status)) {
@@ -4734,20 +5587,30 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           });
           const observedDigest = slot.artifactDigest ?? artifactDigestOf(slot.view, res.raw);
           if (observedDigest && !slot.artifactDigest) slot.artifactDigest = observedDigest;
-          items.push({ file: slot.file, ...(observedDigest ? { artifact_digest: observedDigest } : {}), ...ov });
+          const ovDecorated = view === 'body'
+            ? attachTruncationMetadata(ov, { mode: 'overview', rawResult: res.raw, viewObj: slot.view, isOverview: true })
+            : ov;
+          items.push({ file: slot.file, ...(observedDigest ? { artifact_digest: observedDigest } : {}), ...ovDecorated });
         } catch (err) {
           anyFailed = true;
           items.push({ file: slot.file, ...buildProjectedBudgetRejection(err, budgetBytes, budgetStrategy, 'overview') });
         }
       }
+      const batchOmitted = [...new Set(items.flatMap(it => Array.isArray(it?.omitted_fields) ? it.omitted_fields : []))].sort();
+      const batchTruncated = items.some(it => it?.truncated === true) || batchOmitted.length > 0;
       return {
         code: anyFailed ? 1 : 0,
         payload: {
-          ...(view === 'body' ? { precedence_notice: REALITY_PRECEDENCE_HEADER } : {}),
+          ...(view === 'body' ? { precedence_notice: PRECEDENCE_NOTICE } : {}),
           multi_asset: 'kdna.read.multi-overview/1',
           status: anyFailed ? 'partial' : 'ready',
           asset_count: items.length,
           assets: items,
+          ...(view === 'body' ? {
+            truncated: batchTruncated,
+            omitted_fields: batchOmitted,
+            ...(batchTruncated ? { full_read_hint: 'Increase --budget or inspect individual assets with --mode exact_selection / --expand-target.' } : {}),
+          } : {}),
           action_authorized: false,
         },
       };
@@ -4858,14 +5721,21 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           ...(ctx.deferredSummary ? { deferred_summary: ctx.deferredSummary } : {}),
         });
       }
+      const batchCatOmitted = items.some(it => it?.deferred_summary?.truncated === true) ? ['deferred_summary.items'] : [];
+      const batchCatTruncated = batchCatOmitted.length > 0;
       return {
         code: anyFailed ? 1 : 0,
         payload: {
-          ...(view === 'body' ? { precedence_notice: REALITY_PRECEDENCE_HEADER } : {}),
+          ...(view === 'body' ? { precedence_notice: PRECEDENCE_NOTICE } : {}),
           multi_asset: 'kdna.read.multi-catalog/1',
           status: anyFailed ? 'partial' : 'ready',
           asset_count: items.length,
           assets: items,
+          ...(view === 'body' ? {
+            truncated: batchCatTruncated,
+            omitted_fields: batchCatOmitted,
+            ...(batchCatTruncated ? { full_read_hint: 'Inspect individual assets with --mode exact_selection or --expand-target.' } : {}),
+          } : {}),
           action_authorized: false,
         },
       };
@@ -4903,7 +5773,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           const directives = extracted.directives;
           req = extracted.clean;
           const userReqBudget = Number.isSafeInteger(req.budget_bytes) ? req.budget_bytes : null;
-          const useReqProjBudget = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || directives.target !== null || directives.maxInlineBrakeHops !== undefined || req.mode === 'overview') && view === 'body' && userReqBudget !== null && userReqBudget > 0;
+          const useReqProjBudget = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || directives.includeExamples === true || directives.target !== null || directives.maxInlineBrakeHops !== undefined || req.mode === 'overview') && view === 'body' && userReqBudget !== null && userReqBudget > 0;
           // Expand by handle_id across whichever allowlisted slot issued it.
           if (req.handle_id !== undefined) {
             if (req.mode !== 'expand' || (req.handle !== undefined && req.handle !== null)) {
@@ -5082,7 +5952,22 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             code = Math.max(code, projectedBudgetExceeded ? Math.max(ovRes.code, 1) : ovRes.code);
             continue;
           }
-          if (cleanReq.selection && typeof cleanReq.selection === 'object') {
+          if (cleanReq.request_id === undefined) cleanReq.request_id = 'cli-session:' + randomUUID();
+          if (cleanReq.tuple === undefined) cleanReq.tuple = binding.tuple;
+          if (cleanReq.budget_bytes === undefined) cleanReq.budget_bytes = cleanReq.mode === 'whole_asset' ? 4000000 : 1000000;
+          if (cleanReq.selection === undefined) cleanReq.selection = null;
+          if (cleanReq.handle === undefined) cleanReq.handle = null;
+          if (directives.includeExamples === true && cleanReq.mode !== 'exact_selection') {
+            await emitResult({
+              status: 'rejected',
+              code: 'KDNA_ARGUMENT_INVALID',
+              diagnostic: { flag: 'include_examples', value: true, reason: 'include_examples_requires_exact_selection', hint: 'Pass include_examples: true only with mode "exact_selection".' },
+              action_authorized: false,
+            }, renderReadHuman);
+            code = Math.max(code, 1);
+            continue;
+          }
+          if (cleanReq.selection && typeof cleanReq.selection === 'object' && !Array.isArray(cleanReq.selection)) {
             cleanReq.selection = { ...cleanReq.selection };
             delete cleanReq.selection.artifact_digest;
             if (!cleanReq.selection.asset_id && slot.view?.asset?.asset_id) {
@@ -5093,16 +5978,19 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
               if (effectiveVersion) cleanReq.selection.asset_version = effectiveVersion;
             }
           }
-          if (useReqProjBudget) cleanReq.budget_bytes = Math.max(userReqBudget, RAW_PROJECTED_CEILING);
+          const effSlotBudget = Number.isSafeInteger(cleanReq.budget_bytes) ? cleanReq.budget_bytes : null;
+          const slotUseProj = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || directives.includeExamples === true || directives.target !== null || directives.maxInlineBrakeHops !== undefined) && view === 'body' && effSlotBudget !== null && effSlotBudget > 0;
+          if (slotUseProj) cleanReq.budget_bytes = Math.max(effSlotBudget, RAW_PROJECTED_CEILING);
           const res = await runSlotRead(slot, cleanReq);
           projectedBudgetExceeded = false;
           await present(res.result, res.raw, slot.view, {
             compact: directives.compact,
             budgetStrategy: directives.budgetStrategy,
             includeHandles: directives.includeHandles,
+            includeExamples: directives.includeExamples,
             target: directives.target ?? undefined,
             maxInlineBrakeHops: directives.maxInlineBrakeHops,
-            outputBudgetLimit: useReqProjBudget ? userReqBudget : null,
+            outputBudgetLimit: slotUseProj ? effSlotBudget : null,
           });
           code = Math.max(code, projectedBudgetExceeded ? Math.max(res.code, 1) : res.code);
         }
@@ -5454,10 +6342,43 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           };
           delete request.handle_id;
           delete request.artifact_digest;
+        } else {
+          // Single-asset --session ergonomics (C3): auto-populate omitted envelope defaults
+          // on minimal requests such as {"mode":"catalog"} while leaving explicit malformed
+          // fields untouched so Core admission still rejects invalid inputs cleanly.
+          if (directives.includeExamples === true && request.mode !== 'exact_selection') {
+            await emitResult({
+              status: 'rejected',
+              code: 'KDNA_ARGUMENT_INVALID',
+              diagnostic: { flag: 'include_examples', value: true, reason: 'include_examples_requires_exact_selection', hint: 'Pass include_examples: true only with mode "exact_selection".' },
+              action_authorized: false,
+            }, renderReadHuman);
+            code = Math.max(code, 1);
+            continue;
+          }
+          if (request.request_id === undefined) request.request_id = 'cli-session:' + randomUUID();
+          if (request.tuple === undefined) request.tuple = binding.tuple;
+          if (request.budget_bytes === undefined) request.budget_bytes = request.mode === 'whole_asset' ? 4000000 : 1000000;
+          if (request.selection === undefined) request.selection = null;
+          if (request.handle === undefined) request.handle = null;
+          if (request.mode === 'exact_selection' && request.selection && typeof request.selection === 'object' && !Array.isArray(request.selection)) {
+            if (request.selection.asset_id === undefined || request.selection.asset_version === undefined) {
+              const loadFail = await ensureRetained('whole_asset');
+              if (loadFail !== null) {
+                code = Math.max(code, loadFail);
+                continue;
+              }
+              request.selection = {
+                ...request.selection,
+                ...(request.selection.asset_id === undefined && retainedView?.asset?.asset_id ? { asset_id: retainedView.asset.asset_id } : {}),
+                ...(request.selection.asset_version === undefined && retainedView?.asset?.asset_version ? { asset_version: retainedView.asset.asset_version } : {}),
+              };
+            }
+          }
         }
         const effectiveTarget = directives.target ?? ((expandedByHandleId && directives.compact) ? (resolvedHandleTarget ?? undefined) : undefined);
         const userReqBudget = Number.isSafeInteger(request.budget_bytes) ? request.budget_bytes : null;
-        const useReqProjBudget = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || effectiveTarget !== undefined || directives.maxInlineBrakeHops !== undefined) && view === 'body' && userReqBudget !== null && userReqBudget > 0;
+        const useReqProjBudget = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || directives.includeExamples === true || effectiveTarget !== undefined || directives.maxInlineBrakeHops !== undefined) && view === 'body' && userReqBudget !== null && userReqBudget > 0;
         const effectiveReq = useReqProjBudget ? { ...request, budget_bytes: Math.max(userReqBudget, RAW_PROJECTED_CEILING) } : request;
         code = Math.max(code, await read(effectiveReq, {
           outputBudgetLimit: useReqProjBudget ? userReqBudget : null,
@@ -5465,6 +6386,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             compact: directives.compact,
             budgetStrategy: directives.budgetStrategy,
             includeHandles: directives.includeHandles ?? (effectiveTarget ? false : undefined),
+            includeExamples: directives.includeExamples,
             target: effectiveTarget,
             maxInlineBrakeHops: directives.maxInlineBrakeHops,
           },
@@ -5493,13 +6415,14 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--budget', value: budgetText, reason: 'invalid_budget', hint: '--budget must be a non-negative integer byte count.' }, { human: humanOutput, commandName: 'read', noWrap });
   }
   const userBudget = Number(budgetText);
-  // For projected human/compact/degrade/overview/expand-target body reads, fetch from Core under a
-  // strict DoS raw ceiling while bounding the actual projected output to the caller's budget.
-  const useProjectedBudget = (humanOutput || options['--compact'] === true || defaultBudgetStrategy === 'degrade' || defaultMaxInlineBrakeHops !== undefined || mode === 'overview' || expandTargetSpec !== null) && view === 'body' && userBudget > 0;
+  // For projected human/compact/degrade/overview/expand-target/include-examples body reads, fetch
+  // from Core under a strict DoS raw ceiling while bounding actual projected output to caller's budget.
+  const includeExamplesFlag = options['--include-examples'] === true;
+  const useProjectedBudget = (humanOutput || options['--compact'] === true || defaultBudgetStrategy === 'degrade' || includeExamplesFlag || defaultMaxInlineBrakeHops !== undefined || mode === 'overview' || expandTargetSpec !== null) && view === 'body' && userBudget > 0;
   const effectiveRawBudget = useProjectedBudget ? Math.max(userBudget, RAW_PROJECTED_CEILING) : userBudget;
   const readBudgetOpts = useProjectedBudget
-    ? { outputBudgetLimit: userBudget, presentOpts: { budgetStrategy: defaultBudgetStrategy, maxInlineBrakeHops: defaultMaxInlineBrakeHops } }
-    : { presentOpts: { budgetStrategy: defaultBudgetStrategy, maxInlineBrakeHops: defaultMaxInlineBrakeHops } };
+    ? { outputBudgetLimit: userBudget, presentOpts: { budgetStrategy: defaultBudgetStrategy, maxInlineBrakeHops: defaultMaxInlineBrakeHops, includeExamples: includeExamplesFlag } }
+    : { presentOpts: { budgetStrategy: defaultBudgetStrategy, maxInlineBrakeHops: defaultMaxInlineBrakeHops, includeExamples: includeExamplesFlag } };
 
   if (expandTargetSpec) {
     return runSingleExpandTarget(expandTargetSpec, userBudget, { budgetStrategy: defaultBudgetStrategy, includeHandles: false });
@@ -5586,6 +6509,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const selProjected = projected(singleDeliveredRaw);
     const useCompactAll = options['--compact'] === true;
     const isProjectableBodyAll = view === 'body' && selProjected?.view === 'body' && ['ready', 'catalog_only'].includes(selProjected.status);
+    const allSelectedExamples = includeExamplesFlag ? collectSelectedExamplesFromView(retainedView, allJudgmentIds) : [];
     let projectedBytes = 0;
     let basis = view;
     if (humanOutput) {
@@ -5602,27 +6526,53 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         }
       }
       const renderCtx = buildReadRenderContext(singleDeliveredRaw, retainedView);
+      if (allSelectedExamples.length > 0 && isProjectableBodyAll) {
+        humanSource = humanSource?.compact
+          ? injectSelectedExamplesIntoCompact(humanSource, allSelectedExamples)
+          : injectSelectedExamplesIntoBody(humanSource, allSelectedExamples);
+      }
       const renderedHuman = renderReadHuman(humanSource, { noWrap, context: renderCtx }) + '\n';
       projectedBytes = Buffer.byteLength(renderedHuman, 'utf8');
       basis = 'human';
     } else if ((useCompactAll || defaultMaxInlineBrakeHops !== undefined) && isProjectableBodyAll) {
       if (compactView) {
-        const compForMeasure = withPrecedenceNotice(compactView.compactReadResult(selProjected, {
+        let compBase = compactView.compactReadResult(selProjected, {
           includeHandles: true,
+          ...(includeExamplesFlag ? { includeExamples: true } : {}),
           ...(defaultMaxInlineBrakeHops !== undefined ? { maxInlineBrakeHops: defaultMaxInlineBrakeHops } : {}),
           envelope: singleDeliveredRaw?.envelope,
-        }));
+        });
+        if (allSelectedExamples.length > 0) compBase = injectSelectedExamplesIntoCompact(compBase, allSelectedExamples);
+        const compForMeasure = attachTruncationMetadata(withPrecedenceNotice(compBase), {
+          mode: 'exact_selection',
+          rawResult: singleDeliveredRaw,
+          viewObj: retainedView,
+        });
         projectedBytes = Buffer.byteLength(JSON.stringify(compForMeasure) + '\n', 'utf8');
         basis = 'compact';
       } else {
         const renderCtx = buildReadRenderContext(singleDeliveredRaw, retainedView);
         let fallbackCompact = selProjected;
         try { fallbackCompact = compactReadResult(selProjected, { context: renderCtx }); } catch { fallbackCompact = selProjected; }
-        projectedBytes = Buffer.byteLength(JSON.stringify(withPrecedenceNotice(fallbackCompact)) + '\n', 'utf8');
+        if (allSelectedExamples.length > 0) fallbackCompact = injectSelectedExamplesIntoCompact(fallbackCompact, allSelectedExamples);
+        const decorated = attachTruncationMetadata(withPrecedenceNotice(fallbackCompact), {
+          mode: 'exact_selection',
+          rawResult: singleDeliveredRaw,
+          viewObj: retainedView,
+        });
+        projectedBytes = Buffer.byteLength(JSON.stringify(decorated) + '\n', 'utf8');
         basis = 'compact';
       }
     } else if (isProjectableBodyAll) {
-      let bodySerialized = JSON.stringify(withPrecedenceNotice(selProjected)) + '\n';
+      const bodyWithEx = allSelectedExamples.length > 0
+        ? injectSelectedExamplesIntoBody(selProjected, allSelectedExamples)
+        : selProjected;
+      const bodyDecorated = attachTruncationMetadata(withPrecedenceNotice(bodyWithEx), {
+        mode: 'exact_selection',
+        rawResult: singleDeliveredRaw,
+        viewObj: retainedView,
+      });
+      let bodySerialized = JSON.stringify(bodyDecorated) + '\n';
       basis = 'body';
       if (
         defaultBudgetStrategy === 'degrade'
@@ -5631,18 +6581,27 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         && compactView
         && Buffer.byteLength(bodySerialized, 'utf8') > readBudgetOpts.outputBudgetLimit
       ) {
-        const innerLim = Math.max(0, readBudgetOpts.outputBudgetLimit - PRECEDENCE_NOTICE_FIELD_BYTES);
-        try {
-          const degObj = withPrecedenceNotice(compactView.compactReadResult(selProjected, {
-            maxBytes: innerLim,
-            budgetStrategy: 'degrade',
+        const runAll = runUpstreamWithBudget({
+          invoke: (innerMax, innerStrat, useEx) => compactView.compactReadResult(selProjected, {
+            ...(innerMax !== undefined ? { maxBytes: innerMax } : {}),
+            budgetStrategy: innerStrat,
             includeHandles: true,
+            ...(useEx ? { includeExamples: true } : {}),
             envelope: singleDeliveredRaw?.envelope,
-          }));
-          bodySerialized = JSON.stringify(degObj) + '\n';
+          }),
+          decorate: obj => attachTruncationMetadata(withPrecedenceNotice(obj), {
+            mode: 'exact_selection',
+            rawResult: singleDeliveredRaw,
+            viewObj: retainedView,
+          }),
+          limit: readBudgetOpts.outputBudgetLimit,
+          budgetStrategy: 'degrade',
+          hasExamples: allSelectedExamples.length > 0,
+          attachExamples: inner => injectSelectedExamplesIntoCompact(inner, allSelectedExamples),
+        });
+        if (runAll.ok) {
+          bodySerialized = JSON.stringify(runAll.payload) + '\n';
           basis = 'compact';
-        } catch {
-          basis = 'body';
         }
       }
       projectedBytes = Buffer.byteLength(bodySerialized, 'utf8');

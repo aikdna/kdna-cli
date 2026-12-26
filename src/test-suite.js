@@ -2,6 +2,8 @@
 const { parseStrictSemver, compareSemver } = require('./activate.js');
 
 const SUITE_SCHEMA = 'kdna.test-suite/1';
+const SUITE_SCHEMA_V1_1 = 'kdna.test-suite/1.1';
+const SUPPORTED_SUITE_SCHEMAS = new Set([SUITE_SCHEMA, SUITE_SCHEMA_V1_1]);
 const SUITE_KEYS = new Set([
   'schema',
   'name',
@@ -13,6 +15,7 @@ const SUITE_KEYS = new Set([
   'required_judgment_ids',
   'closure_assertions',
   'content_assertions',
+  'budget_assertions',
 ]);
 const CLOSURE_ASSERTION_KEYS = new Set([
   'name',
@@ -22,15 +25,91 @@ const CLOSURE_ASSERTION_KEYS = new Set([
   'relationship_types',
 ]);
 const CONTENT_ASSERTION_KEYS = new Set([
+  'name',
   'judgment_id',
+  'scope',
+  'case_insensitive',
   'must_contain',
   'must_not_contain',
+  'regex',
+  'must_match_regex',
+  'forbidden_regex',
+  'must_not_match_regex',
+]);
+const BUDGET_ASSERTION_KEYS = new Set([
+  'catalog_max_bytes',
+  'closure_max_bytes',
+]);
+const CONTENT_SCOPES = new Set([
+  'positive_prose',
+  'guardrails_misuse',
+  'shared_declarations',
+  'catalog',
+  'all',
 ]);
 const VALID_RELATION_TYPES = new Set(['support', 'qualify', 'conflict', 'complement']);
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const MAX_REGEX_PATTERN_LENGTH = 256;
 
 const isPlainObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isNonEmptyString = v => typeof v === 'string' && v.trim().length > 0;
+
+function validateSafeRegex(pattern) {
+  if (!isNonEmptyString(pattern)) return { ok: false, reason: 'expected_non_empty_string' };
+  if (pattern.length > MAX_REGEX_PATTERN_LENGTH) {
+    return { ok: false, reason: 'regex_too_long', max_length: MAX_REGEX_PATTERN_LENGTH };
+  }
+  // Reject backreferences (\1..\9) and classic catastrophic nested quantifier shapes (ReDoS guard).
+  if (/\\[1-9]/.test(pattern)) {
+    return { ok: false, reason: 'unsafe_regex_backreference' };
+  }
+  if (/\([^)]*[+*][^)]*\)[+*?{]/.test(pattern) || /[+*]{2,}/.test(pattern) || /[+*?]\{/.test(pattern)) {
+    return { ok: false, reason: 'unsafe_regex_nested_quantifier' };
+  }
+  if (/\(\?[<!=][^)]*[+*][^)]*\)/.test(pattern)) {
+    return { ok: false, reason: 'unsafe_regex_quantified_lookaround' };
+  }
+  try {
+    new RegExp(pattern, 'u');
+  } catch {
+    try {
+      new RegExp(pattern);
+    } catch {
+      return { ok: false, reason: 'invalid_regex_syntax' };
+    }
+  }
+  return { ok: true };
+}
+
+function compileSafeRegex(pattern, caseInsensitive = false) {
+  const flags = caseInsensitive ? 'iu' : 'u';
+  try {
+    return new RegExp(pattern, flags);
+  } catch {
+    return new RegExp(pattern, caseInsensitive ? 'i' : '');
+  }
+}
+
+function normalizeRegexList(val) {
+  if (typeof val === 'string') return [val];
+  if (Array.isArray(val)) return val;
+  return [];
+}
+
+function checkRegexField(val, field) {
+  if (typeof val === 'string') {
+    const chk = validateSafeRegex(val);
+    return chk.ok ? { ok: true } : { ok: false, error: { field, reason: chk.reason } };
+  }
+  if (!Array.isArray(val)) {
+    return { ok: false, error: { field, reason: 'expected_string_or_array' } };
+  }
+  for (let i = 0; i < val.length; i += 1) {
+    const chk = validateSafeRegex(val[i]);
+    if (!chk.ok) return { ok: false, error: { field: `${field}[${i}]`, reason: chk.reason } };
+  }
+  return { ok: true };
+}
 
 function checkStringArray(val, field, { allowEmpty = false } = {}) {
   if (!Array.isArray(val)) return { ok: false, error: { field, reason: 'expected_array' } };
@@ -56,8 +135,8 @@ function validateTestSuite(suite) {
       diagnostics.push({ field: `/${key}`, reason: 'unknown_key', message: `Unknown suite key "${key}".` });
     }
   }
-  if (suite.schema !== undefined && suite.schema !== SUITE_SCHEMA) {
-    diagnostics.push({ field: '/schema', reason: 'invalid_schema', expected: SUITE_SCHEMA, actual: suite.schema });
+  if (suite.schema !== undefined && !SUPPORTED_SUITE_SCHEMAS.has(suite.schema)) {
+    diagnostics.push({ field: '/schema', reason: 'invalid_schema', expected: [...SUPPORTED_SUITE_SCHEMAS], actual: suite.schema });
   }
   if (suite.name !== undefined && !isNonEmptyString(suite.name)) {
     diagnostics.push({ field: '/name', reason: 'expected_non_empty_string' });
@@ -156,8 +235,17 @@ function validateTestSuite(suite) {
             diagnostics.push({ field: `${base}/${k}`, reason: 'unknown_key' });
           }
         }
+        if (ct.name !== undefined && !isNonEmptyString(ct.name)) {
+          diagnostics.push({ field: `${base}/name`, reason: 'expected_non_empty_string' });
+        }
         if (!isNonEmptyString(ct.judgment_id)) {
           diagnostics.push({ field: `${base}/judgment_id`, reason: 'expected_non_empty_string' });
+        }
+        if (ct.scope !== undefined && (typeof ct.scope !== 'string' || !CONTENT_SCOPES.has(ct.scope))) {
+          diagnostics.push({ field: `${base}/scope`, reason: 'invalid_scope', expected: [...CONTENT_SCOPES], actual: ct.scope });
+        }
+        if (ct.case_insensitive !== undefined && typeof ct.case_insensitive !== 'boolean') {
+          diagnostics.push({ field: `${base}/case_insensitive`, reason: 'expected_boolean', actual: ct.case_insensitive });
         }
         if (ct.must_contain !== undefined) {
           const mcChk = checkStringArray(ct.must_contain, `${base}/must_contain`, { allowEmpty: true });
@@ -167,15 +255,46 @@ function validateTestSuite(suite) {
           const mncChk = checkStringArray(ct.must_not_contain, `${base}/must_not_contain`, { allowEmpty: true });
           if (!mncChk.ok) diagnostics.push(mncChk.error);
         }
+        for (const rk of ['regex', 'must_match_regex', 'forbidden_regex', 'must_not_match_regex']) {
+          if (ct[rk] !== undefined) {
+            const rChk = checkRegexField(ct[rk], `${base}/${rk}`);
+            if (!rChk.ok) diagnostics.push(rChk.error);
+          }
+        }
         const hasCheck = (Array.isArray(ct.must_contain) && ct.must_contain.length > 0)
-          || (Array.isArray(ct.must_not_contain) && ct.must_not_contain.length > 0);
+          || (Array.isArray(ct.must_not_contain) && ct.must_not_contain.length > 0)
+          || normalizeRegexList(ct.regex).length > 0
+          || normalizeRegexList(ct.must_match_regex).length > 0
+          || normalizeRegexList(ct.forbidden_regex).length > 0
+          || normalizeRegexList(ct.must_not_match_regex).length > 0;
         if (!hasCheck) {
           diagnostics.push({
             field: base,
             reason: 'empty_content_assertion',
-            message: 'Content assertion must specify at least one of must_contain or must_not_contain.',
+            message: 'Content assertion must specify at least one of must_contain, must_not_contain, regex/must_match_regex, or forbidden_regex/must_not_match_regex.',
           });
         }
+      }
+    }
+  }
+  if (suite.budget_assertions !== undefined) {
+    if (!isPlainObject(suite.budget_assertions)) {
+      diagnostics.push({ field: '/budget_assertions', reason: 'not_an_object' });
+    } else {
+      const ba = suite.budget_assertions;
+      for (const k of Object.keys(ba)) {
+        if (!BUDGET_ASSERTION_KEYS.has(k)) {
+          diagnostics.push({ field: `/budget_assertions/${k}`, reason: 'unknown_key' });
+        }
+      }
+      if (ba.catalog_max_bytes !== undefined && (!Number.isSafeInteger(ba.catalog_max_bytes) || ba.catalog_max_bytes < 1)) {
+        diagnostics.push({ field: '/budget_assertions/catalog_max_bytes', reason: 'expected_positive_integer', actual: ba.catalog_max_bytes });
+      }
+      if (ba.closure_max_bytes !== undefined && (!Number.isSafeInteger(ba.closure_max_bytes) || ba.closure_max_bytes < 1)) {
+        diagnostics.push({ field: '/budget_assertions/closure_max_bytes', reason: 'expected_positive_integer', actual: ba.closure_max_bytes });
+      }
+      if (ba.catalog_max_bytes === undefined && ba.closure_max_bytes === undefined) {
+        diagnostics.push({ field: '/budget_assertions', reason: 'empty_budget_assertions', message: 'budget_assertions must declare catalog_max_bytes and/or closure_max_bytes.' });
       }
     }
   }
@@ -186,7 +305,8 @@ function validateTestSuite(suite) {
     || suite.ir_digest !== undefined
     || (Array.isArray(suite.required_judgment_ids) && suite.required_judgment_ids.length > 0)
     || (Array.isArray(suite.closure_assertions) && suite.closure_assertions.length > 0)
-    || (Array.isArray(suite.content_assertions) && suite.content_assertions.length > 0);
+    || (Array.isArray(suite.content_assertions) && suite.content_assertions.length > 0)
+    || (isPlainObject(suite.budget_assertions) && (suite.budget_assertions.catalog_max_bytes !== undefined || suite.budget_assertions.closure_max_bytes !== undefined));
   if (!hasAnyAssertion) {
     diagnostics.push({
       field: '/',
@@ -295,7 +415,166 @@ function buildJudgmentCorpusMap(view) {
   return { judgmentsById, corpusByJudgment };
 }
 
-async function runTestSuite({ suite, suiteFile, view, runExactSelection }) {
+function buildScopedCorpus(view) {
+  const { judgmentsById, corpusByJudgment } = buildJudgmentCorpusMap(view);
+  const nodes = Array.isArray(view?.ir?.nodes) ? view.ir.nodes : [];
+  const reasonsById = new Map();
+  const reasonsByJudgment = new Map();
+  const examplesByJudgment = new Map();
+  const exampleResultsByExample = new Map();
+  const misuseNodesByJudgment = new Map();
+  const assetMisuseParts = [];
+  const sharedDeclParts = [];
+  const assetAllParts = [];
+  let assetDecl = null;
+
+  for (const node of nodes) {
+    if (!isPlainObject(node) || !isPlainObject(node.value)) continue;
+    const v = node.value;
+    if (node.role === 'asset_declaration') {
+      assetDecl = v;
+      collectStrings(v, assetAllParts);
+      if (v.declarations?.misuse?.state === 'provided') collectStrings(v.declarations.misuse.value, assetMisuseParts);
+      if (v.declarations?.highest_question?.state === 'provided') collectStrings(v.declarations.highest_question.value, sharedDeclParts);
+      if (v.declarations?.worldview) collectStrings(v.declarations.worldview, sharedDeclParts);
+      if (v.declarations?.value_order) collectStrings(v.declarations.value_order, sharedDeclParts);
+    } else if (node.role === 'shared_declaration') {
+      collectStrings(v, sharedDeclParts);
+      collectStrings(v, assetAllParts);
+    } else if (node.role === 'reason') {
+      if (v.id) reasonsById.set(v.id, v);
+      if (v.judgment_ref) {
+        if (!reasonsByJudgment.has(v.judgment_ref)) reasonsByJudgment.set(v.judgment_ref, []);
+        reasonsByJudgment.get(v.judgment_ref).push(v);
+      }
+    } else if (node.role === 'example_result' && typeof node.owner?.id === 'string') {
+      if (!exampleResultsByExample.has(node.owner.id)) exampleResultsByExample.set(node.owner.id, []);
+      exampleResultsByExample.get(node.owner.id).push(v);
+    } else if (node.role === 'example') {
+      collectStrings(v, assetAllParts);
+      for (const a of (Array.isArray(v.adopted_judgments) ? v.adopted_judgments : [])) {
+        const jid = a?.judgment_id;
+        if (jid) {
+          if (!examplesByJudgment.has(jid)) examplesByJudgment.set(jid, []);
+          examplesByJudgment.get(jid).push(v);
+        }
+      }
+    } else if (node.role === 'misuse') {
+      collectStrings(v, assetAllParts);
+      const ownerJ = node.owner_judgment_id ?? (node.owner?.kind === 'judgment' ? node.owner.id : null);
+      if (ownerJ) {
+        const key = String(ownerJ);
+        if (!misuseNodesByJudgment.has(key)) misuseNodesByJudgment.set(key, []);
+        misuseNodesByJudgment.get(key).push(v);
+      } else if (node.owner?.kind === 'asset') {
+        collectStrings(v, assetMisuseParts);
+      }
+    } else if (node.role === 'boundary' || node.role === 'exception' || node.role === 'relationship') {
+      collectStrings(v, assetAllParts);
+    }
+  }
+
+  const positiveProseByJudgment = new Map();
+  const misuseByJudgment = new Map();
+  const catalogByJudgment = new Map();
+  const catalogEntries = Array.isArray(view?.ir?.catalog) ? view.ir.catalog : [];
+  const catalogEntryMap = new Map(catalogEntries.map(c => [c?.judgment_id, c]));
+
+  for (const [jid, jVal] of judgmentsById.entries()) {
+    // positive_prose: focus, core_expression.statement (+ formation_rule/text result), method, reasons, examples, scope.statement
+    // STRICTLY EXCLUDES misuse and asset-level misuse guardrail slots!
+    const posParts = [];
+    if (typeof jVal.focus === 'string' && jVal.focus.trim()) posParts.push(jVal.focus);
+    if (typeof jVal.core_expression?.statement === 'string' && jVal.core_expression.statement.trim()) posParts.push(jVal.core_expression.statement);
+    if (typeof jVal.formation_rule?.statement === 'string' && jVal.formation_rule.statement.trim()) posParts.push(jVal.formation_rule.statement);
+    if (jVal.result?.value?.kind === 'text' && typeof jVal.result.value.value === 'string' && jVal.result.value.value.trim()) {
+      posParts.push(jVal.result.value.value);
+    }
+    if (typeof jVal.scope?.statement === 'string' && jVal.scope.statement.trim()) posParts.push(jVal.scope.statement);
+    if (jVal.method) collectStrings(jVal.method, posParts);
+    const seenReasons = new Set();
+    for (const ref of (Array.isArray(jVal.reason_refs) ? jVal.reason_refs : [])) {
+      const r = reasonsById.get(ref);
+      if (r && !seenReasons.has(ref)) {
+        seenReasons.add(ref);
+        collectStrings(r, posParts);
+      }
+    }
+    for (const r of (reasonsByJudgment.get(jid) ?? [])) {
+      const key = r.id ?? r.statement;
+      if (!seenReasons.has(key)) {
+        seenReasons.add(key);
+        collectStrings(r, posParts);
+      }
+    }
+    for (const ex of (examplesByJudgment.get(jid) ?? [])) {
+      collectStrings(ex, posParts);
+      for (const er of (exampleResultsByExample.get(ex.id) ?? [])) collectStrings(er, posParts);
+    }
+    positiveProseByJudgment.set(jid, posParts.join('\n'));
+
+    // guardrails_misuse: ONLY judgment misuse slots
+    const misParts = [];
+    if (jVal.misuse?.state === 'provided') collectStrings(jVal.misuse.value, misParts);
+    else if (Array.isArray(jVal.misuse)) collectStrings(jVal.misuse, misParts);
+    for (const mn of (misuseNodesByJudgment.get(jid) ?? [])) collectStrings(mn, misParts);
+    misuseByJudgment.set(jid, misParts.join('\n'));
+
+    // catalog: focus + when (from catalog entry or scope.statement)
+    const catParts = [];
+    const catRow = catalogEntryMap.get(jid);
+    if (typeof catRow?.focus === 'string' && catRow.focus.trim()) catParts.push(catRow.focus);
+    else if (typeof jVal.focus === 'string' && jVal.focus.trim()) catParts.push(jVal.focus);
+    if (typeof catRow?.when === 'string' && catRow.when.trim()) catParts.push(catRow.when);
+    else if (typeof jVal.scope?.statement === 'string' && jVal.scope.statement.trim()) catParts.push(jVal.scope.statement);
+    catalogByJudgment.set(jid, catParts.join('\n'));
+  }
+
+  return {
+    judgmentsById,
+    corpusByJudgment,
+    positiveProseByJudgment,
+    misuseByJudgment,
+    catalogByJudgment,
+    assetMisuseText: assetMisuseParts.join('\n'),
+    sharedDeclarationsText: sharedDeclParts.join('\n'),
+    assetAllText: assetAllParts.join('\n'),
+    assetDecl,
+  };
+}
+
+function resolveScopedSegments(corpus, judgmentId, scope) {
+  if (judgmentId !== '*') {
+    if (scope === 'positive_prose') return [{ slot: judgmentId, text: corpus.positiveProseByJudgment.get(judgmentId) ?? '' }];
+    if (scope === 'guardrails_misuse') return [{ slot: judgmentId, text: corpus.misuseByJudgment.get(judgmentId) ?? '' }];
+    if (scope === 'shared_declarations') return [{ slot: 'shared_declarations', text: corpus.sharedDeclarationsText }];
+    if (scope === 'catalog') return [{ slot: `catalog:${judgmentId}`, text: corpus.catalogByJudgment.get(judgmentId) ?? '' }];
+    return [{ slot: judgmentId, text: corpus.corpusByJudgment.get(judgmentId) ?? '' }];
+  }
+  const segments = [];
+  if (scope === 'positive_prose') {
+    for (const [jid, txt] of corpus.positiveProseByJudgment.entries()) segments.push({ slot: jid, text: txt });
+    return segments;
+  }
+  if (scope === 'guardrails_misuse') {
+    if (corpus.assetMisuseText) segments.push({ slot: 'asset:misuse', text: corpus.assetMisuseText });
+    for (const [jid, txt] of corpus.misuseByJudgment.entries()) if (txt) segments.push({ slot: jid, text: txt });
+    return segments;
+  }
+  if (scope === 'shared_declarations') {
+    return [{ slot: 'shared_declarations', text: corpus.sharedDeclarationsText }];
+  }
+  if (scope === 'catalog') {
+    for (const [jid, txt] of corpus.catalogByJudgment.entries()) segments.push({ slot: `catalog:${jid}`, text: txt });
+    return segments;
+  }
+  // scope === 'all'
+  if (corpus.assetAllText) segments.push({ slot: 'asset', text: corpus.assetAllText });
+  for (const [jid, txt] of corpus.corpusByJudgment.entries()) segments.push({ slot: jid, text: txt });
+  return segments;
+}
+
+async function runTestSuite({ suite, suiteFile, view, runExactSelection, measureBudget }) {
   const startMs = Date.now();
   const observedAssetId = view.asset?.asset_id ?? null;
   const observedVersion = view.asset?.asset_version ?? null;
@@ -416,36 +695,122 @@ async function runTestSuite({ suite, suiteFile, view, runExactSelection }) {
   }
 
   if (Array.isArray(suite.content_assertions) && suite.content_assertions.length > 0) {
-    const { judgmentsById, corpusByJudgment } = buildJudgmentCorpusMap(view);
+    const corpus = buildScopedCorpus(view);
     for (let i = 0; i < suite.content_assertions.length; i += 1) {
       const ct = suite.content_assertions[i];
-      const label = `content:${ct.judgment_id}`;
-      if (!judgmentsById.has(ct.judgment_id)) {
+      // Commander Precision #3:
+      // - Specific single judgment_id with omitted scope -> defaults to "all" (100% v1 compat)
+      // - judgment_id: "*" with omitted scope -> defaults to "positive_prose" (excludes misuse guardrails)
+      const effectiveScope = ct.scope ?? (ct.judgment_id === '*' ? 'positive_prose' : 'all');
+      const caseInsensitive = ct.case_insensitive === true;
+      const label = ct.name || `content:${ct.judgment_id}${ct.scope ? `[${ct.scope}]` : ''}`;
+      if (ct.judgment_id !== '*' && !corpus.judgmentsById.has(ct.judgment_id)) {
         record({
           kind: 'content',
           name: label,
           judgment_id: ct.judgment_id,
+          scope: effectiveScope,
           passed: false,
           code: 'KDNA_JUDGMENT_ID_UNKNOWN',
           message: `Judgment "${ct.judgment_id}" was not found in the admitted asset.`,
         });
         continue;
       }
-      const text = corpusByJudgment.get(ct.judgment_id) ?? '';
-      const missingSubstrings = (ct.must_contain ?? []).filter(needle => !text.includes(needle));
-      const forbiddenSubstrings = (ct.must_not_contain ?? []).filter(needle => text.includes(needle));
-      const passed = missingSubstrings.length === 0 && forbiddenSubstrings.length === 0;
+      const segments = resolveScopedSegments(corpus, ct.judgment_id, effectiveScope);
+      const combinedText = segments.map(s => s.text).join('\n');
+      const haystack = caseInsensitive ? combinedText.toLowerCase() : combinedText;
+      const hasNeedle = (text, needle) => (caseInsensitive ? text.toLowerCase().includes(needle.toLowerCase()) : text.includes(needle));
+
+      const missingSubstrings = (ct.must_contain ?? []).filter(needle => !haystack.includes(caseInsensitive ? needle.toLowerCase() : needle));
+      const forbiddenSubstrings = [];
+      const forbiddenMatchedSlots = new Set();
+      for (const needle of (ct.must_not_contain ?? [])) {
+        if (hasNeedle(combinedText, needle)) {
+          forbiddenSubstrings.push(needle);
+          for (const seg of segments) {
+            if (hasNeedle(seg.text, needle)) forbiddenMatchedSlots.add(seg.slot);
+          }
+        }
+      }
+
+      const requiredRegexes = [...normalizeRegexList(ct.regex), ...normalizeRegexList(ct.must_match_regex)];
+      const forbiddenRegexes = [...normalizeRegexList(ct.forbidden_regex), ...normalizeRegexList(ct.must_not_match_regex)];
+      const missingRegexes = [];
+      for (const pat of requiredRegexes) {
+        const re = compileSafeRegex(pat, caseInsensitive);
+        if (!re.test(combinedText)) missingRegexes.push(pat);
+      }
+      const matchedForbiddenRegexes = [];
+      for (const pat of forbiddenRegexes) {
+        const re = compileSafeRegex(pat, caseInsensitive);
+        if (re.test(combinedText)) {
+          matchedForbiddenRegexes.push(pat);
+          for (const seg of segments) {
+            if (re.test(seg.text)) forbiddenMatchedSlots.add(seg.slot);
+          }
+        }
+      }
+
+      const passed = missingSubstrings.length === 0
+        && forbiddenSubstrings.length === 0
+        && missingRegexes.length === 0
+        && matchedForbiddenRegexes.length === 0;
       const problems = [];
       if (missingSubstrings.length) problems.push(`missing expected text: ${JSON.stringify(missingSubstrings)}`);
       if (forbiddenSubstrings.length) problems.push(`matched forbidden text: ${JSON.stringify(forbiddenSubstrings)}`);
+      if (missingRegexes.length) problems.push(`missing expected regex: ${JSON.stringify(missingRegexes)}`);
+      if (matchedForbiddenRegexes.length) problems.push(`matched forbidden regex: ${JSON.stringify(matchedForbiddenRegexes)}`);
+      const matchedIn = [...forbiddenMatchedSlots].sort();
       record({
         kind: 'content',
         name: label,
         judgment_id: ct.judgment_id,
+        scope: effectiveScope,
+        ...(caseInsensitive ? { case_insensitive: true } : {}),
         passed,
         ...(missingSubstrings.length ? { missing_substrings: missingSubstrings } : {}),
         ...(forbiddenSubstrings.length ? { forbidden_substrings: forbiddenSubstrings } : {}),
-        ...(!passed ? { message: `Content assertion on "${ct.judgment_id}" failed: ${problems.join('; ')}.` } : {}),
+        ...(missingRegexes.length ? { missing_regexes: missingRegexes } : {}),
+        ...(matchedForbiddenRegexes.length ? { matched_forbidden_regexes: matchedForbiddenRegexes } : {}),
+        ...(matchedIn.length ? { matched_in: matchedIn } : {}),
+        ...(!passed ? { message: `Content assertion on "${ct.judgment_id}" (scope=${effectiveScope}) failed: ${problems.join('; ')}${matchedIn.length ? ` in [${matchedIn.join(', ')}]` : ''}.` } : {}),
+      });
+    }
+  }
+
+  if (isPlainObject(suite.budget_assertions)) {
+    const ba = suite.budget_assertions;
+    if (ba.catalog_max_bytes !== undefined) {
+      const measured = typeof measureBudget === 'function'
+        ? await measureBudget('catalog')
+        : { ok: true, bytes: Buffer.byteLength(JSON.stringify(view?.ir?.catalog ?? []), 'utf8') };
+      const observed = measured?.ok === true ? measured.bytes : null;
+      const passed = typeof observed === 'number' && observed <= ba.catalog_max_bytes;
+      record({
+        kind: 'budget',
+        name: 'budget:catalog_max_bytes',
+        metric: 'catalog_max_bytes',
+        max_bytes: ba.catalog_max_bytes,
+        observed_bytes: observed,
+        passed,
+        ...(!passed ? { message: observed === null ? 'Unable to measure catalog compact bytes.' : `Catalog compact size (${observed} B) exceeds catalog_max_bytes (${ba.catalog_max_bytes} B).` } : {}),
+      });
+    }
+    if (ba.closure_max_bytes !== undefined) {
+      const measured = typeof measureBudget === 'function'
+        ? await measureBudget('closure')
+        : { ok: false, bytes: null };
+      const observed = measured?.ok === true ? measured.bytes : null;
+      const passed = typeof observed === 'number' && observed <= ba.closure_max_bytes;
+      record({
+        kind: 'budget',
+        name: 'budget:closure_max_bytes',
+        metric: 'closure_max_bytes',
+        max_bytes: ba.closure_max_bytes,
+        observed_bytes: observed,
+        ...(measured?.judgment_id ? { worst_judgment_id: measured.judgment_id } : {}),
+        passed,
+        ...(!passed ? { message: observed === null ? 'Unable to measure worst-case closure compact bytes.' : `Worst-case closure compact size (${observed} B${measured?.judgment_id ? ` on ${measured.judgment_id}` : ''}) exceeds closure_max_bytes (${ba.closure_max_bytes} B).` } : {}),
       });
     }
   }
@@ -458,6 +823,7 @@ async function runTestSuite({ suite, suiteFile, view, runExactSelection }) {
     ...(failedCount > 0 ? { code: 'KDNA_TEST_FAILED' } : {}),
     suite: {
       ...(suite.name ? { name: suite.name } : {}),
+      schema: suite.schema,
       file: suiteFile,
     },
     asset: {
@@ -480,7 +846,12 @@ async function runTestSuite({ suite, suiteFile, view, runExactSelection }) {
 
 module.exports = {
   SUITE_SCHEMA,
+  SUITE_SCHEMA_V1_1,
+  SUPPORTED_SUITE_SCHEMAS,
+  CONTENT_SCOPES,
+  validateSafeRegex,
   validateTestSuite,
   buildJudgmentCorpusMap,
+  buildScopedCorpus,
   runTestSuite,
 };

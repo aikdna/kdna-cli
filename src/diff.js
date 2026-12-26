@@ -3,8 +3,9 @@
 // (the objects returned by inspectWholeSectionSnapshot) and a plain-text renderer.
 // No I/O, no ANSI colour, deterministic ordering (code-point order of ids).
 
-const { wrap: wrapHuman } = require('./human.js');
+const { wrap: wrapHuman, extractReadingSections } = require('./human.js');
 const FORMAT = 'kdna.diff/1';
+const STRUCTURAL_PARITY_FORMAT = 'kdna.diff.structural-parity/1';
 
 function canonicalJson(value) {
   if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
@@ -535,4 +536,321 @@ function renderDiffHuman(diff, options = {}) {
   }
 }
 
-module.exports = { diffViews, renderDiffHuman, canonicalJson };
+function extractBoundaryKindsFromNode(jVal, ownedBoundaryNodes = []) {
+  const embedded = jVal?.boundaries?.state === 'provided' && Array.isArray(jVal.boundaries.value)
+    ? jVal.boundaries.value
+    : [];
+  const sourceList = embedded.length > 0 ? embedded : ownedBoundaryNodes;
+  return sourceList
+    .map(b => (typeof b?.effect === 'string' && b.effect.trim() ? b.effect.trim() : 'limit'))
+    .sort(cmp);
+}
+
+function extractAssetBoundaryKinds(view, decl) {
+  const allNodes = nodesOf(view);
+  const assetBoundaryNodes = allNodes
+    .filter(n => n?.role === 'boundary' && n.owner?.kind === 'asset' && n.activation?.kind !== 'exception' && isObject(n.value))
+    .map(n => n.value);
+  if (assetBoundaryNodes.length > 0) {
+    return assetBoundaryNodes
+      .map(b => (typeof b?.effect === 'string' && b.effect.trim() ? b.effect.trim() : 'limit'))
+      .sort(cmp);
+  }
+  const declBounds = decl?.declarations?.boundaries?.state === 'provided' && Array.isArray(decl.declarations.boundaries.value)
+    ? decl.declarations.boundaries.value
+    : [];
+  return declBounds
+    .map(b => (typeof b?.effect === 'string' && b.effect.trim() ? b.effect.trim() : 'limit'))
+    .sort(cmp);
+}
+
+function extractStructuralSnapshot(view) {
+  const allNodes = nodesOf(view);
+  const decl = allNodes.find(n => n?.role === 'asset_declaration' && isObject(n.value))?.value ?? {};
+  const assetUid = decl?.asset_uid ?? view?.asset?.asset_uid ?? null;
+  const version = view?.asset?.asset_version ?? null;
+
+  const judgmentsById = new Map();
+  const ownedBoundariesByJudgment = new Map();
+  const exampleCountsByJudgment = new Map();
+  let totalExamples = 0;
+
+  for (const node of allNodes) {
+    if (!isObject(node) || !isObject(node.value)) continue;
+    if (node.role === 'judgment') {
+      const id = String(node.target?.id ?? node.value.id ?? node.id);
+      judgmentsById.set(id, node.value);
+    } else if (node.role === 'boundary' && node.activation?.kind !== 'exception') {
+      const ownerJ = node.owner_judgment_id ?? (node.owner?.kind === 'judgment' ? node.owner.id : null);
+      if (ownerJ) {
+        const key = String(ownerJ);
+        if (!ownedBoundariesByJudgment.has(key)) ownedBoundariesByJudgment.set(key, []);
+        ownedBoundariesByJudgment.get(key).push(node.value);
+      }
+    } else if (node.role === 'example') {
+      totalExamples += 1;
+      for (const a of (Array.isArray(node.value.adopted_judgments) ? node.value.adopted_judgments : [])) {
+        if (typeof a?.judgment_id === 'string' && a.judgment_id) {
+          exampleCountsByJudgment.set(a.judgment_id, (exampleCountsByJudgment.get(a.judgment_id) ?? 0) + 1);
+        }
+      }
+    }
+  }
+
+  const catalogIds = Array.isArray(view?.ir?.catalog) && view.ir.catalog.length > 0
+    ? view.ir.catalog.map(c => c?.judgment_id).filter(id => typeof id === 'string' && id)
+    : [...judgmentsById.keys()].sort(cmp);
+
+  const sections = extractReadingSections(decl?.extensions).map(s => ({
+    id: s.id,
+    range: s.range ?? null,
+    judgment_ids: [...s.judgment_ids],
+  }));
+
+  const relCounts = new Map();
+  const relMeta = new Map();
+  const rawRels = Array.isArray(view?.ir?.relationships) ? view.ir.relationships : [];
+  for (const row of rawRels) {
+    const val = isObject(row) && isObject(row.value) && !row.kind ? row.value : row;
+    if (!isObject(val)) continue;
+    const kind = val?.kind?.term ?? val?.kind ?? '';
+    const participants = (Array.isArray(val.participants) ? val.participants : [])
+      .map(p => ({ role: p?.role?.term ?? p?.role ?? '', judgment_ref: p?.judgment_ref ?? '' }))
+      .sort((a, b) => cmp(a.role + '=' + a.judgment_ref, b.role + '=' + b.judgment_ref));
+    const norm = { kind, participants };
+    const key = canonicalJson(norm);
+    relCounts.set(key, (relCounts.get(key) ?? 0) + 1);
+    if (!relMeta.has(key)) relMeta.set(key, norm);
+  }
+
+  const boundaryKindsByJudgment = new Map();
+  for (const [jid, jVal] of judgmentsById.entries()) {
+    boundaryKindsByJudgment.set(jid, extractBoundaryKindsFromNode(jVal, ownedBoundariesByJudgment.get(jid) ?? []));
+  }
+
+  return {
+    asset_uid: assetUid,
+    version,
+    judgment_ids: catalogIds,
+    sections,
+    rel_counts: relCounts,
+    rel_meta: relMeta,
+    rel_total: rawRels.length,
+    asset_boundary_kinds: extractAssetBoundaryKinds(view, decl),
+    boundary_kinds_by_judgment: boundaryKindsByJudgment,
+    example_counts_by_judgment: exampleCountsByJudgment,
+    total_examples: totalExamples,
+  };
+}
+
+/**
+ * Pure structural-isomorphism check between two admitted whole-asset views
+ * (ignoring natural-language prose differences, localized section numbers/titles, and digests).
+ */
+function diffStructuralParity(leftView, rightView) {
+  const L = extractStructuralSnapshot(leftView);
+  const R = extractStructuralSnapshot(rightView);
+  const mismatches = [];
+
+  if (L.asset_uid !== R.asset_uid) {
+    mismatches.push({
+      check: 'asset_uid',
+      reason: 'asset_uid_mismatch',
+      left: L.asset_uid,
+      right: R.asset_uid,
+      message: `asset_uid differs: left="${L.asset_uid}" vs right="${R.asset_uid}".`,
+    });
+  }
+  if (L.version !== R.version) {
+    mismatches.push({
+      check: 'version',
+      reason: 'version_mismatch',
+      left: L.version,
+      right: R.version,
+      message: `version differs: left="${L.version}" vs right="${R.version}".`,
+    });
+  }
+
+  const leftIdSet = new Set(L.judgment_ids);
+  const rightIdSet = new Set(R.judgment_ids);
+  const missingInRight = L.judgment_ids.filter(id => !rightIdSet.has(id));
+  const extraInRight = R.judgment_ids.filter(id => !leftIdSet.has(id));
+  if (missingInRight.length > 0) {
+    mismatches.push({
+      check: 'judgment_ids',
+      reason: 'missing_in_target',
+      judgment_ids: missingInRight,
+      message: `Target is missing ${missingInRight.length} judgment(s): ${missingInRight.join(', ')}.`,
+    });
+  }
+  if (extraInRight.length > 0) {
+    mismatches.push({
+      check: 'judgment_ids',
+      reason: 'extra_in_target',
+      judgment_ids: extraInRight,
+      message: `Target has ${extraInRight.length} extra judgment(s): ${extraInRight.join(', ')}.`,
+    });
+  }
+  if (missingInRight.length === 0 && extraInRight.length === 0 && canonicalJson(L.judgment_ids) !== canonicalJson(R.judgment_ids)) {
+    mismatches.push({
+      check: 'judgment_ids',
+      reason: 'order_mismatch',
+      left: L.judgment_ids,
+      right: R.judgment_ids,
+      message: 'Judgment IDs match as a set but differ in catalog order.',
+    });
+  }
+
+  // Sections partitioning (IDs, ranges, member judgment_ids; ignores localized title/number)
+  if (L.sections.length !== R.sections.length) {
+    mismatches.push({
+      check: 'sections',
+      reason: 'section_count_mismatch',
+      left: L.sections.length,
+      right: R.sections.length,
+      message: `Section count differs: left=${L.sections.length} vs right=${R.sections.length}.`,
+    });
+  }
+  const secLen = Math.min(L.sections.length, R.sections.length);
+  for (let i = 0; i < secLen; i++) {
+    const ls = L.sections[i], rs = R.sections[i];
+    if (ls.id !== rs.id || ls.range !== rs.range || canonicalJson(ls.judgment_ids) !== canonicalJson(rs.judgment_ids)) {
+      mismatches.push({
+        check: 'sections',
+        reason: 'section_partition_mismatch',
+        index: i,
+        left: ls,
+        right: rs,
+        message: `Section[${i}] mismatch: left=${ls.id} (${ls.range ?? '-'}, ${ls.judgment_ids.length} IDs) vs right=${rs.id} (${rs.range ?? '-'}, ${rs.judgment_ids.length} IDs).`,
+      });
+    }
+  }
+
+  // Relationships topology (kind + participant judgment_ref + role)
+  for (const key of [...new Set([...L.rel_counts.keys(), ...R.rel_counts.keys()])].sort(cmp)) {
+    const lc = L.rel_counts.get(key) ?? 0;
+    const rc = R.rel_counts.get(key) ?? 0;
+    if (lc !== rc) {
+      const edge = L.rel_meta.get(key) ?? R.rel_meta.get(key);
+      const label = `${edge.kind} [${edge.participants.map(p => `${p.role}:${p.judgment_ref}`).join(', ')}]`;
+      mismatches.push({
+        check: 'relationships',
+        reason: lc > rc ? 'missing_relationship_in_target' : 'extra_relationship_in_target',
+        relationship: edge,
+        left_count: lc,
+        right_count: rc,
+        message: `Relationship topology mismatch for ${label}: left=${lc} vs right=${rc}.`,
+      });
+    }
+  }
+
+  // Asset-level boundaries (counts & kinds)
+  if (canonicalJson(L.asset_boundary_kinds) !== canonicalJson(R.asset_boundary_kinds)) {
+    mismatches.push({
+      check: 'boundaries',
+      scope: 'asset',
+      reason: 'asset_boundaries_mismatch',
+      left: L.asset_boundary_kinds,
+      right: R.asset_boundary_kinds,
+      message: `Asset-level boundaries mismatch: left=[${L.asset_boundary_kinds.join(', ')}] (${L.asset_boundary_kinds.length}) vs right=[${R.asset_boundary_kinds.join(', ')}] (${R.asset_boundary_kinds.length}).`,
+    });
+  }
+
+  // Per-judgment boundaries & example counts (on common judgment IDs)
+  const commonIds = L.judgment_ids.filter(id => rightIdSet.has(id));
+  for (const jid of commonIds) {
+    const lb = L.boundary_kinds_by_judgment.get(jid) ?? [];
+    const rb = R.boundary_kinds_by_judgment.get(jid) ?? [];
+    if (canonicalJson(lb) !== canonicalJson(rb)) {
+      mismatches.push({
+        check: 'boundaries',
+        scope: 'judgment',
+        judgment_id: jid,
+        reason: 'judgment_boundaries_mismatch',
+        left: lb,
+        right: rb,
+        message: `Boundaries mismatch on "${jid}": left=[${lb.join(', ')}] (${lb.length}) vs right=[${rb.join(', ')}] (${rb.length}).`,
+      });
+    }
+    const le = L.example_counts_by_judgment.get(jid) ?? 0;
+    const re = R.example_counts_by_judgment.get(jid) ?? 0;
+    if (le !== re) {
+      mismatches.push({
+        check: 'examples',
+        scope: 'judgment',
+        judgment_id: jid,
+        reason: 'judgment_example_count_mismatch',
+        left: le,
+        right: re,
+        message: `Example count mismatch on "${jid}": left=${le} vs right=${re}.`,
+      });
+    }
+  }
+  if (L.total_examples !== R.total_examples) {
+    mismatches.push({
+      check: 'examples',
+      scope: 'asset',
+      reason: 'total_example_count_mismatch',
+      left: L.total_examples,
+      right: R.total_examples,
+      message: `Total example count differs: left=${L.total_examples} vs right=${R.total_examples}.`,
+    });
+  }
+
+  const parity = mismatches.length === 0;
+  return {
+    format: STRUCTURAL_PARITY_FORMAT,
+    parity,
+    status: parity ? 'match' : 'mismatch',
+    ...(parity ? {} : { code: 'KDNA_STRUCTURAL_PARITY_MISMATCH' }),
+    left: summarize(leftView),
+    right: summarize(rightView),
+    summary: {
+      asset_uid_match: L.asset_uid === R.asset_uid,
+      version_match: L.version === R.version,
+      judgment_count_left: L.judgment_ids.length,
+      judgment_count_right: R.judgment_ids.length,
+      section_count_left: L.sections.length,
+      section_count_right: R.sections.length,
+      relationship_count_left: L.rel_total,
+      relationship_count_right: R.rel_total,
+      example_count_left: L.total_examples,
+      example_count_right: R.total_examples,
+      mismatch_count: mismatches.length,
+    },
+    mismatches,
+    action_authorized: false,
+  };
+}
+
+function renderStructuralParityHuman(result, options = {}) {
+  const noWrap = Boolean(options && options.noWrap === true);
+  if (!isObject(result) || result.format !== STRUCTURAL_PARITY_FORMAT) {
+    return 'Not a kdna.diff.structural-parity/1 result.\n' + JSON.stringify(result, null, 2) + '\n';
+  }
+  const s = result.summary ?? {};
+  const out = [
+    `KDNA Structural Parity [${result.parity ? 'MATCH' : 'MISMATCH'}]`,
+    '  - ' + assetLabel(result.left),
+    '  + ' + assetLabel(result.right),
+    `  Summary: judgments=${s.judgment_count_left ?? 0}/${s.judgment_count_right ?? 0}, sections=${s.section_count_left ?? 0}/${s.section_count_right ?? 0}, relationships=${s.relationship_count_left ?? 0}/${s.relationship_count_right ?? 0}, examples=${s.example_count_left ?? 0}/${s.example_count_right ?? 0}, mismatches=${s.mismatch_count ?? 0}`,
+  ];
+  if (result.parity) {
+    out.push('  100% structural isomorphism verified (asset_uid, version, judgment_ids, sections, relationships, boundaries, examples).');
+  } else {
+    out.push('', `Mismatches (${result.mismatches.length}):`);
+    for (const m of result.mismatches) {
+      out.push(wrap(`! [${m.check}:${m.reason}] ${m.message}`, 100, '  ', noWrap));
+    }
+  }
+  return out.join('\n') + '\n';
+}
+
+module.exports = {
+  diffViews,
+  renderDiffHuman,
+  diffStructuralParity,
+  renderStructuralParityHuman,
+  STRUCTURAL_PARITY_FORMAT,
+  canonicalJson,
+};
