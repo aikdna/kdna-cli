@@ -6,7 +6,7 @@
 const { englishAliasFor, chineseLabelFor } = require('./draft.js');
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const WIDTH = 100;
-const REALITY_PRECEDENCE_HEADER = 'Reality > File: verified live facts (current codebase, tests, logs, security advisories) take precedence over stale factual premises in this file; note any stale premise explicitly while keeping human priorities, boundaries, and conflict brakes intact.';
+const REALITY_PRECEDENCE_HEADER = 'Reality > File: verified live facts (primary sources, current state, and direct observations) take precedence over stale factual premises in this file; note any stale premise explicitly while keeping human priorities, boundaries, and conflict brakes intact.';
 
 function isEastAsianWide(cp) {
   return (cp >= 0x1100 && cp <= 0x115f)
@@ -188,6 +188,12 @@ const ERROR_CODES = Object.freeze({
     exit_code: 1,
     summary: 'The complete read response exceeds the active --budget limit.',
     next: 'Retry with a larger --budget (above the required bytes shown); nothing was truncated.',
+  },
+  READ_COMPACT_DEGRADED: {
+    category: 'read',
+    exit_code: 0,
+    summary: 'Compact read output was degraded under --budget-strategy degrade while preserving the Tier-0 safety floor (boundaries, exceptions, misuse, conflict/qualify brakes).',
+    next: 'Increase --budget to at least truncation_diagnostic.untruncated_bytes or omit --budget-strategy degrade for complete output.',
   },
   READ_RESPONSE_BUDGET_TOO_SMALL: {
     category: 'read',
@@ -780,8 +786,8 @@ const ERROR_CODES = Object.freeze({
   KDNA_HUB_MANIFEST_LINT_FAILED: {
     category: 'authoring',
     exit_code: 1,
-    summary: 'The `.kdna` container failed KDNA Hub verification gates (`system_warning_count` must be 0 and `closure_status` must be `"clean"`).',
-    next: 'Run `kdna lint <asset.kdna> --closure --format human` to resolve system warnings or closure cascades before submitting to KDNA Hub.',
+    summary: 'The `.kdna` container failed KDNA Hub verification gates (`system_warning_count` must be 0, `craft_error_count` must be 0, and `closure_status` must be `"clean"`).',
+    next: 'Run `kdna lint <asset.kdna> --closure --allow-read --format human` to resolve craft errors, system warnings, or closure cascades before submitting to KDNA Hub.',
   },
   KDNA_TEST_SUITE_INVALID: {
     category: 'authoring',
@@ -962,6 +968,360 @@ const ERROR_CODES = Object.freeze({
     exit_code: 1,
     summary: 'RFC-0024 compression was requested for a password-protected or `access: licensed` container, which the shipped Reader unlock paths cannot read when ZIP entries use method 8.',
     next: 'Use `--compression none` (default) for protected containers, or pass `--allow-compressed-protected` only when every consumer supports compressed protected containers.',
+  },
+  KDNA_CRAFT_SINGLE_QUESTION_ONLY: {
+    category: 'craft',
+    exit_code: 1,
+    summary: 'A judgment focus is not a single genuine question ending with exactly one ? or ？.',
+    next: 'Rewrite the focus as one natural question ending with a single trailing ? or ？.',
+  },
+  KDNA_CRAFT_NO_IMPERATIVE_QUESTION: {
+    category: 'craft',
+    exit_code: 1,
+    summary: 'A judgment focus bolts a question mark onto an imperative command or declarative rule without genuine inquiry framing.',
+    next: 'Reframe the focus as an authentic question (e.g. How / Why / When / 如何 / 为什么 / 是否 / 还是).',
+  },
+  KDNA_CRAFT_FOCUS_LENGTH_CEILING: {
+    category: 'craft',
+    exit_code: 1,
+    summary: 'A judgment focus exceeds the weighted-unit or character length ceiling in schema/quality-contract.json.',
+    next: 'Tighten the focus naturally without mechanical truncation and place routing keywords in applies_when.',
+  },
+  KDNA_CRAFT_NO_STRAWMAN_BINARY: {
+    category: 'craft',
+    exit_code: 1,
+    summary: 'A judgment focus pairs a sensible practice against an absurd strawman caricature.',
+    next: 'Replace the loaded binary with the real tension between two plausible priorities, or ask an open question.',
+  },
+  KDNA_CRAFT_NO_REPEATED_SUBSTRING_OR_TYPO: {
+    category: 'craft',
+    exit_code: 1,
+    summary: 'Authored prose contains duplicated characters, duplicated phrases, or repeated punctuation.',
+    next: 'Remove the duplicated character, phrase, or punctuation reported in the diagnostic field.',
+  },
+  KDNA_CRAFT_QA_POLARITY_CONSISTENCY: {
+    category: 'craft',
+    exit_code: 1,
+    summary: 'An open-ended focus question (How/Why/What/如何/为什么) is answered with a bare binary lead (Yes./No./是的。/不是。).',
+    next: 'Answer the open-ended question directly instead of opening with a bare binary lead.',
+  },
+  KDNA_CRAFT_REGISTER_PURITY: {
+    category: 'craft',
+    exit_code: 0,
+    summary: 'Authored text contains domain-mismatched engineering/legal/support jargon (such as 严禁, 核实, 用户, user), generator boilerplate, or internal eval ID tags in a non-technical work.',
+    next: 'Replace mismatched jargon or template prefixes with natural domain-appropriate wording.',
+  },
+  KDNA_CRAFT_NO_NEAR_DUPLICATE_FOCUS: {
+    category: 'craft',
+    exit_code: 0,
+    summary: 'Two judgment focus questions are exact or near duplicates after normalization.',
+    next: 'Clarify how the two questions differ or merge overlapping judgment entries.',
+  },
+  KDNA_SYSTEM_SUPPORT_CYCLE: {
+    category: 'system',
+    exit_code: 0,
+    summary: 'Support relationships form a directed cycle so no judgment in the loop rests independently.',
+    next: 'Break the support cycle by removing a redundant support edge or converting a mutual link to complement.',
+  },
+  KDNA_SYSTEM_SUPPORT_CONFLICT_PAIR: {
+    category: 'system',
+    exit_code: 0,
+    summary: 'The same pair of judgments is connected by both support and conflict relationships.',
+    next: 'Clarify whether the two judgments genuinely conflict or support each other and remove the contradictory edge.',
+  },
+  KDNA_SYSTEM_WITHDRAWN_UPSTREAM: {
+    category: 'system',
+    exit_code: 0,
+    summary: 'An active downstream judgment still depends on an upstream judgment marked withdrawn.',
+    next: 'Update the downstream judgment, point it to the replacement judgment, or withdraw it too.',
+  },
+  KDNA_SYSTEM_VALUE_ORDER_DUPLICATE: {
+    category: 'system',
+    exit_code: 0,
+    summary: 'A shared value_order declaration repeats the same entry more than once.',
+    next: 'Remove duplicate entries so value_order expresses a strict priority ranking.',
+  },
+  KDNA_SYSTEM_VALUE_ORDER_MISSING_ENTRIES: {
+    category: 'system',
+    exit_code: 0,
+    summary: 'A scoped value_order declaration ranks fewer items than its applies_to judgment scope.',
+    next: 'Include every scoped item in value_order or narrow applies_to to match the ranked list.',
+  },
+  KDNA_LINT_TRANSITIVE_CLOSURE_CASCADE: {
+    category: 'authoring',
+    exit_code: 0,
+    summary: 'Selecting one judgment transitively pulls a large slice of the asset through mandatory closure edges.',
+    next: 'Convert loose topical qualify/support links to complement while preserving genuine conflict brakes.',
+  },
+  KDNA_LINT_CLOSURE_HUB_FANOUT: {
+    category: 'authoring',
+    exit_code: 0,
+    summary: 'A single judgment acts as a high-fanout 1-hop hub or exceeds the single-ID compact closure size warning threshold.',
+    next: 'Convert non-brake topical qualify/support edges to complement or split the hub into narrower scoped judgments while keeping genuine conflict brakes intact.',
+  },
+  KDNA_LINT_JOINT_CLOSURE_BLAST_RADIUS: {
+    category: 'authoring',
+    exit_code: 0,
+    summary: 'Selecting 2 or 3 judgments jointly pulls a large fraction or byte volume of the asset into mandatory closure.',
+    next: 'Review closure.top_amplifying_edges and closure.fix_hint to decouple loose qualify/support bridges into complement.',
+  },
+  KDNA_LINT_FORBIDDEN_EXTENSION: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'A critical:true extension, experimental ext:kdna-exp-* extension, or judgment-level extension appeared in pure 0.6.0 trace-crystallized output.',
+    next: 'Remove forbidden extensions and express examples, open questions, and provenance using native 0.6.0 fields.',
+  },
+  KDNA_INVALID_AS_OF_DATE: {
+    category: 'cli',
+    exit_code: 2,
+    summary: 'The --as-of date passed to staleness scanning is not a valid YYYY-MM-DD UTC date.',
+    next: 'Pass a valid ISO calendar date such as `--as-of 2026-12-26`.',
+  },
+  KDNA_LINT_FORMAT_ONLY_NOT_CRAFT_CLEAN: {
+    category: 'authoring',
+    exit_code: 2,
+    summary: '`--format-only` skips CRAFT_CHECKED evaluation and cannot be combined with craft-clean gating or used to claim craft-clean status.',
+    next: 'Re-run `kdna lint` without `--format-only` (and with `--allow-read` on `.kdna` containers) to evaluate CRAFT_CHECKED.',
+  },
+  KDNA_LINT_UNDISCLOSED_CRAFT_CLAIM: {
+    category: 'permission',
+    exit_code: 2,
+    summary: 'A craft-clean verification claim on a `.kdna` container requires explicit `--allow-read` disclosure.',
+    next: 'Re-run `kdna lint <asset.kdna> --allow-read` to perform a disclosed craft verification.',
+  },
+  KDNA_LINT_CRAFT_FAILED: {
+    category: 'craft',
+    exit_code: 1,
+    summary: 'One or more blocking CRAFT_CHECKED rules failed during lint verification.',
+    next: 'Inspect the reported `craft_check.errors` and resolve every blocking craft error.',
+  },
+  KDNA_DRAFT_DOUBLE_SERIALIZED: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'The input JSON file contains a double-serialized JSON string ("{\\"...\\"}") instead of a top-level JSON object.',
+    next: 'Unwrap one JSON.parse() layer so the file stores the raw JSON object directly (not a quoted string) and retry.',
+  },
+  KDNA_STRUCTURAL_PARITY_MISMATCH: {
+    category: 'diff',
+    exit_code: 1,
+    summary: '`kdna diff --structural-parity` detected structural divergence between the two assets (asset_uid, version, judgment_ids, sections, relationships, boundaries, or example counts).',
+    next: 'Inspect the reported `mismatches[]` array and align both editions structurally before release.',
+  },
+  KDNA_REVISION_LINEAGE_MISSING: {
+    category: 'authoring',
+    exit_code: 0,
+    summary: 'Asset version was incremented without recording prior ancestry in `asset.lineage`.',
+    next: 'Use `kdna draft-patch --in-place --auto-lineage` (or populate `asset.lineage`), then promote live containers via `kdna activate` instead of creating ad-hoc shadow copies.',
+  },
+  KDNA_ALREADY_PROTECTED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'The input `.kdna` container is already password-protected.',
+    next: 'Use `kdna unprotect` to decrypt, or pass a passphrase to `kdna read` / `kdna source-open` / `kdna source-pack`.',
+  },
+  KDNA_NOT_PROTECTED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'The input `.kdna` container is already unprotected plaintext.',
+    next: 'No decryption is needed; read or inspect the public `.kdna` file directly.',
+  },
+  KDNA_PASSWORD_SOURCE_UNREADABLE: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'The configured `--password-file` or `--password-fd` could not be opened as a regular non-symlink source.',
+    next: 'Verify the file exists, is a regular file (not a symlink or directory), and is readable by the current process.',
+  },
+  KDNA_PROTECTED_ADMISSION_FAILED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Core failed to admit the password-protected container after unlocking.',
+    next: 'Verify the passphrase and container integrity (`kdna inspect --metadata <file>`).',
+  },
+  KDNA_PROTECTED_INPUT_INVALID: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Protected container input bytes or passphrase bytes were empty or invalid.',
+    next: 'Supply a valid non-empty protected `.kdna` container and passphrase source.',
+  },
+  KDNA_PROTECTED_NOT_ADMITTED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Attempted to read from a protected session handle that was not admitted or was already disposed.',
+    next: 'Re-open the protected container with a valid passphrase source.',
+  },
+  KDNA_PROTECTED_READ_FAILED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Reading from the unlocked protected container failed at the Read boundary.',
+    next: 'Inspect the returned diagnostic code or re-run with `--view raw` to see the underlying Read error.',
+  },
+  KDNA_PROTECTED_REQUEST_REJECTED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Core rejected the protected-container open/read operation request.',
+    next: 'Run `kdna doctor` to verify CLI/Core/Read tuple alignment and inspect request parameters.',
+  },
+  KDNA_PROTECTED_REVISION_FAILED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Repacking a revised password-protected container failed during Core protection.',
+    next: 'Run `kdna validate-input <edits.json> --format human` to fix edit diagnostics and retry.',
+  },
+  KDNA_PROTECTED_UNAVAILABLE: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'The protected-container runtime encountered an unexpected internal error.',
+    next: 'Run `kdna doctor` to verify `@aikdna/kdna-core` and `@aikdna/kdna-read` integrity.',
+  },
+  KDNA_PROTECT_INPUT_INVALID: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Input container bytes or passphrase bytes supplied to `kdna protect` were empty or invalid.',
+    next: 'Pass a valid unprotected 0.6.0 `.kdna` file and a non-empty passphrase source.',
+  },
+  KDNA_PROTECT_REQUEST_REJECTED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Core rejected the protection operation request before encrypting.',
+    next: 'Run `kdna validate <file>` and `kdna doctor` to confirm container and tuple validity.',
+  },
+  KDNA_PROTECT_SOURCE_REJECTED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Core refused to open the unprotected input container as a valid 0.6.0 source for protection.',
+    next: 'Run `kdna validate <file>` to inspect and fix container structure before encrypting.',
+  },
+  KDNA_PROTECT_UNAVAILABLE: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Local password protection failed due to an unexpected Core/runtime error.',
+    next: 'Run `kdna doctor` to verify Node.js >=22 and installed Core/Read packages.',
+  },
+  KDNA_UNPROTECT_CREATE_REJECTED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Core rejected the creation request while repacking decrypted payload bytes into a public container.',
+    next: 'Run `kdna doctor` to verify CLI and Core tuple compatibility.',
+  },
+  KDNA_UNPROTECT_INPUT_INVALID: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Input bytes or passphrase bytes supplied to `kdna unprotect` were empty or invalid.',
+    next: 'Pass a valid password-protected 0.6.0 `.kdna` file and a non-empty passphrase source.',
+  },
+  KDNA_UNPROTECT_PACK_FAILED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Core failed to pack the decrypted payload and attachments into a public 0.6.0 container.',
+    next: 'Inspect the source with `kdna source-open` and verify the decrypted manifest/payload structure.',
+  },
+  KDNA_UNPROTECT_REQUEST_REJECTED: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Core rejected the protected-source open request during `kdna unprotect`.',
+    next: 'Run `kdna doctor` and verify the container is a valid protected 0.6.0 archive.',
+  },
+  KDNA_UNPROTECT_UNAVAILABLE: {
+    category: 'protection',
+    exit_code: 1,
+    summary: 'Offline decryption failed due to an unexpected Core/runtime error.',
+    next: 'Run `kdna doctor` to verify Node.js >=22 and installed Core/Read packages.',
+  },
+  KDNA_EXTENSION_FIELD_INVALID: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'A custom extension record contains an invalid or empty field name.',
+    next: 'Ensure every extension record key is a non-empty valid string without duplicates.',
+  },
+  KDNA_EXTENSION_VALUE_INVALID: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'A custom extension contains a non-finite number or unsupported JavaScript value.',
+    next: 'Restrict extension values to finite JSON primitives, arrays, and plain objects.',
+  },
+  KDNA_EXTENSION_VALUE_TOO_DEEP: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'A custom extension value exceeds the maximum allowed nesting depth.',
+    next: 'Flatten deeply nested extension structures before compiling.',
+  },
+  KDNA_PATH_INVALID: {
+    category: 'io',
+    exit_code: 2,
+    summary: 'A file path argument is empty, whitespace-only, or contains a NUL byte.',
+    next: 'Pass a valid non-empty filesystem path without NUL bytes.',
+  },
+  KDNA_PROPOSAL_COMPILE_INVALID: {
+    category: 'sidecar',
+    exit_code: 1,
+    summary: '`kdna proposal-pack` could not compile proposals because the input attribution trace was invalid.',
+    next: 'Run `kdna attribution-check <attribution.json>` first and resolve all reported diagnostics.',
+  },
+  KDNA_LOCK_INVALID_DIGEST: {
+    category: 'security',
+    exit_code: 2,
+    summary: '`kdna.lock` declares a malformed SHA-256 digest.',
+    next: 'Use lowercase `sha256:<64-hex-chars>` digests in `kdna.lock`.',
+  },
+  KDNA_TRACE_EXTRACTION_FAILED: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: '`kdna extract-trace` failed while crystallizing traces into a draft.',
+    next: 'Inspect the reported input diagnostics and supply valid pure-text trace records.',
+  },
+  KDNA_TRIAGE_ACTION_INVALID: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'A human triage decision contains an invalid action or references an unknown triage item.',
+    next: 'Use supported triage actions against exact item IDs emitted by `extract-trace`.',
+  },
+  KDNA_TRIAGE_ZERO_JUDGMENTS: {
+    category: 'authoring',
+    exit_code: 1,
+    summary: 'Applying triage decisions left zero judgments in the resulting draft.',
+    next: 'Adopt at least one judgment before compiling a `.kdna` container.',
+  },
+  KDNA_CLI_OUTPUT_CLOSED: {
+    category: 'io',
+    exit_code: 1,
+    summary: 'Standard output closed before the CLI finished writing its response.',
+    next: 'Ensure the downstream pipe or reader remains open until the command completes.',
+  },
+  KDNA_CLI_OUTPUT_UNAVAILABLE: {
+    category: 'io',
+    exit_code: 1,
+    summary: 'Standard output rejected a synchronous write during CLI execution.',
+    next: 'Verify stdout is writable and not backpressure-closed.',
+  },
+  READ_CORE_CAPABILITY_UNAVAILABLE: {
+    category: 'core',
+    exit_code: 1,
+    summary: 'The installed `@aikdna/kdna-core` or `@aikdna/kdna-read` package does not expose the requested read capability.',
+    next: 'Run `kdna doctor` and upgrade `@aikdna/kdna-cli` with its pinned Core/Read tuple.',
+  },
+  READ_FAILED: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'An underlying selective read failed without returning a ready envelope.',
+    next: 'Run `kdna read <file> --mode exact_selection --judgment-id <id> --view raw` to inspect the full diagnostic.',
+  },
+  READ_HANDLE_EXPIRED: {
+    category: 'read',
+    exit_code: 2,
+    summary: 'The session expansion handle has exceeded its process-local validity window.',
+    next: 'Request a fresh read in the active `--session` and use the newly issued handle_id.',
+  },
+  READ_HANDLE_ASSET_MISMATCH: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'An expansion handle was submitted with a different selection or asset identity than the read that issued it.',
+    next: 'Pass the exact asset/selection associated with the issued handle_id or issue a fresh read.',
+  },
+  SOURCE_CAPABILITY_UNAVAILABLE: {
+    category: 'core',
+    exit_code: 1,
+    summary: 'The installed `@aikdna/kdna-core` package does not support the requested source/creation capability.',
+    next: 'Run `kdna doctor` and use supported options (e.g. `--compression none`) or upgrade `@aikdna/kdna-core`.',
   },
   KDNA_CLI_UNAVAILABLE: {
     category: 'cli',
@@ -1296,6 +1656,13 @@ function renderCreate(result, options = {}) {
   if (isObject(result.craft_check)) {
     const cc = result.craft_check;
     out.push(`Craft check (CRAFT_CHECKED): ${String(cc.status ?? 'unknown').toUpperCase()} (${cc.error_count ?? 0} error(s), ${cc.warning_count ?? 0} warning(s)) — HUMAN_APPROVED requires named human review outside Runtime.`);
+  }
+  if (isObject(result.revision_guidance)) {
+    const rg = result.revision_guidance;
+    out.push(wrap(`Revision guidance [${rg.code ?? 'KDNA_REVISION_LINEAGE_MISSING'}]: ${rg.lineage_hint ?? ''}`, '', WIDTH, { noWrap: options?.noWrap === true }));
+    if (rg.path_contract?.live_container_update) {
+      out.push(wrap(`Path contract: ${rg.path_contract.live_container_update}`, '  ', WIDTH, { noWrap: options?.noWrap === true }));
+    }
   }
   out.push(...statesBlock(result.states));
   return out.join('\n') + '\n';
@@ -1841,7 +2208,9 @@ function renderJudgmentEntry(headingPrefix, id, value, reasonsByJudgment, reason
   if (exList.length) {
     out.push('  Examples:');
     for (const ex of exList) {
-      const resultText = Array.isArray(ex.results) && ex.results[0]?.statement ? ` => ${ex.results[0].statement}` : '';
+      const firstRes = Array.isArray(ex.results) ? ex.results[0] : null;
+      const resText = firstRes?.statement ?? (firstRes?.value?.kind === 'text' ? firstRes.value.value : null);
+      const resultText = resText ? ` => ${resText}` : '';
       const summary = [ex.title && `[${ex.title}]`, ex.context, ex.application && `-> ${ex.application}${resultText}`].filter(Boolean).join(' ');
       if (summary) out.push(wrap('- ' + summary, '      ', WIDTH, wrapOpts));
     }
@@ -3239,8 +3608,31 @@ function renderLint(report, options = {}) {
   if (isObject(report.closure)) {
     const c = report.closure;
     lines.push(`  Tier B · Mandatory Closure: max ${c.max_closure_judgment_count}/${c.total_judgments} judgments (${Math.round((c.max_catalog_ratio ?? 0) * 100)}%), max hops ${c.max_brake_hops}, max compact floor ~${c.max_estimated_floor_bytes} B (${c.status})`);
+    if (isObject(c.joint_blast_radius)) {
+      const j2 = c.joint_blast_radius.two_id;
+      const j3 = c.joint_blast_radius.three_id;
+      const jParts = [];
+      if (j2) jParts.push(`2-ID max ${j2.closure_judgment_count}/${c.total_judgments} (~${j2.estimated_floor_bytes} B)`);
+      if (j3) jParts.push(`3-ID max ${j3.closure_judgment_count}/${c.total_judgments} (~${j3.estimated_floor_bytes} B)`);
+      if (jParts.length) lines.push(`    Joint blast radius: ${jParts.join(' | ')}`);
+    }
     for (const cw of c.cascade_warnings ?? []) {
       lines.push(wrap(`- [${cw.code}] ${cw.message}`, '    ', WIDTH, wrapOpts));
+    }
+    for (const jw of c.joint_warnings ?? []) {
+      lines.push(wrap(`- [${jw.code}] ${jw.message}`, '    ', WIDTH, wrapOpts));
+    }
+    if (Array.isArray(c.top_amplifying_edges) && c.top_amplifying_edges.length > 0) {
+      lines.push(`    Top amplifying edges (${c.top_amplifying_edges.length}):`);
+      for (const e of c.top_amplifying_edges) {
+        const edgeDesc = e.redacted
+          ? `[${e.kind}] (redacted; pass --allow-read)`
+          : `[${e.kind}] ${e.from ?? '?'} -> ${e.to ?? '?'}${e.relationship_id ? ` (${e.relationship_id})` : ''}`;
+        lines.push(wrap(`* ${edgeDesc}: +${e.added_judgments} judgment(s), +${e.added_bytes} B`, '      ', WIDTH, wrapOpts));
+      }
+    }
+    if (typeof c.fix_hint === 'string' && c.fix_hint) {
+      lines.push(wrap(`    Fix hint: ${c.fix_hint}`, '    ', WIDTH, wrapOpts));
     }
   }
   if (isObject(report.trace_check)) {
@@ -3289,6 +3681,10 @@ function renderDraftPatch(result, options = {}) {
   ];
   for (const d of downstream) {
     lines.push(`  - downstream ${d.judgment_id} via ${(d.via ?? []).map(v => v.kind).join(', ')}`);
+  }
+  if (isObject(result.revision_guidance)) {
+    const rg = result.revision_guidance;
+    lines.push(wrap(`  Revision guidance [${rg.code ?? 'KDNA_REVISION_LINEAGE_MISSING'}]: ${rg.lineage_hint ?? ''}`, '  ', WIDTH, { noWrap: options?.noWrap === true }));
   }
   return lines.join('\n');
 }

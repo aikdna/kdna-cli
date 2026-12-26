@@ -585,7 +585,7 @@ function exampleDraft(mode, lang) {
     scope: '适用于个人扫街选片、组图编排与基础色调微调；商业棚拍与新闻纪实发稿不在此范围。',
     actors: [{ id: 'author', name: '示例摄影师', kind: 'person' }],
     highest_question: '从一组街头连拍里选片并做基础后期时，怎样的画面更符合我的审美？',
-    boundaries: '不适用于客户指定风格指南的商业棚拍或严禁裁剪的新闻纪实供稿。',
+    boundaries: '不适用于客户指定风格指南的商业棚拍或不可裁剪的新闻纪实供稿。',
     judgments: [{
       id: 'main:first',
       focus: '街头连拍选片时，动作瞬间与背景干净度该如何取舍？',

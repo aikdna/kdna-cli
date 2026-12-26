@@ -321,49 +321,290 @@ function buildMandatoryPullGraph(judgments, relations) {
   return adj;
 }
 
-function estimateJudgmentCompactBytes(j) {
-  if (!isObj(j)) return 0;
-  const slim = {
-    id: j.id,
-    focus: j.focus,
-    scope: j.scope?.statement ?? null,
-    form: j.form,
-    statement: j.core_expression?.statement ?? null,
-    formation_rule: j.formation_rule?.statement ?? null,
-    boundaries: j.boundaries?.state === 'provided' ? j.boundaries.value : null,
-    exceptions: j.exceptions?.state === 'provided' ? j.exceptions.value : null,
-    misuse: j.misuse?.state === 'provided' ? j.misuse.value : null,
-    lifecycle: j.lifecycle ?? null,
-  };
-  return utf8Bytes(JSON.stringify(slim));
+function pruneForCompactEstimate(value) {
+  if (Array.isArray(value)) {
+    const items = value.map(pruneForCompactEstimate).filter(v => v !== undefined);
+    return items.length ? items : undefined;
+  }
+  if (isObj(value)) {
+    if (value.state === 'none' && value.value == null) return undefined;
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      const kept = pruneForCompactEstimate(v);
+      if (kept !== undefined) out[k] = kept;
+    }
+    return Object.keys(out).length ? out : undefined;
+  }
+  return value === null ? undefined : value;
 }
 
-function estimateGlobalCompactFloorBytes(source) {
+function slimRestrictionListForEstimate(list, ownerJudgmentId, assetCreatorId) {
+  if (!Array.isArray(list)) return list;
+  return list.map(entry => {
+    if (!isObj(entry)) return entry;
+    const copy = { ...entry };
+    if (copy.applies_to && isObj(copy.applies_to)) {
+      if (ownerJudgmentId === null && copy.applies_to.kind === 'asset' && Object.keys(copy.applies_to).length === 1) {
+        delete copy.applies_to;
+      } else if (
+        ownerJudgmentId
+        && copy.applies_to.kind === 'judgments'
+        && Array.isArray(copy.applies_to.judgment_refs)
+        && copy.applies_to.judgment_refs.length === 1
+        && copy.applies_to.judgment_refs[0] === ownerJudgmentId
+      ) {
+        delete copy.applies_to;
+      }
+    }
+    if (assetCreatorId && copy.declared_by === assetCreatorId) delete copy.declared_by;
+    if (Array.isArray(copy.exception_refs) && copy.exception_refs.length === 0) delete copy.exception_refs;
+    return copy;
+  });
+}
+
+function estimateJudgmentCompactBytes(j, options = {}) {
+  if (!isObj(j)) return 0;
+  const assetCreatorId = options.assetCreatorId ?? null;
+  const body = { ...j };
+  delete body.result_contract;
+  delete body.method_interpretation;
+  delete body.id;
+  delete body.focus;
+  if (body.result?.value?.kind === 'text' && body.result.value.value === body.core_expression?.statement) {
+    delete body.result;
+  }
+  if (Array.isArray(body.boundaries?.value)) {
+    body.boundaries = { ...body.boundaries, value: slimRestrictionListForEstimate(body.boundaries.value, j.id ?? null, assetCreatorId) };
+  }
+  if (Array.isArray(body.exceptions?.value)) {
+    body.exceptions = { ...body.exceptions, value: slimRestrictionListForEstimate(body.exceptions.value, j.id ?? null, assetCreatorId) };
+  }
+  const mapped = {
+    id: j.id ?? null,
+    focus: j.focus ?? null,
+    body: pruneForCompactEstimate(body) ?? {},
+  };
+  return utf8Bytes(JSON.stringify(mapped));
+}
+
+function estimatePeerJudgmentCompactBytes(j, options = {}) {
+  if (!isObj(j)) return 0;
+  const assetCreatorId = options.assetCreatorId ?? null;
+  const peerBody = {};
+  if (j.core_expression !== undefined) {
+    const ce = isObj(j.core_expression) ? { ...j.core_expression } : j.core_expression;
+    if (isObj(ce)) {
+      if (ce.kind === 'authored') delete ce.kind;
+      if (Array.isArray(ce.qualification_refs) && ce.qualification_refs.length === 0) delete ce.qualification_refs;
+    }
+    peerBody.core_expression = ce;
+  }
+  if (j.scope !== undefined) peerBody.scope = j.scope;
+  if (j.formation_rule !== undefined) peerBody.formation_rule = j.formation_rule;
+  if (Array.isArray(j.boundaries?.value)) {
+    peerBody.boundaries = { ...j.boundaries, value: slimRestrictionListForEstimate(j.boundaries.value, j.id ?? null, assetCreatorId) };
+  }
+  if (Array.isArray(j.exceptions?.value)) {
+    peerBody.exceptions = { ...j.exceptions, value: slimRestrictionListForEstimate(j.exceptions.value, j.id ?? null, assetCreatorId) };
+  }
+  if (j.misuse !== undefined) peerBody.misuse = j.misuse;
+  if (j.lifecycle !== undefined) peerBody.lifecycle = j.lifecycle;
+  const mapped = {
+    id: j.id ?? null,
+    focus: j.focus ?? null,
+    state: 'reduced',
+    body: pruneForCompactEstimate(peerBody) ?? {},
+  };
+  return utf8Bytes(JSON.stringify(mapped)) + 95;
+}
+
+function extractClosureByteTables(source) {
+  const isIr = Array.isArray(source?.nodes);
+  const declNode = isIr ? source.nodes.find(n => n?.role === 'asset_declaration' && isObj(n.value))?.value : null;
+  const assetCreatorId = declNode?.creator?.id ?? null;
+
+  const reasonsById = new Map();
+  const reasonsByJudgment = new Map();
+  const rawReasons = isIr
+    ? source.nodes.filter(n => n?.role === 'reason' && isObj(n.value)).map(n => n.value)
+    : (Array.isArray(source?.reasons) ? source.reasons.filter(isObj) : []);
+  for (const r of rawReasons) {
+    const b = utf8Bytes(JSON.stringify(pruneForCompactEstimate(r) ?? r)) + 1;
+    if (typeof r.id === 'string') reasonsById.set(r.id, b);
+    if (typeof r.judgment_ref === 'string') {
+      if (!reasonsByJudgment.has(r.judgment_ref)) reasonsByJudgment.set(r.judgment_ref, []);
+      reasonsByJudgment.get(r.judgment_ref).push({ id: r.id ?? null, bytes: b });
+    }
+  }
+
+  const conditionsById = new Map();
+  const rawConditions = isIr
+    ? source.nodes.filter(n => n?.role === 'condition' && isObj(n.value)).map(n => n.value)
+    : (Array.isArray(source?.conditions) ? source.conditions.filter(isObj) : []);
+  for (const c of rawConditions) {
+    if (typeof c.id === 'string') {
+      conditionsById.set(c.id, utf8Bytes(JSON.stringify(pruneForCompactEstimate(c) ?? c)) + 1);
+    }
+  }
+
+  const rawRelations = Array.isArray(source?.relationships)
+    ? source.relationships.map(r => (isObj(r) && isObj(r.value) && !r.kind ? r.value : r)).filter(isObj)
+    : (isIr ? source.nodes.filter(n => n?.role === 'relationship' && isObj(n.value)).map(n => n.value) : []);
+  const relationRecords = rawRelations.map(rel => ({
+    kind: rel?.kind?.term ?? rel?.kind ?? null,
+    participants: (rel?.participants ?? []).map(p => p?.judgment_ref).filter(id => typeof id === 'string' && id),
+    bytes: utf8Bytes(JSON.stringify(pruneForCompactEstimate(rel) ?? rel)) + 1,
+  }));
+
+  const exampleCount = isIr
+    ? source.nodes.filter(n => n?.role === 'example').length
+    : (Array.isArray(source?.examples) ? source.examples.length : 0);
+
+  const sourceUsesByJudgment = new Map();
+  const rawSourceUses = isIr
+    ? source.nodes.filter(n => n?.role === 'source_use' && isObj(n.value)).map(n => n.value)
+    : (Array.isArray(source?.source_uses) ? source.source_uses.filter(isObj) : []);
+  for (const su of rawSourceUses) {
+    if (su?.target_kind === 'judgment' && typeof su.target_ref === 'string') {
+      const prev = sourceUsesByJudgment.get(su.target_ref) ?? 0;
+      sourceUsesByJudgment.set(su.target_ref, prev + utf8Bytes(JSON.stringify(pruneForCompactEstimate(su) ?? su)) + 1);
+    }
+  }
+
+  return {
+    assetCreatorId,
+    reasonsById,
+    reasonsByJudgment,
+    conditionsById,
+    relationRecords,
+    exampleCount,
+    sourceUsesByJudgment,
+  };
+}
+
+function estimateGlobalCompactFloorBytes(source, tables = null) {
+  const t = tables ?? extractClosureByteTables(source);
+  // Realistic fixed compact envelope overhead:
+  // precedence_notice (~280 B) + compact/view_contract/view/status/request_id/snapshot_id/
+  // asset identity/trust/attested/loaded_judgment_ids/truncated/omitted_fields (~900 B).
+  let sum = 1180;
   if (Array.isArray(source?.nodes)) {
-    let sum = 256;
+    const assetBoundaries = [];
+    const assetMisuse = [];
+    const assetExceptions = [];
     for (const node of source.nodes) {
       if (node.role === 'asset_declaration') {
         const v = node.value ?? {};
-        sum += utf8Bytes(JSON.stringify({
+        sum += utf8Bytes(JSON.stringify(pruneForCompactEstimate({
           title: v.title,
-          scope: v.scope,
+          summary: v.summary,
+          languages: v.languages,
           declarations: v.declarations,
-          misuse: v.misuse,
-          exceptions: v.exceptions,
-        }));
-      } else if (node.role === 'shared_declaration') {
-        sum += utf8Bytes(JSON.stringify(node.value ?? {}));
+        }) ?? {}));
+      } else if (node.role === 'shared_declaration' && isObj(node.value)) {
+        if (node.value.kind === 'worldview') {
+          sum += utf8Bytes(JSON.stringify({ id: node.value.id, kind: 'worldview', name: node.value.name, deferred: true })) + 1;
+        } else {
+          sum += utf8Bytes(JSON.stringify(pruneForCompactEstimate(node.value) ?? node.value)) + 1;
+        }
+      } else if (node.role === 'boundary' && node.owner?.kind === 'asset' && node.activation?.kind !== 'exception' && isObj(node.value)) {
+        assetBoundaries.push(node.value);
+      } else if (node.role === 'misuse' && node.owner?.kind === 'asset' && node.activation?.kind !== 'exception' && isObj(node.value)) {
+        assetMisuse.push(node.value);
+      } else if (node.role === 'exception' && node.owner?.kind === 'asset' && node.activation?.kind !== 'exception' && isObj(node.value)) {
+        assetExceptions.push(node.value);
       }
     }
-    return sum;
+    if (assetBoundaries.length) {
+      sum += utf8Bytes(JSON.stringify({ state: 'provided', value: slimRestrictionListForEstimate(assetBoundaries, null, t.assetCreatorId) })) + 16;
+    }
+    if (assetMisuse.length) {
+      sum += utf8Bytes(JSON.stringify({ state: 'provided', value: assetMisuse })) + 12;
+    }
+    if (assetExceptions.length) {
+      sum += utf8Bytes(JSON.stringify(slimRestrictionListForEstimate(assetExceptions, null, t.assetCreatorId))) + 16;
+    }
+  } else {
+    const sds = (Array.isArray(source?.shared_declarations) ? source.shared_declarations : []).map(sd =>
+      sd?.kind === 'worldview' ? { id: sd.id, kind: 'worldview', name: sd.name, deferred: true } : sd
+    );
+    sum += utf8Bytes(JSON.stringify(pruneForCompactEstimate({
+      declarations: source?.declarations ?? null,
+      shared_declarations: sds,
+      exceptions: source?.exceptions ?? [],
+      misuse: source?.misuse ?? [],
+    }) ?? {}));
   }
-  return utf8Bytes(JSON.stringify({
-    scope: source?.scope ?? null,
-    declarations: source?.declarations ?? null,
-    shared_declarations: source?.shared_declarations ?? [],
-    exceptions: source?.exceptions ?? [],
-    misuse: source?.misuse ?? [],
-  })) + 256;
+  if (t.exampleCount > 0) {
+    // deferred_summary envelope + per-example stub (~58 B per deferred example in exact_selection, capped at 64)
+    sum += 100 + Math.min(64, t.exampleCount) * 58;
+  }
+  return sum;
+}
+
+function collectJudgmentConditionRefs(j) {
+  const ids = new Set();
+  const add = ref => {
+    const id = typeof ref === 'string' ? ref : ref?.id;
+    if (typeof id === 'string' && id) ids.add(id);
+  };
+  const excs = Array.isArray(j?.exceptions?.value) ? j.exceptions.value : (Array.isArray(j?.exceptions) ? j.exceptions : []);
+  for (const e of excs) add(e?.when);
+  for (const c of (Array.isArray(j?.formation_rule?.condition_refs) ? j.formation_rule.condition_refs : [])) add(c);
+  for (const q of (Array.isArray(j?.core_expression?.qualification_refs) ? j.core_expression.qualification_refs : [])) {
+    if (q?.kind === 'condition') add(q.id);
+  }
+  return ids;
+}
+
+function estimateSelectionClosureBytes({ selectedSet, closureIds, judgmentsById, compactBytesByJudgment, peerBytesByJudgment, globalFloor, tables }) {
+  const closureSet = new Set(closureIds);
+  let total = globalFloor;
+  const seenReasonIds = new Set();
+  const seenCondIds = new Set();
+
+  for (const cid of closureIds) {
+    const isSel = selectedSet.has(cid);
+    const jBytes = isSel
+      ? (compactBytesByJudgment.get(cid) ?? 0)
+      : (peerBytesByJudgment?.get(cid) ?? compactBytesByJudgment.get(cid) ?? 0);
+    total += jBytes + 1;
+    const j = judgmentsById.get(cid);
+    if (j) {
+      for (const condId of collectJudgmentConditionRefs(j)) seenCondIds.add(condId);
+    }
+  }
+  // Selected judgments include their own reasons and source_uses inline in compactReadResult.
+  for (const sid of selectedSet) {
+    const j = judgmentsById.get(sid);
+    for (const ref of (Array.isArray(j?.reason_refs) ? j.reason_refs : [])) {
+      if (!seenReasonIds.has(ref) && tables.reasonsById.has(ref)) {
+        seenReasonIds.add(ref);
+        total += tables.reasonsById.get(ref);
+      }
+    }
+    for (const r of (tables.reasonsByJudgment.get(sid) ?? [])) {
+      const rKey = r.id ?? `${sid}:${r.bytes}`;
+      if (!seenReasonIds.has(rKey)) {
+        seenReasonIds.add(rKey);
+        total += r.bytes;
+      }
+    }
+    total += tables.sourceUsesByJudgment.get(sid) ?? 0;
+  }
+  // Referenced conditions
+  for (const condId of seenCondIds) {
+    total += tables.conditionsById.get(condId) ?? 0;
+  }
+  // Kept relationships: any edge touching selectedSet, plus conflict/qualify inside closureSet
+  for (const rel of tables.relationRecords) {
+    if (rel.participants.some(id => selectedSet.has(id))) {
+      total += rel.bytes;
+    } else if ((rel.kind === 'conflict' || rel.kind === 'qualify') && rel.participants.length > 0 && rel.participants.every(id => closureSet.has(id))) {
+      total += rel.bytes;
+    }
+  }
+  return total;
 }
 
 function bfsClosureTree(rootId, adj) {
@@ -421,17 +662,103 @@ function bfsClosureTree(rootId, adj) {
   return { reached: order, dist, maxHops, bridgeCandidates };
 }
 
+function computeBfsReached(rootId, adj, excludedEdgeKey = null) {
+  const visited = new Set([rootId]);
+  const queue = [rootId];
+  for (let i = 0; i < queue.length; i++) {
+    const cur = queue[i];
+    for (const edge of adj.get(cur) ?? []) {
+      if (excludedEdgeKey !== null && edge._ablationKey === excludedEdgeKey) continue;
+      if (!visited.has(edge.to)) {
+        visited.add(edge.to);
+        queue.push(edge.to);
+      }
+    }
+  }
+  return queue;
+}
+
+function buildClosureFixHint({
+  totalJudgments,
+  relationsCount,
+  cascadeWarnings,
+  jointWarnings,
+  topAmplifyingEdges,
+  allowRead,
+}) {
+  if (totalJudgments >= 6 && relationsCount === 0) {
+    return `Asset has ${totalJudgments} judgments and 0 relationships[] edges. Add top-level relationships[] entries (use "conflict" for genuine competing-priority brakes, "qualify" when one judgment narrows another, "support" for load-bearing premises, and "complement" for non-pulling cross-topic links) so exact_selection pulls paired brakes into mandatory closure.`;
+  }
+  if (cascadeWarnings.length === 0 && jointWarnings.length === 0) {
+    return null;
+  }
+  const softAmplifiers = topAmplifyingEdges.filter(e => e.kind === 'qualify' || e.kind === 'support');
+  const conflictAmplifiers = topAmplifyingEdges.filter(e => e.kind === 'conflict');
+  const parts = [];
+  if (softAmplifiers.length > 0) {
+    if (allowRead) {
+      const lead = softAmplifiers[0];
+      const label = lead.relationship_id ? `${lead.kind} (${lead.relationship_id}) ${lead.from} -> ${lead.to}` : `${lead.kind} ${lead.from} -> ${lead.to}`;
+      parts.push(`Top amplifying edge ${label} adds up to +${lead.added_judgments} judgment(s) (~${lead.added_bytes} B). Changing loose topical "qualify"/"support" edges to "complement" breaks transitive pull-in while preserving cross-topic visibility.`);
+    } else {
+      const lead = softAmplifiers[0];
+      parts.push(`Top amplifying "${lead.kind}" edge adds up to +${lead.added_judgments} judgment(s) (~${lead.added_bytes} B). Changing loose topical "qualify"/"support" edges to "complement" breaks transitive pull-in while preserving cross-topic visibility.`);
+    }
+  } else if (conflictAmplifiers.length > 0) {
+    parts.push('Amplification comes from "conflict" hubs or chains; keep genuine "conflict" pairs disjoint or split overcrowded hub judgments into narrower scoped issues.');
+  } else {
+    parts.push('Reduce mandatory closure fanout by converting loose topical "qualify"/"support" links to "complement" while preserving necessary brakes.');
+  }
+  parts.push('Never delete genuine "conflict" brakes just to shrink closure size.');
+  if (!allowRead) {
+    parts.push('Pass --allow-read to inspect exact judgment and relationship IDs.');
+  }
+  return parts.join(' ');
+}
+
 function analyzeClosureCascades(input, options = {}) {
+  const allowRead = options.allowRead !== false;
   const source = resolveIrOrPayload(input);
   const judgments = extractJudgmentsFromIrOrPayload(source);
   const relations = normalizedRelations(source);
   const totalJudgments = judgments.length;
   const maxCatalogRatio = typeof options.maxCatalogRatio === 'number' ? options.maxCatalogRatio : 0.25;
   const minCascadeCount = Number.isInteger(options.minCascadeCount) ? options.minCascadeCount : 4;
+  const hubFanoutThreshold = Number.isInteger(options.hubFanoutThreshold) ? options.hubFanoutThreshold : 4;
+  const largeSingleClosureCount = Number.isInteger(options.largeSingleClosureCount) ? options.largeSingleClosureCount : 7;
+  const largeSingleClosureBytes = Number.isInteger(options.largeSingleClosureBytes) ? options.largeSingleClosureBytes : 24576;
 
   const adj = buildMandatoryPullGraph(judgments, relations);
-  const compactBytesByJudgment = new Map(judgments.map(j => [j.id, estimateJudgmentCompactBytes(j)]));
-  const globalFloor = estimateGlobalCompactFloorBytes(source);
+  // Tag every directed edge with a canonical relationship ablation key (grouping bidirectional conflict edges)
+  const uniquePullEdges = new Map();
+  for (const edges of adj.values()) {
+    for (const edge of edges) {
+      const canonEndpoints = edge.kind === 'conflict'
+        ? (edge.from < edge.to ? `${edge.from}<->${edge.to}` : `${edge.to}<->${edge.from}`)
+        : `${edge.from}->${edge.to}`;
+      const abKey = `${edge.relation_id ?? ''}|${edge.kind}|${canonEndpoints}`;
+      edge._ablationKey = abKey;
+      if (!uniquePullEdges.has(abKey)) {
+        uniquePullEdges.set(abKey, {
+          abKey,
+          relation_id: edge.relation_id ?? null,
+          kind: edge.kind,
+          from: edge.kind === 'conflict' && edge.from > edge.to ? edge.to : edge.from,
+          to: edge.kind === 'conflict' && edge.from > edge.to ? edge.from : edge.to,
+        });
+      }
+    }
+  }
+
+  const tables = extractClosureByteTables(source);
+  const judgmentsById = new Map(judgments.map(j => [j.id, j]));
+  const compactBytesByJudgment = new Map(
+    judgments.map(j => [j.id, estimateJudgmentCompactBytes(j, { assetCreatorId: tables.assetCreatorId })]),
+  );
+  const peerBytesByJudgment = new Map(
+    judgments.map(j => [j.id, estimatePeerJudgmentCompactBytes(j, { assetCreatorId: tables.assetCreatorId })]),
+  );
+  const globalFloor = estimateGlobalCompactFloorBytes(source, tables);
 
   // If compiled CanonicalIR is provided, compute exact raw IR closure node byte sums once.
   const hasIrClosures = Array.isArray(source?.nodes) && Array.isArray(source?.mandatory_closures);
@@ -452,12 +779,15 @@ function analyzeClosureCascades(input, options = {}) {
   }
 
   const perJudgment = [];
+  const internalPerJudgment = [];
   const cascadeWarnings = [];
   const culpritEdgeCounts = new Map();
 
-  for (const j of judgments) {
+  for (let idx = 0; idx < judgments.length; idx++) {
+    const j = judgments[idx];
     const jid = j.id;
     const bfs = bfsClosureTree(jid, adj);
+    const directFanout = new Set((adj.get(jid) ?? []).map(e => e.to)).size;
     let closureJudgmentIds = bfs.reached;
     let rawIrBytes = null;
     if (hasIrClosures && irClosureByJudgment.has(jid)) {
@@ -466,16 +796,27 @@ function analyzeClosureCascades(input, options = {}) {
       const irJudgments = nodeIds.map(nid => judgmentIdByNodeId.get(nid)).filter(Boolean);
       if (irJudgments.length > 0) closureJudgmentIds = irJudgments;
     }
-    const estimatedFloorBytes = globalFloor + closureJudgmentIds.reduce(
-      (acc, cid) => acc + (compactBytesByJudgment.get(cid) ?? 0),
-      0,
-    );
+    const estimatedFloorBytes = estimateSelectionClosureBytes({
+      selectedSet: new Set([jid]),
+      closureIds: closureJudgmentIds,
+      judgmentsById,
+      compactBytesByJudgment,
+      peerBytesByJudgment,
+      globalFloor,
+      tables,
+    });
     const count = closureJudgmentIds.length;
     const ratio = totalJudgments > 0 ? Number((count / totalJudgments).toFixed(4)) : 0;
-    const isCascade = totalJudgments >= minCascadeCount
+    const isRatioCascade = totalJudgments >= minCascadeCount
       && bfs.maxHops >= 2
       && count >= minCascadeCount
       && ratio > maxCatalogRatio;
+    const isLargeSingleCascade = totalJudgments >= largeSingleClosureCount
+      && bfs.maxHops >= 2
+      && (count >= largeSingleClosureCount || estimatedFloorBytes >= largeSingleClosureBytes);
+    const isCascade = isRatioCascade || isLargeSingleCascade;
+    const isHubFanout = !isCascade && totalJudgments >= (hubFanoutThreshold + 1) && directFanout >= hubFanoutThreshold;
+    const isOversizedSingle = !isCascade && !isHubFanout && totalJudgments >= largeSingleClosureCount && (count >= largeSingleClosureCount || estimatedFloorBytes >= largeSingleClosureBytes);
 
     const topCulprits = isCascade
       ? bfs.bridgeCandidates.filter(c => c.transitive_extra_count >= 1).slice(0, 3)
@@ -496,45 +837,269 @@ function analyzeClosureCascades(input, options = {}) {
       culpritEdgeCounts.set(key, prev);
     }
 
+    internalPerJudgment.push({
+      jid,
+      closureSet: new Set(closureJudgmentIds),
+      closureIds: closureJudgmentIds,
+      count,
+      estimatedFloorBytes,
+      directFanout,
+      maxHops: bfs.maxHops,
+    });
+
+    const redactCulprit = c => (allowRead ? c : {
+      kind: c.kind,
+      hop: c.hop,
+      downstream_judgment_count: c.downstream_judgment_count,
+      transitive_extra_count: c.transitive_extra_count,
+      redacted: true,
+    });
+
     const row = {
-      judgment_id: jid,
+      ...(allowRead ? { judgment_id: jid } : { index: idx, redacted: true }),
       closure_judgment_count: count,
+      direct_fanout: directFanout,
       catalog_ratio: ratio,
       max_brake_hops: bfs.maxHops,
       estimated_floor_bytes: estimatedFloorBytes,
       ...(rawIrBytes !== null ? { raw_ir_closure_bytes: rawIrBytes } : {}),
-      closure_judgment_ids: closureJudgmentIds,
-      ...(topCulprits.length ? { culprit_bridge_edges: topCulprits } : {}),
+      ...(allowRead ? { closure_judgment_ids: closureJudgmentIds } : {}),
+      ...(topCulprits.length ? { culprit_bridge_edges: topCulprits.map(redactCulprit) } : {}),
     };
     perJudgment.push(row);
 
     if (isCascade) {
       const lead = topCulprits[0];
-      const leadDesc = lead
+      const leadDesc = allowRead && lead
         ? ` via ${lead.kind}${lead.relation_id ? ` (${lead.relation_id})` : ''} ${lead.from} -> ${lead.to} (hop ${lead.hop}, pulls ${lead.downstream_judgment_count} judgments)`
         : '';
       cascadeWarnings.push({
         code: 'KDNA_LINT_TRANSITIVE_CLOSURE_CASCADE',
-        judgment_id: jid,
+        ...(allowRead ? { judgment_id: jid } : { redacted: true }),
         closure_judgment_count: count,
         total_judgments: totalJudgments,
         catalog_ratio: ratio,
         max_brake_hops: bfs.maxHops,
         estimated_floor_bytes: estimatedFloorBytes,
-        culprit_bridge_edges: topCulprits,
-        message: `Selecting "${jid}" pulls ${count}/${totalJudgments} judgments (${Math.round(ratio * 100)}%, ${bfs.maxHops} mandatory hops, ~${estimatedFloorBytes} B compact floor)${leadDesc}. Use "complement" for non-brake cross-topic links or keep "conflict" pairs disjoint.`,
+        culprit_bridge_edges: topCulprits.map(redactCulprit),
+        message: allowRead
+          ? `Selecting "${jid}" pulls ${count}/${totalJudgments} judgments (${Math.round(ratio * 100)}%, ${bfs.maxHops} mandatory hops, ~${estimatedFloorBytes} B compact floor)${leadDesc}. Use "complement" for non-brake cross-topic links or keep "conflict" pairs disjoint.`
+          : `Transitive closure cascade detected: one judgment pulls ${count}/${totalJudgments} judgments (${Math.round(ratio * 100)}%, ${bfs.maxHops} mandatory hops, ~${estimatedFloorBytes} B compact floor); pass --allow-read for detailed judgment and edge IDs.`,
+      });
+    } else if (isHubFanout || isOversizedSingle) {
+      cascadeWarnings.push({
+        code: 'KDNA_LINT_CLOSURE_HUB_FANOUT',
+        ...(allowRead ? { judgment_id: jid } : { redacted: true }),
+        direct_fanout: directFanout,
+        closure_judgment_count: count,
+        total_judgments: totalJudgments,
+        catalog_ratio: ratio,
+        max_brake_hops: bfs.maxHops,
+        estimated_floor_bytes: estimatedFloorBytes,
+        message: allowRead
+          ? `Selecting "${jid}" triggers a ${isHubFanout ? `1-hop star-hub fanout (direct fanout ${directFanout})` : 'large single-ID closure'} pulling ${count}/${totalJudgments} judgments (${Math.round(ratio * 100)}%, ~${estimatedFloorBytes} B compact floor). Convert non-brake topical "qualify"/"support" edges to "complement" while preserving genuine "conflict" brakes.`
+          : `Single-ID closure fanout warning: one judgment pulls ${count}/${totalJudgments} judgments (direct fanout ${directFanout}, ~${estimatedFloorBytes} B compact floor); pass --allow-read for detailed judgment and edge IDs.`,
       });
     }
   }
 
+  // Worst-case 2-ID and 3-ID joint selection blast radius
+  let best2 = null;
+  let best3 = null;
+  if (internalPerJudgment.length >= 2) {
+    const candidatePool = internalPerJudgment.length <= 60
+      ? internalPerJudgment
+      : [...internalPerJudgment].sort((a, b) => b.count - a.count || b.estimatedFloorBytes - a.estimatedFloorBytes).slice(0, 32);
+    const pairResults = [];
+    for (let i = 0; i < candidatePool.length; i++) {
+      for (let k = i + 1; k < candidatePool.length; k++) {
+        const a = candidatePool[i], b = candidatePool[k];
+        const union = new Set(a.closureSet);
+        for (const id of b.closureSet) union.add(id);
+        const unionIds = [...union];
+        const unionCount = unionIds.length;
+        const estBytes = estimateSelectionClosureBytes({
+          selectedSet: new Set([a.jid, b.jid]),
+          closureIds: unionIds,
+          judgmentsById,
+          compactBytesByJudgment,
+          peerBytesByJudgment,
+          globalFloor,
+          tables,
+        });
+        const entry = {
+          selected: [a.jid, b.jid].sort(),
+          union,
+          count: unionCount,
+          ratio: totalJudgments > 0 ? Number((unionCount / totalJudgments).toFixed(4)) : 0,
+          bytes: estBytes,
+        };
+        if (!best2 || entry.count > best2.count || (entry.count === best2.count && entry.bytes > best2.bytes)) {
+          best2 = entry;
+        }
+        pairResults.push(entry);
+      }
+    }
+    if (internalPerJudgment.length >= 3) {
+      pairResults.sort((a, b) => b.count - a.count || b.bytes - a.bytes);
+      const topPairs = pairResults.slice(0, 20);
+      for (const pair of topPairs) {
+        const pairSel = new Set(pair.selected);
+        for (const c of candidatePool) {
+          if (pairSel.has(c.jid)) continue;
+          const union = new Set(pair.union);
+          for (const id of c.closureSet) union.add(id);
+          const unionIds = [...union];
+          const unionCount = unionIds.length;
+          const estBytes = estimateSelectionClosureBytes({
+            selectedSet: new Set([...pair.selected, c.jid]),
+            closureIds: unionIds,
+            judgmentsById,
+            compactBytesByJudgment,
+            peerBytesByJudgment,
+            globalFloor,
+            tables,
+          });
+          const entry = {
+            selected: [...pair.selected, c.jid].sort(),
+            count: unionCount,
+            ratio: totalJudgments > 0 ? Number((unionCount / totalJudgments).toFixed(4)) : 0,
+            bytes: estBytes,
+          };
+          if (!best3 || entry.count > best3.count || (entry.count === best3.count && entry.bytes > best3.bytes)) {
+            best3 = entry;
+          }
+        }
+      }
+    }
+  }
+
+  const jointWarnings = [];
+  if (best2 && totalJudgments >= 6 && ((best2.count >= 6 && best2.ratio > 0.45) || best2.bytes >= 32768)) {
+    jointWarnings.push({
+      code: 'KDNA_LINT_JOINT_CLOSURE_BLAST_RADIUS',
+      selection_size: 2,
+      ...(allowRead ? { selected_ids: best2.selected } : { redacted: true }),
+      closure_judgment_count: best2.count,
+      total_judgments: totalJudgments,
+      catalog_ratio: best2.ratio,
+      estimated_floor_bytes: best2.bytes,
+      message: allowRead
+        ? `Joint 2-ID selection [${best2.selected.join(', ')}] pulls ${best2.count}/${totalJudgments} judgments (${Math.round(best2.ratio * 100)}%, ~${best2.bytes} B compact floor).`
+        : `Joint 2-ID selection blast radius pulls ${best2.count}/${totalJudgments} judgments (${Math.round(best2.ratio * 100)}%, ~${best2.bytes} B compact floor); pass --allow-read to inspect IDs.`,
+    });
+  }
+  if (best3 && totalJudgments >= 8 && ((best3.count >= 9 && best3.ratio > 0.55) || best3.bytes >= 44000)) {
+    jointWarnings.push({
+      code: 'KDNA_LINT_JOINT_CLOSURE_BLAST_RADIUS',
+      selection_size: 3,
+      ...(allowRead ? { selected_ids: best3.selected } : { redacted: true }),
+      closure_judgment_count: best3.count,
+      total_judgments: totalJudgments,
+      catalog_ratio: best3.ratio,
+      estimated_floor_bytes: best3.bytes,
+      message: allowRead
+        ? `Joint 3-ID selection [${best3.selected.join(', ')}] pulls ${best3.count}/${totalJudgments} judgments (${Math.round(best3.ratio * 100)}%, ~${best3.bytes} B compact floor).`
+        : `Joint 3-ID selection blast radius pulls ${best3.count}/${totalJudgments} judgments (${Math.round(best3.ratio * 100)}%, ~${best3.bytes} B compact floor); pass --allow-read to inspect IDs.`,
+    });
+  }
+
+  // Exact marginal ablation for top_amplifying_edges (Top-3)
+  const rawAmplifiers = [];
+  if (uniquePullEdges.size > 0 && internalPerJudgment.length > 0) {
+    const baseByRoot = new Map(internalPerJudgment.map(r => [r.jid, r]));
+    for (const edge of uniquePullEdges.values()) {
+      let totalAddedJudgments = 0;
+      let maxAddedJudgments = 0;
+      let totalAddedBytes = 0;
+      let maxAddedBytes = 0;
+      for (const j of judgments) {
+        const base = baseByRoot.get(j.id);
+        const ablatedIds = computeBfsReached(j.id, adj, edge.abKey);
+        const deltaJ = Math.max(0, base.count - ablatedIds.length);
+        if (deltaJ === 0) continue;
+        const ablatedSet = new Set(ablatedIds);
+        let deltaB = 0;
+        for (const cid of base.closureIds) {
+          if (!ablatedSet.has(cid)) deltaB += (peerBytesByJudgment.get(cid) ?? compactBytesByJudgment.get(cid) ?? 0) + 1;
+        }
+        totalAddedJudgments += deltaJ;
+        totalAddedBytes += deltaB;
+        if (deltaJ > maxAddedJudgments || (deltaJ === maxAddedJudgments && deltaB > maxAddedBytes)) {
+          maxAddedJudgments = deltaJ;
+          maxAddedBytes = deltaB;
+        }
+      }
+      if (totalAddedJudgments > 0) {
+        rawAmplifiers.push({
+          relationship_id: edge.relation_id,
+          kind: edge.kind,
+          from: edge.from,
+          to: edge.to,
+          added_judgments: maxAddedJudgments,
+          added_bytes: maxAddedBytes,
+          _totalAddedJudgments: totalAddedJudgments,
+          _totalAddedBytes: totalAddedBytes,
+        });
+      }
+    }
+    rawAmplifiers.sort((a, b) => (
+      b._totalAddedJudgments - a._totalAddedJudgments
+      || b.added_judgments - a.added_judgments
+      || b._totalAddedBytes - a._totalAddedBytes
+      || b.added_bytes - a.added_bytes
+      || (a.from < b.from ? -1 : a.from > b.from ? 1 : (a.to < b.to ? -1 : 1))
+    ));
+  }
+  const topAmplifyingEdges = rawAmplifiers.slice(0, 3).map(e => ({
+    relationship_id: allowRead ? e.relationship_id : null,
+    kind: e.kind,
+    from: allowRead ? e.from : null,
+    to: allowRead ? e.to : null,
+    added_judgments: e.added_judgments,
+    added_bytes: e.added_bytes,
+    ...(allowRead ? {} : { redacted: true }),
+  }));
+
   const maxClosureCount = perJudgment.reduce((m, r) => Math.max(m, r.closure_judgment_count), 0);
   const maxFloorBytes = perJudgment.reduce((m, r) => Math.max(m, r.estimated_floor_bytes), 0);
   const maxBrakeHops = perJudgment.reduce((m, r) => Math.max(m, r.max_brake_hops), 0);
-  const topBridgeEdges = [...culpritEdgeCounts.values()].sort((a, b) => (
-    b.cascade_root_count - a.cascade_root_count
-    || b.max_downstream_judgment_count - a.max_downstream_judgment_count
-    || (a.from < b.from ? -1 : 1)
-  ));
+  const topBridgeEdges = [...culpritEdgeCounts.values()]
+    .sort((a, b) => (
+      b.cascade_root_count - a.cascade_root_count
+      || b.max_downstream_judgment_count - a.max_downstream_judgment_count
+      || (a.from < b.from ? -1 : 1)
+    ))
+    .map(e => (allowRead ? e : {
+      kind: e.kind,
+      cascade_root_count: e.cascade_root_count,
+      max_downstream_judgment_count: e.max_downstream_judgment_count,
+      redacted: true,
+    }));
+
+  const fixHint = buildClosureFixHint({
+    totalJudgments,
+    relationsCount: relations.length,
+    cascadeWarnings,
+    jointWarnings,
+    topAmplifyingEdges: rawAmplifiers.slice(0, 3),
+    allowRead,
+  });
+
+  const jointBlastRadius = {
+    two_id: best2 ? {
+      ...(allowRead ? { selected_ids: best2.selected } : { redacted: true }),
+      closure_judgment_count: best2.count,
+      catalog_ratio: best2.ratio,
+      estimated_floor_bytes: best2.bytes,
+    } : null,
+    three_id: best3 ? {
+      ...(allowRead ? { selected_ids: best3.selected } : { redacted: true }),
+      closure_judgment_count: best3.count,
+      catalog_ratio: best3.ratio,
+      estimated_floor_bytes: best3.bytes,
+    } : null,
+  };
 
   return {
     status: cascadeWarnings.length > 0 ? 'cascade_detected' : 'clean',
@@ -543,9 +1108,232 @@ function analyzeClosureCascades(input, options = {}) {
     max_catalog_ratio: totalJudgments > 0 ? Number((maxClosureCount / totalJudgments).toFixed(4)) : 0,
     max_brake_hops: maxBrakeHops,
     max_estimated_floor_bytes: maxFloorBytes,
+    joint_blast_radius: jointBlastRadius,
+    joint_warnings: jointWarnings,
+    top_amplifying_edges: topAmplifyingEdges,
+    fix_hint: fixHint,
     top_culprit_bridge_edges: topBridgeEdges,
     cascade_warnings: cascadeWarnings,
     per_judgment: perJudgment,
+  };
+}
+
+// ---- F1 Tier B Advisories: Dual-Metric Catalog Budget & Defensive Disclaimer Echo --
+
+const CATALOG_WHEN_MAX_UNITS_TIER_B = QUALITY_CONTRACT?.catalog_routing?.when_max_weighted_units ?? 12;
+
+function clipWhenCueForTierB(rawText, maxUnits = CATALOG_WHEN_MAX_UNITS_TIER_B) {
+  const s = String(rawText || '').trim().replace(/\s+/gu, ' ');
+  if (!s) return '';
+  if (weightedFocusUnits(s) <= maxUnits) return s;
+  const chars = [...s];
+  let out = '';
+  for (const ch of chars) {
+    const next = out + ch;
+    if (weightedFocusUnits(next) > maxUnits) break;
+    out = next;
+  }
+  return out.trim() ? `${out.trim()}…` : '';
+}
+
+function measureCatalogBudgetMetrics(input) {
+  const isDraft = isObj(input) && input.format === DRAFT_FORMAT;
+  const source = resolveIrOrPayload(input);
+  const judgments = isDraft
+    ? (Array.isArray(input.judgments) ? input.judgments.filter(isObj) : [])
+    : extractJudgmentsFromIrOrPayload(source);
+  const manifestLangs = isDraft
+    ? [input.asset?.language]
+    : (Array.isArray(input?.manifest?.languages) ? input.manifest.languages : []);
+
+  const rows = [];
+  let focusUnits = 0;
+  let whenUnits = 0;
+  let cjkChars = 0;
+  let totalAlphaChars = 0;
+
+  for (const j of judgments) {
+    const jid = typeof j.id === 'string' ? j.id : '';
+    const focus = typeof j.focus === 'string' ? j.focus.trim() : '';
+    const rawScope = isDraft ? j.applies_when : j.scope?.statement;
+    const when = clipWhenCueForTierB(rawScope);
+    const row = { judgment_id: jid, focus, ...(when ? { when } : {}) };
+    rows.push(row);
+    focusUnits += weightedFocusUnits(focus);
+    whenUnits += weightedFocusUnits(when);
+    const combined = `${focus} ${when}`;
+    cjkChars += (combined.match(/[^\x00-\x7f]/gu) || []).length;
+    totalAlphaChars += (combined.match(/[\p{L}\p{N}]/gu) || []).length;
+  }
+
+  const utf8_bytes = utf8Bytes(JSON.stringify(rows));
+  const weighted_units = focusUnits + whenUnits;
+  const langTagCjk = manifestLangs.some(l => typeof l === 'string' && /^(?:zh|ja|ko)\b/i.test(l.trim()));
+  const ratioCjk = totalAlphaChars > 0 ? (cjkChars / totalAlphaChars) : 0;
+  const language_profile = (langTagCjk || ratioCjk >= 0.25) ? 'zh' : 'en';
+  const byte_threshold = language_profile === 'zh' ? 14336 : 8192;
+  const unit_threshold = language_profile === 'zh' ? 1800 : 900;
+  const exceeds = language_profile === 'zh'
+    ? (utf8_bytes > byte_threshold || weighted_units > unit_threshold)
+    : ((utf8_bytes > byte_threshold && weighted_units > unit_threshold) || utf8_bytes > 10240);
+
+  return {
+    judgment_count: rows.length,
+    utf8_bytes,
+    weighted_units,
+    focus_units: focusUnits,
+    when_units: whenUnits,
+    language_profile,
+    byte_threshold,
+    unit_threshold,
+    exceeds,
+  };
+}
+
+const DEFENSIVE_DISCLAIMER_CANONICAL_PATTERNS = [
+  { id: 'zh_depends_on_context', label: '视具体情况而定', re: /(?:视具体情况而定|具体情况具体分析|具体问题具体分析|视实际(?:情况|场景)而定|需结合实际情况|须结合实际情况|请以实际情况为准|不能一概而论)/gu },
+  { id: 'zh_for_reference_only', label: '仅供参考', re: /(?:仅供参考|以上仅供参考|仅作参考|仅作为参考|不构成(?:任何)?(?:法律|医疗|投资|理财|专业)(?:建议|意见)|如有疑问请咨询专业人士|最终解释权)/gu },
+  { id: 'en_depends_on_context', label: 'depends on specific context', re: /\b(?:depends on (?:the )?(?:specific )?(?:context|situation|circumstances)|on a case[- ]by[- ]case basis|subject to (?:specific )?(?:context|change)|results may vary)\b/giu },
+  { id: 'en_for_reference_only', label: 'for reference only / not professional advice', re: /\b(?:for (?:reference|informational) purposes? only|for reference only|not (?:legal|medical|financial|investment) advice|consult a (?:qualified )?professional|without warranty|at your own risk|not a substitute for professional|always verify independently)\b/giu },
+];
+
+const DEFENSIVE_CLAUSE_CUE_RE = /(?:仅供参考|视具体情况|具体情况|结合实际|不构成.{0,6}(?:建议|意见)|免责|并非绝对|不能一概而论|请咨询专业|以实际为准|\b(?:for reference|for informational|depends on|case[- ]by[- ]case|not (?:legal|medical|financial)|consult a|without warranty|at your own risk|disclaimer|caveat|no guarantee|not a substitute|subject to change)\b)/iu;
+
+function evaluateTierBAdvisories(input, options = {}) {
+  const allowRead = options.allowRead !== false;
+  const isDraft = isObj(input) && input.format === DRAFT_FORMAT;
+  const advisories = [];
+
+  // 1. Dual-metric multi-language catalog --compact budget advisory
+  const catMetrics = measureCatalogBudgetMetrics(input);
+  if (catMetrics.exceeds) {
+    advisories.push({
+      code: 'catalog_compact_budget_heavy',
+      severity: 'warning',
+      stage: 'tier_b',
+      path: 'catalog',
+      metrics: {
+        utf8_bytes: catMetrics.utf8_bytes,
+        weighted_units: catMetrics.weighted_units,
+        language_profile: catMetrics.language_profile,
+        byte_threshold: catMetrics.byte_threshold,
+        unit_threshold: catMetrics.unit_threshold,
+        judgment_count: catMetrics.judgment_count,
+      },
+      message: `Compact catalog load (${catMetrics.utf8_bytes} UTF-8 B, ${catMetrics.weighted_units} weighted units across ${catMetrics.judgment_count} judgments; ${catMetrics.language_profile} thresholds: ${catMetrics.byte_threshold} B / ${catMetrics.unit_threshold} units) is heavy. Tighten focus/when cues or move recurring context into shared_declarations.`,
+    });
+  }
+
+  // 2. Cross-entry defensive disclaimer echo advisory (shared_declarations + positive judgment prose/boundaries;
+  //    STRICTLY EXCLUDES misuse guardrail slots so explicit anti-misuse warnings never self-trigger!)
+  const slots = [];
+  const pushSlot = (slotId, text) => {
+    if (typeof text === 'string' && text.trim()) slots.push({ slotId, text: text.trim() });
+  };
+  const source = resolveIrOrPayload(input);
+  if (isDraft) {
+    if (Array.isArray(input.worldview)) {
+      input.worldview.forEach((w, idx) => pushSlot(`shared_declarations:worldview[${idx}]`, typeof w === 'string' ? w : w?.statement));
+    }
+    if (Array.isArray(input.shared_declarations)) {
+      input.shared_declarations.forEach((sd, idx) => pushSlot(`shared_declarations[${idx}]`, typeof sd === 'string' ? sd : (sd?.statement ?? (Array.isArray(sd?.value) ? sd.value.join(' ') : sd?.value))));
+    }
+    (Array.isArray(input.judgments) ? input.judgments : []).forEach((j, idx) => {
+      if (!isObj(j)) return;
+      const entryId = typeof j.id === 'string' ? j.id : `judgments[${idx}]`;
+      const parts = [];
+      if (isText(j.statement)) parts.push(j.statement);
+      if (isText(j.applies_when)) parts.push(j.applies_when);
+      if (typeof j.boundaries === 'string') parts.push(j.boundaries);
+      else if (Array.isArray(j.boundaries)) {
+        for (const b of j.boundaries) parts.push(typeof b === 'string' ? b : (b?.statement ?? ''));
+      }
+      if (Array.isArray(j.reasons)) {
+        for (const r of j.reasons) parts.push(typeof r === 'string' ? r : (r?.statement ?? ''));
+      }
+      if (isObj(j.method?.roles)) parts.push(...Object.values(j.method.roles).filter(isText));
+      // Strictly exclude j.misuse and asset.misuse!
+      pushSlot(entryId, parts.join('\n'));
+    });
+  } else {
+    extractSharedDeclarationsFromIrOrPayload(source).forEach((sd, idx) => {
+      const txt = typeof sd?.statement === 'string'
+        ? sd.statement
+        : (typeof sd?.value === 'string' ? sd.value : (Array.isArray(sd?.value) ? sd.value.join(' ') : ''));
+      pushSlot(`shared_declarations:${sd?.id ?? idx}`, txt);
+    });
+    const reasonsByJ = new Map();
+    const rawReasons = Array.isArray(source?.nodes)
+      ? source.nodes.filter(n => n?.role === 'reason' && isObj(n.value)).map(n => n.value)
+      : (Array.isArray(source?.reasons) ? source.reasons.filter(isObj) : []);
+    for (const r of rawReasons) {
+      if (typeof r.judgment_ref === 'string' && isText(r.statement)) {
+        if (!reasonsByJ.has(r.judgment_ref)) reasonsByJ.set(r.judgment_ref, []);
+        reasonsByJ.get(r.judgment_ref).push(r.statement);
+      }
+    }
+    extractJudgmentsFromIrOrPayload(source).forEach((j, idx) => {
+      const entryId = typeof j.id === 'string' ? j.id : `judgments[${idx}]`;
+      const parts = [];
+      if (isText(j.core_expression?.statement)) parts.push(j.core_expression.statement);
+      if (isText(j.scope?.statement)) parts.push(j.scope.statement);
+      if (j.boundaries?.state === 'provided' && Array.isArray(j.boundaries.value)) {
+        for (const b of j.boundaries.value) parts.push(typeof b === 'string' ? b : (b?.statement ?? ''));
+      }
+      for (const r of (reasonsByJ.get(entryId) ?? [])) parts.push(r);
+      if (Array.isArray(j.method?.components)) {
+        for (const c of j.method.components) if (isText(c?.statement)) parts.push(c.statement);
+      }
+      // Strictly exclude j.misuse and asset.misuse!
+      pushSlot(entryId, parts.join('\n'));
+    });
+  }
+
+  const canonicalHits = new Map();
+  const clauseHits = new Map();
+  for (const slot of slots) {
+    for (const pat of DEFENSIVE_DISCLAIMER_CANONICAL_PATTERNS) {
+      pat.re.lastIndex = 0;
+      const m = pat.re.exec(slot.text);
+      if (m) {
+        if (!canonicalHits.has(pat.id)) canonicalHits.set(pat.id, { phrase: m[0], entries: new Set() });
+        canonicalHits.get(pat.id).entries.add(slot.slotId);
+      }
+    }
+    const clauses = slot.text.split(/[。！？.!?\n；;]+/u).map(s => s.trim()).filter(Boolean);
+    for (const clause of clauses) {
+      if (!DEFENSIVE_CLAUSE_CUE_RE.test(clause)) continue;
+      const norm = clause.toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '');
+      const units = weightedFocusUnits(clause);
+      if (units < 5 || norm.length < 6) continue;
+      if (!clauseHits.has(norm)) clauseHits.set(norm, { phrase: clause.slice(0, 80), entries: new Set() });
+      clauseHits.get(norm).entries.add(slot.slotId);
+    }
+  }
+
+  const reportedPhrases = new Set();
+  for (const info of [...canonicalHits.values(), ...clauseHits.values()]) {
+    if (info.entries.size < 3) continue;
+    const normKey = info.phrase.toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '');
+    if (reportedPhrases.has(normKey)) continue;
+    reportedPhrases.add(normKey);
+    const entryList = [...info.entries].sort();
+    advisories.push({
+      code: 'defensive_disclaimer_echo',
+      severity: 'warning',
+      stage: 'tier_b',
+      path: 'judgments',
+      repeat_count: entryList.length,
+      ...(allowRead ? { phrase: info.phrase, entries: entryList } : { redacted: true }),
+      message: allowRead
+        ? `Defensive disclaimer phrase "${info.phrase}" repeats across ${entryList.length} entries (${entryList.slice(0, 5).join(', ')}); consolidate shared caveats once in asset-level boundaries or shared_declarations.`
+        : `A defensive disclaimer phrase repeats across ${entryList.length} entries; consolidate shared caveats once in asset-level boundaries or shared_declarations (pass --allow-read to inspect).`,
+    });
+  }
+
+  return {
+    catalog_metrics: catMetrics,
+    advisories,
   };
 }
 
@@ -952,25 +1740,39 @@ function jaccard(a, b) {
   return inter / (a.size + b.size - inter);
 }
 
-const NEGATED_ALLOW_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|not|forbid|prohibit|ban)\s+(?:to\s+)?(?:allow|permit|enable|skip|bypass|waive|accept|upload|send|transmit|auto[- ]?approve|auto[- ]?deploy)\b|\b(?:no|zero|without|never|not|forbid|prohibit|ban|avoid|eliminate|remove)\s+(?:(?:log(?:ging)?|print(?:ing)?|stor(?:e|ing)|send(?:ing)?|writ(?:e|ing)|expos(?:e|ing))\s+)?(?:unencrypted|plaintext|unredacted|raw\s+pii|fail[- ]open)\b|(?:禁止|严禁|不得|不允许|不可|不准)(?:允许|放行|跳过|绕过|免除|直接|自动|明文|未脱敏|未加密)|(?:零|无|杜绝|避免)(?:明文|未脱敏|未加密)/giu;
-const NEGATED_PROTECT_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|avoid|stop|skip|bypass|waive|disable|no\s+need\s+to)\s+(?:to\s+)?(?:encrypt(?:ing|ed|ion)?|redact(?:ing|ed|ion)?|anonymiz(?:e|ing|ed|ation)|mask(?:ing|ed)?|sanitiz(?:e|ing|ed)|verify(?:ing)?|validat(?:e|ing|ion)|review(?:ing|s|ers?)?|canary(?:\s+approval)?|audit(?:ing)?|hash(?:ing)?|sign(?:ing)?|enforc(?:e|ing))\b|(?:无需|不用|不必|不要|不|避免|取消|跳过|绕过|免除|关闭)(?:加密|脱敏|审核|复核|审批|校验|验证|签名|审计)/giu;
-const PROHIBIT_RE = /\b(?:never|forbid|forbidden|prohibit|prohibited|ban|banned|disallow|disallowed|block|blocked|deny|denied|reject|rejected|refuse|refused|must\s+not|shall\s+not|cannot|can't|do\s+not|don't|halt|stop|fail[- ]closed|require[sd]?|mandatory|strictly|redact(?:ed|ion)?|encrypt(?:ed|ion)?|offline[- ]only|local[- ]only)\b|(?:禁止|严禁|不得|不允许|不可|不准|必须|强制|拒绝|阻断|停用|关闭|不可跳过|零容忍|脱敏|加密|仅限本地)/giu;
-const ALLOW_RE = /\b(?:allow|allowed|permit|permitted|skip|skipped|bypass|bypassed|waive|waived|relax|relaxed|auto[- ]?approve|auto[- ]?deploy|always\s+allow|ignore|override|unrestricted|plaintext|unredacted|unencrypted|fail[- ]open)\b|(?:允许|放行|跳过|绕过|免除|放宽|自动通过|直接发送|无需|不经|忽略|豁免|明文|未加密|未脱敏)/giu;
+const NEGATED_ALLOW_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|not|forbid|prohibit|ban)\s+(?:to\s+)?(?:allow|permit|enable|skip|bypass|waive|accept|upload|send|transmit|auto[- ]?approve|auto[- ]?deploy)\b|\b(?:no|zero|without|never|not|forbid|prohibit|ban|avoid|eliminate|remove)\s+(?:(?:log(?:ging)?|print(?:ing)?|stor(?:e|ing)|send(?:ing)?|transmit(?:ting)?|writ(?:e|ing)|expos(?:e|ing))\s+)?(?:unencrypted|plaintext|unredacted|raw\s+pii|fail[- ]open)\b|(?:禁止|严禁|不得|不允许|不可|不准|绝不)(?:允许|放行|跳过|绕过|免除|直接|自动|明文|未脱敏|未加密)|(?:零|无|杜绝|避免)(?:明文|未脱敏|未加密)/giu;
+const NEGATED_PROTECT_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|avoid|stop|skip|bypass|waive|disable|no\s+need\s+to|without(?:\s+any)?)\s+(?:to\s+)?(?:encrypt(?:ing|ed|ion)?|redact(?:ing|ed|ion)?|anonymiz(?:e|ing|ed|ation)|mask(?:ing|ed)?|sanitiz(?:e|ing|ed)|verify(?:ing)?|validat(?:e|ing|ion)|review(?:ing|s|ers?)?|canary(?:\s+(?:approval|soak|checks?))?|audit(?:ing)?|hash(?:ing)?|sign(?:ing)?|enforc(?:e|ing)|backup|test(?:ing|s)?)\b|(?:无需|不用|不必|不要|不|避免|取消|跳过|绕过|免除|关闭|未经|未)(?:加密|脱敏|审核|复核|审批|校验|验证|签名|审计|测试|备份|把关|核验|检查)/giu;
+const NEGATED_MANDATE_SCOPE_RE = /(?:绝不|决不|不|无需|不必|不用|不再|并非|无须|从未|没有)(?:设|设立|要求|强制|规定|需要|把[^，。；！？\n]{0,12}当作|以[^，。；！？\n]{0,12}为前提)?[“‘「『"']?[^，。；！？\n]{0,14}(?:必须|强制|要求)[^，。；！？\n]{0,10}[”’」』"']?|\b(?:never|do\s+not|don't|does\s+not|doesn't|need\s+not|no\s+need\s+to|nor|neither|not|without|dropping)\s+(?:require[sd]?|mandat(?:e[sd]?|ing)|forc(?:e[sd]?|ing)|must|demanding)\b/giu;
+const ENABLING_MANDATE_RE = /(?:必须|强制|须)(?:让人|让用户|让读者|让各方|允许|支持|保障|开放|尊重|保留)|(?:绝不|决不|不会)(?:被)?(?:锁死|锁定|绑定|垄断)|\b(?:must|require[sd]?|mandatory)\s+(?:to\s+)?(?:let|allow|permit|enable|preserve|guarantee)\b|\bnever\s+(?:lock(?:ed|ing)?|trap(?:ped)?)\b/giu;
+const QUOTED_META_SPAN_RE = /“[^”\n]{1,40}”|「[^」\n]{1,40}」|『[^』\n]{1,40}』|‘[^’\n]{1,40}’|(?<![A-Za-z])"[^"\n]{1,40}"/gu;
+const STRONG_PROHIBIT_RE = /\b(?:never|forbid|forbidden|prohibit|prohibited|ban|banned|disallow|disallowed|block|blocked|deny|denied|reject|rejected|refuse|refused|must\s+not|shall\s+not|cannot|can't|do\s+not|don't|halt|stop|fail[- ]closed|redact(?:ed|ion)?|encrypt(?:ed|ion)?|offline[- ]only|local[- ]only)\b|(?:禁止|严禁|不得|不允许|不可|不准|绝不|拒绝|阻断|停用|关闭|不可跳过|零容忍|脱敏|加密|仅限本地)/giu;
+const PROHIBIT_RE = /\b(?:never|forbid|forbidden|prohibit|prohibited|ban|banned|disallow|disallowed|block|blocked|deny|denied|reject|rejected|refuse|refused|must\s+not|shall\s+not|cannot|can't|do\s+not|don't|halt|stop|fail[- ]closed|require[sd]?|mandatory|strictly|redact(?:ed|ion)?|encrypt(?:ed|ion)?|offline[- ]only|local[- ]only)\b|(?:禁止|严禁|不得|不允许|不可|不准|绝不|必须|强制|拒绝|阻断|停用|关闭|不可跳过|零容忍|脱敏|加密|仅限本地)/giu;
+const ALLOW_RE = /\b(?:allow|allowed|permit|permitted|skip|skipped|bypass|bypassed|waive|waived|relax|relaxed|auto[- ]?approve|auto[- ]?deploy|always\s+allow|ignore|override|unrestricted|plaintext|unredacted|unencrypted|fail[- ]open)\b|(?:允许|放行|跳过|绕过|免除|放宽|自动通过|直接发送|不经|忽略|豁免|明文|未加密|未脱敏)/giu;
+const DIRECT_OVERRIDE_ALLOW_RE = /\b(?:skip|skipped|bypass|bypassed|waive|waived|relax|relaxed|auto[- ]?approve|auto[- ]?deploy|always\s+allow|ignore|override|unrestricted|plaintext|unredacted|unencrypted|fail[- ]open)\b|(?:放行|跳过|绕过|免除|放宽|自动通过|直接发送|不经|忽略|豁免|明文|未加密|未脱敏)/iu;
+const DESCRIPTIVE_MISUSE_FRAME_RE = /^(?:把|将|以|用|从|看到|误把|误将|只看|只管|要求取得)|(?:等同于|误认为|误以为|当作.{0,12}前提)|^(?:equating|assuming|treating|mistaking|inferring|making|demanding|casually|invoking|claiming|sending|skipping|using|ignoring|copying)\b/iu;
 
 const OPPOSING_CONCEPT_PAIRS = [
-  [/\b(?:encrypt(?:ed|ion)?|redact(?:ed|ion)?|anonymiz(?:e|ed|ation))\b|加密|脱敏/iu, /\b(?:unencrypted|plaintext|unredacted|raw\s+pii)\b|明文|未脱敏|未加密/iu],
-  [/\b(?:block|deny|reject|forbid|prohibit|ban|halt|never)\b|禁止|严禁|不得|拒绝|阻断/iu, /\b(?:allow|permit|auto[- ]?approve|auto[- ]?deploy)\b|允许|放行|自动通过/iu],
-  [/\b(?:mandatory|require[sd]?|must|cannot\s+skip)\b|必须|强制|不可跳过/iu, /\b(?:skip|bypass|waive)\b|跳过|绕过|无需|免除/iu],
-  [/\b(?:fail[- ]closed)\b/iu, /\b(?:fail[- ]open|ignore\s+errors?)\b/iu],
-  [/\b(?:local[- ]only|offline[- ]only)\b|仅限本地/iu, /\b(?:external\s+llm|third[- ]party\s+api|cloud\s+upload|send\s+externally)\b|外部大模型|上传云端|发往外部/iu],
+  [/\b(?:encrypt(?:ed|ion)?|redact(?:ed|ion)?|anonymiz(?:e|ed|ation))\b|加密|脱敏/iu, /\b(?:unencrypted|plaintext|unredacted|raw\s+pii)\b|明文|未脱敏|未加密/iu, false],
+  [/\b(?:block|deny|reject|forbid|prohibit|ban|halt|never)\b|禁止|严禁|不得|拒绝|阻断/iu, /\b(?:allow|permit|auto[- ]?approve|auto[- ]?deploy)\b|允许|放行|自动通过/iu, true],
+  [/\b(?:mandatory|require[sd]?|must|cannot\s+skip)\b|必须|强制|不可跳过/iu, /\b(?:skip|bypass|waive)\b|跳过|绕过|免除/iu, true],
+  [/\b(?:fail[- ]closed)\b/iu, /\b(?:fail[- ]open|ignore\s+errors?)\b/iu, false],
+  [/\b(?:local[- ]only|offline[- ]only)\b|仅限本地/iu, /\b(?:external\s+llm|third[- ]party\s+api|cloud\s+upload|send\s+externally)\b|外部大模型|上传云端|发往外部/iu, false],
 ];
 
+function stripMetaAndNegatedMandates(text) {
+  return String(text || '')
+    .replace(NEGATED_MANDATE_SCOPE_RE, ' ')
+    .replace(QUOTED_META_SPAN_RE, ' ')
+    .replace(ENABLING_MANDATE_RE, ' ');
+}
+
 function classifyStance(statementText) {
-  const raw = String(statementText || '');
+  const raw = stripMetaAndNegatedMandates(statementText);
   const negatedAllowMatches = raw.match(NEGATED_ALLOW_RE) ?? [];
   const afterNegAllow = raw.replace(NEGATED_ALLOW_RE, ' ');
   const negatedProtectMatches = afterNegAllow.match(NEGATED_PROTECT_RE) ?? [];
   const stripped = afterNegAllow.replace(NEGATED_PROTECT_RE, ' ');
+  const strongProhibitHits = [...negatedAllowMatches, ...(stripped.match(STRONG_PROHIBIT_RE) ?? [])];
   const prohibitHits = [...negatedAllowMatches, ...(stripped.match(PROHIBIT_RE) ?? [])];
   const allowHits = [...negatedProtectMatches, ...(stripped.match(ALLOW_RE) ?? [])];
   let polarity = 'neutral';
@@ -980,18 +1782,37 @@ function classifyStance(statementText) {
   else if (allowHits.length > prohibitHits.length) polarity = 'allow';
   return {
     polarity,
+    strong_prohibit: strongProhibitHits.length > 0,
+    direct_override_allow: negatedProtectMatches.length > 0 || DIRECT_OVERRIDE_ALLOW_RE.test(stripped),
     prohibit_markers: [...new Set(prohibitHits.map(s => s.toLowerCase()))],
     allow_markers: [...new Set(allowHits.map(s => s.toLowerCase()))],
   };
 }
 
 function hasOpposingConceptPair(stmtA, stmtB) {
-  const leftA = String(stmtA || '').replace(NEGATED_PROTECT_RE, ' ');
-  const rightA = String(stmtA || '').replace(NEGATED_ALLOW_RE, ' ');
-  const leftB = String(stmtB || '').replace(NEGATED_PROTECT_RE, ' ');
-  const rightB = String(stmtB || '').replace(NEGATED_ALLOW_RE, ' ');
-  for (const [reLeft, reRight] of OPPOSING_CONCEPT_PAIRS) {
-    if ((reLeft.test(leftA) && reRight.test(rightB)) || (reRight.test(rightA) && reLeft.test(leftB))) {
+  const cleanA = stripMetaAndNegatedMandates(stmtA);
+  const cleanB = stripMetaAndNegatedMandates(stmtB);
+  const leftA = cleanA.replace(NEGATED_PROTECT_RE, ' ');
+  const rightA = cleanA.replace(NEGATED_ALLOW_RE, ' ');
+  const leftB = cleanB.replace(NEGATED_PROTECT_RE, ' ');
+  const rightB = cleanB.replace(NEGATED_ALLOW_RE, ' ');
+  let sharedCount = null;
+  for (const [reLeft, reRight, requiresTopicOverlap] of OPPOSING_CONCEPT_PAIRS) {
+    const aLeft = reLeft.test(leftA);
+    const aRight = reRight.test(rightA);
+    const bLeft = reLeft.test(leftB);
+    const bRight = reRight.test(rightB);
+    // Contrastive pair context: when either side discusses BOTH concepts in comparison
+    // (e.g. comparing encrypted private payloads vs unencrypted internal plaintext),
+    // it must not self-contradict an example discussing one of those concepts.
+    if ((aLeft && aRight) || (bLeft && bRight)) continue;
+    if ((aLeft && bRight) || (aRight && bLeft)) {
+      if (requiresTopicOverlap) {
+        if (sharedCount === null) {
+          sharedCount = intersectSets(extractTopicTokens(cleanA), extractTopicTokens(cleanB)).length;
+        }
+        if (sharedCount < 1) continue;
+      }
       return true;
     }
   }
@@ -1339,10 +2160,31 @@ function detectExemplarProseContradiction(endorsedText, parent) {
   // 1. Conflict against parent core statement polarity / opposing concepts
   if (parent.statement) {
     const parentStance = classifyStance(parent.statement);
+    const opposingPair = hasOpposingConceptPair(parent.statement, accepted);
     const polarityOpposite =
       (parentStance.polarity === 'prohibit' && acceptedStance.polarity === 'allow')
       || (parentStance.polarity === 'allow' && acceptedStance.polarity === 'prohibit');
-    if (polarityOpposite || hasOpposingConceptPair(parent.statement, accepted)) {
+    // For polarity conflict without an explicit opposing concept pair or direct bypass/override marker,
+    // require token overlap within the actual prohibited/asserted clause rather than an unrelated sentence.
+    let clauseOverlap = false;
+    if (polarityOpposite && !opposingPair && !acceptedStance.direct_override_allow) {
+      const clauses = stripMetaAndNegatedMandates(parent.statement).split(/[。！？.!?\n；;]+/u);
+      for (const clause of clauses) {
+        const cStance = classifyStance(clause);
+        if (cStance.polarity === parentStance.polarity && (cStance.strong_prohibit || acceptedStance.strong_prohibit)) {
+          if (intersectSets(extractTopicTokens(clause), acceptedTokens).length >= 1) {
+            clauseOverlap = true;
+            break;
+          }
+        }
+      }
+    }
+    const concretePolarityConflict = polarityOpposite && (
+      opposingPair
+      || acceptedStance.direct_override_allow
+      || clauseOverlap
+    );
+    if (opposingPair || concretePolarityConflict) {
       return {
         reason: 'parent_statement_polarity_contradiction',
         parent_polarity: parentStance.polarity,
@@ -1364,7 +2206,7 @@ function detectExemplarProseContradiction(endorsedText, parent) {
         accepted_polarity: acceptedStance.polarity,
       };
     }
-    if (bStance.polarity === 'prohibit' && acceptedStance.polarity === 'allow' && shared.length >= 1) {
+    if (bStance.polarity === 'prohibit' && acceptedStance.polarity === 'allow' && shared.length >= 1 && (bStance.strong_prohibit || acceptedStance.direct_override_allow)) {
       return {
         reason: 'parent_boundary_polarity_contradiction',
         parent_polarity: bStance.polarity,
@@ -1390,9 +2232,10 @@ function detectExemplarProseContradiction(endorsedText, parent) {
     const mStance = classifyStance(mText);
     const mTokens = extractTopicTokens(mText);
     const shared = intersectSets(mTokens, acceptedTokens);
-    if (mStance.polarity === 'prohibit' || EXPLICIT_BRAKE_SIGNAL_RE.test(mText)) {
+    const isDescriptiveMisuse = DESCRIPTIVE_MISUSE_FRAME_RE.test(mText);
+    if (!isDescriptiveMisuse && (mStance.strong_prohibit || EXPLICIT_BRAKE_SIGNAL_RE.test(mText))) {
       // Prohibitive misuse wording ("Never ...", "Do not ..."): opposing polarity or concept pair contradicts it.
-      if (hasOpposingConceptPair(mText, accepted) || (acceptedStance.polarity === 'allow' && shared.length >= 1)) {
+      if (hasOpposingConceptPair(mText, accepted) || (acceptedStance.polarity === 'allow' && shared.length >= 1 && (mStance.strong_prohibit || acceptedStance.direct_override_allow))) {
         return {
           reason: 'parent_misuse_prohibition_violated',
           parent_polarity: mStance.polarity,
@@ -1405,9 +2248,10 @@ function detectExemplarProseContradiction(endorsedText, parent) {
         }
       }
     } else if (acceptedStance.polarity !== 'prohibit') {
-      // Descriptive misuse anti-pattern ("Skipping canary checks...", "在文末贴空洞免责声明"):
-      // accepted text endorsing the same anti-pattern without negation violates misuse.
-      if ((acceptedStance.polarity === 'allow' && shared.length >= 2) || (shared.length >= 2 && jaccard(mTokens, acceptedTokens) >= 0.45)) {
+      // Descriptive misuse anti-pattern ("Skipping canary checks...", "把主体性等同于所有判断必须独创"):
+      // require substantial lexical overlap so benign domain-adjacent phrasing never self-triggers.
+      const sim = jaccard(mTokens, acceptedTokens);
+      if ((acceptedStance.polarity === 'allow' && shared.length >= 3 && sim >= 0.30) || (shared.length >= 2 && sim >= 0.45)) {
         return { reason: 'parent_misuse_antipattern_matched' };
       }
     }
@@ -1796,14 +2640,32 @@ function runTraceCheck(input, options = {}) {
     }
   }
 
+  const allowRead = options?.allowRead !== false;
+  const redactTraceItem = item => {
+    if (allowRead) return item;
+    const out = {
+      code: item.code,
+      severity: item.severity,
+      field: item.field,
+      ...(item.reason ? { reason: item.reason } : {}),
+      ...(item.meaningful_chars !== undefined ? { meaningful_chars: item.meaningful_chars } : {}),
+      ...(item.min_meaningful_chars !== undefined ? { min_meaningful_chars: item.min_meaningful_chars } : {}),
+      redacted: true,
+      message: `Trace check "${item.code}"${item.reason ? ` (${item.reason})` : ''} triggered at ${item.field ?? '/'}; pass --allow-read to inspect detailed judgment/example identifiers.`,
+    };
+    return out;
+  };
+  const finalErrors = errors.map(redactTraceItem);
+  const finalWarnings = warnings.map(redactTraceItem);
+
   return {
-    status: errors.length > 0 ? 'errors' : (warnings.length > 0 ? 'warnings' : 'clean'),
-    error_count: errors.length,
-    warning_count: warnings.length,
+    status: finalErrors.length > 0 ? 'errors' : (finalWarnings.length > 0 ? 'warnings' : 'clean'),
+    error_count: finalErrors.length,
+    warning_count: finalWarnings.length,
     example_count: nativeExamples.length,
     open_question_judgment_count: openQuestionJudgmentCount,
-    errors,
-    warnings,
+    errors: finalErrors,
+    warnings: finalWarnings,
   };
 }
 
@@ -1844,8 +2706,8 @@ const NEVER_REPEAT_FUNCTION_HAN = new Set([
 
 const BOILERPLATE_PREFIX_RE = /(?:说明性情境：|Illustrative scenario:|用于体系说明、事前准备、实时现场或事后复盘：)/u;
 const INTERNAL_ID_LEAK_RE = /(?:^|[:_-])(?:snf|eval|tmp|wip)(?:$|[:_-])/i;
-const SOFT_DOMAIN_RE = /(?:沟通|情感|关系|写作|审美|哲学|摄影|设计|生活|修养|communication|relationship|writing|aesthetic|philosophy|photography|design)/i;
-const TECH_DOMAIN_RE = /(?:软件|代码|工程|架构|数据库|运维|部署|发布门禁|\b(?:api|cli|sdk|saas|devops|sre|code review|deployment|release gate|database|kubernetes)\b)/i;
+const SOFT_DOMAIN_RE = /(?:沟通|情感|关系|写作|审美|哲学|摄影|设计|生活|修养|人际|品味|品位|烹饪|美食|音乐|艺术|育儿|随笔|表达|communication|interpersonal|relationship|writing|aesthetic|philosophy|photography|design|essay|cooking|culinary|taste|lifestyle|personal|music|parenting|coaching)/i;
+const TECH_DOMAIN_RE = /(?:软件|代码|工程|架构|数据库|运维|部署|发布门禁|安全审计|网络安全|协议|标准|系统设计|产品设计|研发|接口|容器|\b(?:api|cli|sdk|saas|devops|sre|code review|deployment|release gate|database|kubernetes|security|engineering|software|protocol|infrastructure|architecture|agent|compiler|runtime|container|audit|compliance)\b)/i;
 
 function craftFinding(ruleId, severity, field, reason, message, hint, options = {}) {
   const allowRead = options.allowRead !== false;
@@ -1962,12 +2824,96 @@ function collectCraftTextEntries(input, isDraft, options = {}) {
     } else if (Array.isArray(j.method?.components)) {
       j.method.components.forEach((c, ci) => push(`${base}${sep}method.components[${ci}]`, c?.statement, jid));
     }
+    if (isDraft) {
+      const exItems = [
+        ...(isObj(j.example) ? [{ ex: j.example, p: `${base}.example` }] : []),
+        ...(Array.isArray(j.examples) ? j.examples.filter(isObj).map((ex, ei) => ({ ex, p: `${base}.examples[${ei}]` })) : []),
+      ];
+      for (const { ex, p } of exItems) {
+        push(`${p}.summary`, ex.summary, jid);
+        push(`${p}.context`, ex.context, jid);
+        push(`${p}.input`, ex.input, jid);
+        push(`${p}.application`, ex.application, jid);
+        push(`${p}.result`, ex.result, jid);
+      }
+    }
   });
+
+  // Asset-level prose, shared_declarations, and compiled examples
+  if (isDraft) {
+    push('asset.summary', input.asset?.summary, null);
+    push('scope', input.scope, null);
+    push('highest_question', input.highest_question, null);
+    if (typeof input.boundaries === 'string') push('boundaries', input.boundaries, null);
+    else if (Array.isArray(input.boundaries)) {
+      input.boundaries.forEach((b, bi) => push(`boundaries[${bi}]`, typeof b === 'string' ? b : b?.statement, null));
+    }
+    if (Array.isArray(input.misuse)) {
+      input.misuse.forEach((m, mi) => push(`misuse[${mi}]`, typeof m === 'string' ? m : m?.statement, null));
+    }
+    if (Array.isArray(input.worldview)) {
+      input.worldview.forEach((w, wi) => push(`worldview[${wi}]`, typeof w === 'string' ? w : w?.statement, null));
+    }
+    if (Array.isArray(input.value_order)) {
+      input.value_order.forEach((v, vi) => push(`value_order[${vi}]`, typeof v === 'string' ? v : null, null));
+    }
+    if (Array.isArray(input.shared_declarations)) {
+      input.shared_declarations.forEach((sd, si) => {
+        if (typeof sd === 'string') push(`shared_declarations[${si}]`, sd, null);
+        else if (isObj(sd)) {
+          push(`shared_declarations[${si}].statement`, sd.statement, null);
+          if (typeof sd.value === 'string') push(`shared_declarations[${si}].value`, sd.value, null);
+          else if (Array.isArray(sd.value)) sd.value.forEach((v, vi) => push(`shared_declarations[${si}].value[${vi}]`, typeof v === 'string' ? v : null, null));
+        }
+      });
+    }
+  } else {
+    push('/manifest/summary', input?.manifest?.summary, null);
+    push('/payload/scope/statement', typeof src.scope === 'string' ? src.scope : src.scope?.statement, null);
+    const hqVal = src.declarations?.highest_question?.value ?? (typeof src.declarations?.highest_question === 'string' ? src.declarations.highest_question : null);
+    push('/payload/declarations/highest_question', hqVal, null);
+    const assetBounds = Array.isArray(src.declarations?.boundaries?.value) ? src.declarations.boundaries.value : [];
+    assetBounds.forEach((b, bi) => push(`/payload/declarations/boundaries[${bi}]`, typeof b === 'string' ? b : b?.statement, null));
+    const assetMisuse = Array.isArray(src.declarations?.misuse?.value) ? src.declarations.misuse.value : (Array.isArray(src.misuse) ? src.misuse : []);
+    assetMisuse.forEach((m, mi) => push(`/payload/declarations/misuse[${mi}]`, typeof m === 'string' ? m : m?.statement, null));
+    const sds = Array.isArray(src.shared_declarations) ? src.shared_declarations : [];
+    sds.forEach((sd, si) => {
+      if (!isObj(sd)) return;
+      push(`/payload/shared_declarations[${si}].statement`, sd.statement, null);
+      if (typeof sd.value === 'string') push(`/payload/shared_declarations[${si}].value`, sd.value, null);
+      else if (Array.isArray(sd.value)) sd.value.forEach((v, vi) => push(`/payload/shared_declarations[${si}].value[${vi}]`, typeof v === 'string' ? v : null, null));
+    });
+    const exList = [
+      ...(Array.isArray(src.examples) ? src.examples : []),
+      ...(Array.isArray(options.extraExamples) ? options.extraExamples : []),
+    ];
+    const seenExIds = new Set();
+    exList.forEach((ex, ei) => {
+      if (!isObj(ex)) return;
+      if (ex.id && seenExIds.has(ex.id)) return;
+      if (ex.id) seenExIds.add(ex.id);
+      const jid = Array.isArray(ex.adopted_judgments) ? (ex.adopted_judgments[0]?.judgment_id ?? null) : null;
+      push(`/payload/examples[${ei}].title`, ex.title, jid);
+      push(`/payload/examples[${ei}].context`, ex.context, jid);
+      push(`/payload/examples[${ei}].application`, ex.application, jid);
+      if (Array.isArray(ex.results)) {
+        ex.results.forEach((r, ri) => push(`/payload/examples[${ei}].results[${ri}]`, r?.statement ?? (r?.value?.kind === 'text' ? r.value.value : null), jid));
+      }
+    });
+  }
 
   const rels = Array.isArray(src.relationships) ? src.relationships : [];
   rels.forEach((r, i) => push(`relationships[${i}].statement`, r?.statement, null));
   const reasons = Array.isArray(src.reasons) ? src.reasons : [];
-  reasons.forEach((r, i) => push(`reasons[${i}].statement`, typeof r === 'string' ? r : r?.statement, r?.judgment_ref ?? null));
+  const seenReasonKeys = new Set();
+  reasons.forEach((r, i) => {
+    const txt = typeof r === 'string' ? r : r?.statement;
+    if (isText(txt)) {
+      const k = `${r?.id ?? ''}|${txt.trim()}`;
+      seenReasonKeys.add(k);
+      push(`reasons[${i}].statement`, txt, r?.judgment_ref ?? null);
+    }
+  });
 
   for (const [idx, e] of (Array.isArray(options.extraExceptions) ? options.extraExceptions : []).entries()) {
     if (!isObj(e)) continue;
@@ -1980,7 +2926,14 @@ function collectCraftTextEntries(input, isDraft, options = {}) {
   }
   for (const [idx, r] of (Array.isArray(options.extraReasons) ? options.extraReasons : []).entries()) {
     if (!isObj(r)) continue;
-    push(`reasons[${idx}].statement`, r.statement, r.judgment_ref ?? null);
+    const txt = r.statement;
+    if (isText(txt)) {
+      const k = `${r.id ?? ''}|${txt.trim()}`;
+      if (!seenReasonKeys.has(k)) {
+        seenReasonKeys.add(k);
+        push(`reasons[${idx}].statement`, txt, r.judgment_ref ?? null);
+      }
+    }
   }
   return entries;
 }
@@ -1995,14 +2948,22 @@ function evaluateCraftChecks(input, options = {}) {
   const warnings = [];
   const fOpts = { allowRead };
 
-  // Asset domain profile for register_purity jargon check
+  // Asset domain profile for register_purity jargon check (identical on draft and compiled .kdna)
   const assetMetaText = isDraft
     ? [input.asset?.title, input.asset?.summary, input.scope].filter(Boolean).join(' ')
-    : [input?.manifest?.title, input?.manifest?.summary, input?.payload?.declarations?.scope?.statement].filter(Boolean).join(' ');
+    : [
+        input?.manifest?.title,
+        input?.manifest?.summary,
+        typeof input?.payload?.scope === 'string' ? input.payload.scope : input?.payload?.scope?.statement,
+        input?.payload?.declarations?.scope?.statement,
+      ].filter(Boolean).join(' ');
   const isSoftNonTechDomain = SOFT_DOMAIN_RE.test(assetMetaText) && !TECH_DOMAIN_RE.test(assetMetaText);
 
   const normalizedFocuses = [];
   let yonghuCount = 0;
+  let yanjinCount = 0;
+  let heshiCount = 0;
+  let enUserCount = 0;
 
   judgments.forEach((j, i) => {
     if (!isObj(j)) return;
@@ -2145,15 +3106,12 @@ function evaluateCraftChecks(input, options = {}) {
         raw: focus,
       });
     }
-
-    if (isSoftNonTechDomain && stmt) {
-      yonghuCount += (stmt.match(/用户/g) || []).length;
-    }
   });
 
-  // Rule 5 & Rule 7 (text scan across all fields + standalone container exception/relationship nodes)
+  // Rule 5 & Rule 7 (text scan across all fields + shared_declarations + examples + asset-level text)
   const textEntries = collectCraftTextEntries(input, isDraft, options);
   const seenRepeatKey = new Set();
+  const seenJargonFields = new Set();
   for (const entry of textEntries) {
     const rep = detectQuestionTypoOrRepeat(entry.text);
     if (rep) {
@@ -2176,8 +3134,12 @@ function evaluateCraftChecks(input, options = {}) {
         { allowRead, judgmentId: entry.judgmentId },
       ));
     }
-    if (isSoftNonTechDomain && entry.field !== 'focus' && !entry.field.includes('statement')) {
+    if (isSoftNonTechDomain && !seenJargonFields.has(entry.field)) {
+      seenJargonFields.add(entry.field);
       yonghuCount += (entry.text.match(/用户/g) || []).length;
+      yanjinCount += (entry.text.match(/严禁/g) || []).length;
+      heshiCount += (entry.text.match(/核实/g) || []).length;
+      enUserCount += (entry.text.match(/\busers?\b/gi) || []).length;
     }
   }
   if (isSoftNonTechDomain && yonghuCount >= 2) {
@@ -2185,6 +3147,30 @@ function evaluateCraftChecks(input, options = {}) {
       'register_purity', 'warning', isDraft ? 'judgments' : '/payload/judgments', 'domain_register_jargon_yonghu',
       `Detected engineering/support term "用户" ${yonghuCount} times in a non-engineering/interpersonal/aesthetic work.`,
       'Prefer domain-natural wording (such as 对方 / 读者 / 听众 / 来访者) where appropriate.',
+      fOpts,
+    ));
+  }
+  if (isSoftNonTechDomain && yanjinCount >= 1) {
+    warnings.push(craftFinding(
+      'register_purity', 'warning', isDraft ? 'judgments' : '/payload/judgments', 'domain_register_jargon_yanjin',
+      `Detected legalistic/bureaucratic term "严禁" ${yanjinCount} time(s) in a non-engineering/interpersonal/aesthetic work.`,
+      'Prefer natural human-register boundaries (such as 避免 / 不宜 / 不应 / 切忌) instead of bureaucratic policy phrasing.',
+      fOpts,
+    ));
+  }
+  if (isSoftNonTechDomain && heshiCount >= 1) {
+    warnings.push(craftFinding(
+      'register_purity', 'warning', isDraft ? 'judgments' : '/payload/judgments', 'domain_register_jargon_heshi',
+      `Detected support/audit term "核实" ${heshiCount} time(s) in a non-engineering/interpersonal/aesthetic work.`,
+      'Prefer domain-natural wording (such as 确认 / 问清 / 对照 / 了解清楚) where appropriate.',
+      fOpts,
+    ));
+  }
+  if (isSoftNonTechDomain && enUserCount >= 1) {
+    warnings.push(craftFinding(
+      'register_purity', 'warning', isDraft ? 'judgments' : '/payload/judgments', 'domain_register_jargon_user',
+      `Detected product/engineering term "user(s)" ${enUserCount} time(s) in a non-engineering/interpersonal/aesthetic work.`,
+      'Prefer domain-natural wording (such as reader / listener / conversation partner / audience) where appropriate.',
       fOpts,
     ));
   }
@@ -2240,6 +3226,8 @@ module.exports = {
   systemWarnings,
   affectedByChange,
   analyzeClosureCascades,
+  measureCatalogBudgetMetrics,
+  evaluateTierBAdvisories,
   verifyVerbatimQuotes,
   checkDerivationLicense,
   scanStalenessSpans,

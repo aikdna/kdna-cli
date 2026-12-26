@@ -330,7 +330,7 @@ test('1-sentence Reality > File header appears cleanly on kdna read --format hum
       }],
     }));
 
-    const expectedSentence = 'Reality > File: verified live facts (current codebase, tests, logs, security advisories) take precedence over stale factual premises in this file; note any stale premise explicitly while keeping human priorities, boundaries, and conflict brakes intact.';
+    const expectedSentence = 'Reality > File: verified live facts (primary sources, current state, and direct observations) take precedence over stale factual premises in this file; note any stale premise explicitly while keeping human priorities, boundaries, and conflict brakes intact.';
     assert.equal(REALITY_PRECEDENCE_HEADER, expectedSentence);
 
     // 1. catalog, exact_selection, overview, multi-catalog, multi-overview (--format human) all include exact 1-sentence header

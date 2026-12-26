@@ -187,19 +187,19 @@ function inspectProtectionProbe(bytes) {
   try {
     raw = entryBytes(zip, 'kdna.json');
   } catch {
-    return { protected: true, reason: 'unreadable_manifest' };
+    return { protected: true, reason: 'unreadable_manifest', invalid_reason: 'unreadable_manifest' };
   }
   if (!raw) {
-    return { protected: true, reason: 'unreadable_manifest' };
+    return { protected: true, reason: 'unreadable_manifest', invalid_reason: 'unreadable_manifest' };
   }
   let manifest;
   try {
     manifest = JSON.parse(raw.toString('utf8'));
   } catch {
-    return { protected: true, reason: 'corrupt_manifest' };
+    return { protected: true, reason: 'corrupt_manifest', invalid_reason: 'corrupt_manifest' };
   }
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
-    return { protected: true, reason: 'corrupt_manifest' };
+    return { protected: true, reason: 'corrupt_manifest', invalid_reason: 'corrupt_manifest' };
   }
   if (
     manifest.protection
@@ -218,7 +218,7 @@ function inspectProtectionProbe(bytes) {
         return { protected: true, reason: 'encrypted_envelope' };
       }
     } catch {
-      return { protected: true, reason: 'unreadable_payload' };
+      return { protected: true, reason: 'unreadable_payload', invalid_reason: 'unreadable_payload' };
     }
   }
   return { protected: false, reason: 'plain' };
@@ -472,7 +472,9 @@ async function protectAsset(plainBytes, passwordBytes, { expectedA, now } = {}) 
     if (plainBytes.length > MAX_CONTAINER_BYTES) return failure('KDNA_CONTAINER_TOO_LARGE', { limit_bytes: MAX_CONTAINER_BYTES, actual_bytes: plainBytes.length });
     const probe = inspectProtectionProbe(plainBytes);
     if (probe.invalid_reason) return failure('KDNA_CONTAINER_INVALID', { reason: probe.invalid_reason });
-    if (probe.reason === 'duplicate_manifest') return failure('KDNA_CONTAINER_INVALID', { reason: 'duplicate_manifest' });
+    if (probe.reason === 'duplicate_manifest' || probe.reason === 'unreadable_manifest' || probe.reason === 'corrupt_manifest' || probe.reason === 'unreadable_payload') {
+      return failure('KDNA_CONTAINER_INVALID', { reason: probe.reason });
+    }
     if (probe.protected) return failure('KDNA_ALREADY_PROTECTED');
     const source = getSource();
     const A = expectedA || digestOf(plainBytes);
@@ -500,7 +502,9 @@ async function unprotectAsset(protectedBytes, passwordBytes, { expectedA, now, s
     if (protectedBytes.length > MAX_CONTAINER_BYTES) return failure('KDNA_CONTAINER_TOO_LARGE', { limit_bytes: MAX_CONTAINER_BYTES, actual_bytes: protectedBytes.length });
     const probe = inspectProtectionProbe(protectedBytes);
     if (probe.invalid_reason) return failure('KDNA_CONTAINER_INVALID', { reason: probe.invalid_reason });
-    if (probe.reason === 'duplicate_manifest') return failure('KDNA_CONTAINER_INVALID', { reason: 'duplicate_manifest' });
+    if (probe.reason === 'duplicate_manifest' || probe.reason === 'unreadable_manifest' || probe.reason === 'corrupt_manifest' || probe.reason === 'unreadable_payload') {
+      return failure('KDNA_CONTAINER_INVALID', { reason: probe.reason });
+    }
     if (!probe.protected) return failure('KDNA_NOT_PROTECTED');
     const source = getSource(), creation = getCreation();
     const A = expectedA || digestOf(protectedBytes);
@@ -994,7 +998,9 @@ async function openProtectedSource(protectedBytes, passwordBytes, { expectedA, n
     if (protectedBytes.length > MAX_CONTAINER_BYTES) return failure('KDNA_CONTAINER_TOO_LARGE', { limit_bytes: MAX_CONTAINER_BYTES, actual_bytes: protectedBytes.length });
     const probe = inspectProtectionProbe(protectedBytes);
     if (probe.invalid_reason) return failure('KDNA_CONTAINER_INVALID', { reason: probe.invalid_reason });
-    if (probe.reason === 'duplicate_manifest') return failure('KDNA_CONTAINER_INVALID', { reason: 'duplicate_manifest' });
+    if (probe.reason === 'duplicate_manifest' || probe.reason === 'unreadable_manifest' || probe.reason === 'corrupt_manifest' || probe.reason === 'unreadable_payload') {
+      return failure('KDNA_CONTAINER_INVALID', { reason: probe.reason });
+    }
     if (!probe.protected) return failure('KDNA_NOT_PROTECTED');
     const source = getSource();
     const A = expectedA || digestOf(protectedBytes);

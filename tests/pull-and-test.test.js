@@ -87,7 +87,7 @@ function makeRichDraft({
     judgments: [
       {
         id: 'j:primary',
-        focus: 'Gate automated deployment on deterministic closure checks',
+        focus: 'When should automated deployment be gated on deterministic closure checks?',
         statement: 'Require deterministic verification before promoting release artifacts.',
         applies_when: 'Evaluating a release candidate in CI.',
         reasons: ['Prevents unverified mutations from reaching production traffic.'],
@@ -106,7 +106,7 @@ function makeRichDraft({
       },
       {
         id: 'j:qualify-brake',
-        focus: 'Enforce canary traffic ceiling before full promotion',
+        focus: 'How should canary traffic ceilings be enforced before full promotion?',
         statement: 'Cap initial rollout at 5% traffic until error budget holds.',
         applies_when: 'Promoting a validated artifact to production.',
         reasons: ['Limits blast radius of unseen runtime regressions.'],
@@ -118,7 +118,7 @@ function makeRichDraft({
       },
       {
         id: 'j:support-evidence',
-        focus: 'Collect deterministic post-build digest evidence',
+        focus: 'What deterministic post-build digest evidence must be collected?',
         statement: 'Record immutable SHA-256 and IR digest receipts per release.',
         applies_when: 'Building a release artifact.',
         reasons: ['Enables reproducible verification across offline hosts.'],
@@ -130,7 +130,7 @@ function makeRichDraft({
       },
       {
         id: 'j:conflict-brake',
-        focus: 'Halt automated promotion during active SEV-1 incident',
+        focus: 'When must automated promotion halt during an active SEV-1 incident?',
         statement: 'Block all non-hotfix promotions while an active SEV-1 incident is open.',
         applies_when: 'An active SEV-1 incident banner is present.',
         reasons: ['Concurrent changes obscure root-cause isolation during outages.'],
