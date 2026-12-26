@@ -777,7 +777,7 @@ const COMMAND_HELP = {
     '  [--staleness [--as-of <YYYY-MM-DD>] [--stale-after-days <N>]] [--format-only] [--require-craft-clean]',
     '  [--fail-on error|system|advisory] [--allow-read] [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
-    '  Three-tier read-only check: FORMAT_VALID (container/digests/schema), CRAFT_CHECKED (8 deterministic',
+    '  Three-tier read-only check: FORMAT_VALID (container/digests/schema), CRAFT_CHECKED (9 deterministic',
     '  prose/semantic rules, exit 1 on blocking errors unless --format-only), and HUMAN_APPROVED (always',
     '  not_evaluated — requires named human review outside Runtime). Also runs Tier B 5-class system-integrity',
     '  graph warnings, calibrated closure cascade & 2-3 ID blast-radius analysis with top_amplifying_edges/fix_hint,',
@@ -884,7 +884,7 @@ const COMMAND_HELP = {
     '  container, preserving manifest, payload and attachment members; never replaces an existing file.',
   ],
   diff: [
-    'kdna diff <left.kdna> <right.kdna> [--structural-parity] [--format json|human] [--verbose] [--no-wrap]',
+    'kdna diff <left.kdna> <right.kdna> [--structural-parity] [--compact] [--format json|human] [--verbose] [--no-wrap]',
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  [--left-password-env <var> | --left-password-keychain <spec> | --left-password-cmd <cmd> | --left-password-prompt | --left-password-fd <fd> | --left-password-file <path>]',
     '  [--right-password-env <var> | --right-password-keychain <spec> | --right-password-cmd <cmd> | --right-password-prompt | --right-password-fd <fd> | --right-password-file <path>]',
@@ -892,8 +892,11 @@ const COMMAND_HELP = {
     '  Compares two assets: identity, digests, judgments added/removed/changed, conditions,',
     '  relations and downstream affected judgments. --structural-parity ignores natural-language prose',
     '  and checks 100% structural isomorphism (asset_uid, version, judgment_ids, sections, relationships,',
-    '  boundaries, example counts), exiting 0 on match and 1 on any mismatch. --format human suppresses',
-    '  internal IR edge and ID wiring noise by default; pass --verbose (or --format json) for complete details.',
+    '  boundaries, example counts), exiting 0 on match and 1 on any mismatch. --compact (JSON only;',
+    '  conflicts with --format human, --verbose, --git-external-diff, and --structural-parity) omits',
+    '  internal_references and internal judgment ID/wiring fields while preserving all semantic changes',
+    '  plus omitted_internal_counts. --format human suppresses internal IR edge and ID wiring noise by',
+    '  default; pass --verbose (or --format json) for complete details.',
     '  --git-external-diff adapts Git’s 7-argument diff.<driver>.command protocol directly.',
     '  Shared --password-* serves every protected side; use --left-password-* / --right-password-* for rotated passphrases.',
     '  Use --slot-index <0-15> with a shared password, or --left-slot-index and --right-slot-index with side-specific passwords.',
@@ -1375,7 +1378,7 @@ function parse(argv, stdoutIsTTY = false) {
     ]
     : command === 'protect' ? ['--output', '--format', '--no-wrap', '--json', ...sharedPw]
     : command === 'unprotect' ? ['--output', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
-    : command === 'diff' ? ['--git-external-diff', '--structural-parity', '--format', '--verbose', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
+    : command === 'diff' ? ['--git-external-diff', '--structural-parity', '--compact', '--format', '--verbose', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
     : command === 'review' ? ['--allow-read', '--format', '--output', '--json', '--slot-index', ...sharedPw]
     : command === 'source-open' ? ['--expected-a', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'source-pack' ? ['--expected-a', '--edits', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
@@ -1758,8 +1761,19 @@ function parse(argv, stdoutIsTTY = false) {
       return badArg('--patch', options['--patch'], options['--patch'] ? 'invalid_patch_extension' : 'missing_required_flag', '`kdna draft-patch` requires `--patch <patch.json>` ending in ".json".');
     }
   }
-  if (command === 'diff' && options['--structural-parity'] === true && options['--git-external-diff'] === true) {
-    return conflict(['--structural-parity', '--git-external-diff'], 'cannot_combine_structural_parity_and_git_external_diff', 'Pass either `--structural-parity` or `--git-external-diff`, not both.');
+  if (command === 'diff') {
+    if (options['--structural-parity'] === true && options['--git-external-diff'] === true) {
+      return conflict(['--structural-parity', '--git-external-diff'], 'cannot_combine_structural_parity_and_git_external_diff', 'Pass either `--structural-parity` or `--git-external-diff`, not both.');
+    }
+    if (options['--compact'] === true && options['--verbose'] === true) {
+      return conflict(['--compact', '--verbose'], 'compact_conflicts_with_verbose', 'Use `--compact` for lean semantic JSON output, OR `--verbose` for full verbose output; do not combine both.');
+    }
+    if (options['--compact'] === true && options['--git-external-diff'] === true) {
+      return conflict(['--compact', '--git-external-diff'], 'compact_conflicts_with_git_external_diff', '`--compact` only applies to JSON `kdna diff`, not `--git-external-diff`.');
+    }
+    if (options['--compact'] === true && options['--structural-parity'] === true) {
+      return conflict(['--compact', '--structural-parity'], 'compact_conflicts_with_structural_parity', 'Pass either `--compact` or `--structural-parity`, not both.');
+    }
   }
   if (command === 'lint') {
     if (options['--closure'] && options['--no-closure']) {
@@ -3871,8 +3885,8 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return admitSectionBytesNode(bytes, wholeRequest, createNativeSectionByteReadAuthority(() => { assertActive(); return true; }));
   }
   const viewOf = admission => admission.protectedAdmission ? admission.protectedAdmission.view : inspectWholeSectionSnapshot(admission.snapshot);
-  const ttyHumanAllowed = command !== 'read'
-    || (options['--compact'] !== true && options['--session'] !== true && options['--view'] !== 'raw');
+  const ttyHumanAllowed = options['--compact'] !== true
+    && (command !== 'read' || (options['--session'] !== true && options['--view'] !== 'raw'));
   const humanOutput = resolveHumanDefault(options, stdoutIsTTY, { allowTtyDefault: ttyHumanAllowed });
   const emitResult = async (result, render) => humanOutput ? write(render(result, { noWrap }) + '\n') : emit(result);
   if (command === 'hub-manifest') {
@@ -4559,7 +4573,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return 0;
   }
   if (command === 'diff') {
-    const { diffViews, renderDiffHuman, diffStructuralParity, renderStructuralParityHuman } = getDiff();
+    const { diffViews, compactDiffResult, renderDiffHuman, diffStructuralParity, renderStructuralParityHuman } = getDiff();
     if (Array.isArray(options._gitExtDiffArgs)) {
       const [gitPath, oldFile, oldHex, _oldMode, newFile, newHex] = options._gitExtDiffArgs;
       const isNullSide = (f, hex) => f === '/dev/null' || /^0+$/.test(String(hex || '')) || (f.toLowerCase() === 'nul');
@@ -4609,8 +4623,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       return parityRes.parity ? 0 : 1;
     }
     const result = diffViews(leftView, rightView);
+    const output = options['--compact'] === true ? compactDiffResult(result) : result;
     const verbose = options['--verbose'] === true;
-    await emitResult(result, r => renderDiffHuman(r, { verbose, noWrap }));
+    await emitResult(output, r => renderDiffHuman(r, { verbose, noWrap }));
     return 0;
   }
   if (command === 'review') {

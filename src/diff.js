@@ -408,6 +408,50 @@ function deduplicateHumanJudgmentFields(fields) {
 }
 
 /**
+ * Compact semantic JSON projection of a kdna.diff/1 object (opt-in `--compact`).
+ * Omits `internal_references` and filters `judgments.changed[].fields` using the same semantic
+ * filter as non-verbose human rendering (with safety fallback so all-internal judgment changes
+ * are never silently emptied), while preserving 100% of semantic diff fields and attaching
+ * `compact: true` plus `omitted_internal_counts`.
+ */
+function compactDiffResult(diff) {
+  if (!isObject(diff) || diff.format !== FORMAT) return diff;
+  const internalRefs = diff.internal_references;
+  const omittedInternalReferences = internalRefs
+    ? ((internalRefs.added?.length ?? 0) + (internalRefs.removed?.length ?? 0) + (internalRefs.changed?.length ?? 0))
+    : 0;
+  let omittedInternalJudgmentFields = 0;
+  const rawJudgments = diff.judgments;
+  const compactJudgments = rawJudgments
+    ? {
+        ...rawJudgments,
+        changed: (rawJudgments.changed ?? []).map(entry => {
+          const rawFields = Array.isArray(entry.fields) ? entry.fields : [];
+          const deduped = deduplicateHumanJudgmentFields(rawFields);
+          let visibleFields = deduped.filter(f => !isInternalJudgmentField(f.path));
+          if (visibleFields.length === 0 && deduped.length > 0) {
+            visibleFields = deduped;
+          }
+          omittedInternalJudgmentFields += (rawFields.length - visibleFields.length);
+          return { ...entry, fields: visibleFields };
+        }),
+      }
+    : rawJudgments;
+  const out = {};
+  for (const [k, v] of Object.entries(diff)) {
+    if (k === 'internal_references') continue;
+    out[k] = k === 'judgments' ? compactJudgments : v;
+    if (k === 'format') out.compact = true;
+  }
+  if (!Object.hasOwn(out, 'compact')) out.compact = true;
+  out.omitted_internal_counts = {
+    internal_references: omittedInternalReferences,
+    internal_judgment_fields: omittedInternalJudgmentFields,
+  };
+  return out;
+}
+
+/**
  * Plain-text rendering of a kdna.diff/1 object; never throws on unknown shapes.
  * By default (`verbose: false`), collapses internal IR reference edge noise and mechanical ID/wiring
  * field churn so authors immediately see substantive judgment changes and downstream impact.
@@ -848,6 +892,7 @@ function renderStructuralParityHuman(result, options = {}) {
 
 module.exports = {
   diffViews,
+  compactDiffResult,
   renderDiffHuman,
   diffStructuralParity,
   renderStructuralParityHuman,
