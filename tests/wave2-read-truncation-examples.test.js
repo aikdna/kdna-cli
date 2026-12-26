@@ -48,10 +48,10 @@ function makeFixtureDraft() {
         boundaries: ['Never accept unverified bytes from an untrusted mirror.'],
         example: {
           summary: 'Primary digest catch example',
-          context: 'A release candidate arrived from a CDN mirror with trailing truncation.',
-          input: 'Candidate tarball whose observed SHA-256 diverged from the build receipt',
-          application: 'Blocked promotion immediately and re-fetched from the canonical build origin',
-          result: 'PRIMARY_EXAMPLE_SENTINEL: zero corrupt builds reached staging or production',
+          context: 'A release candidate arrived from an edge CDN mirror with silent trailing truncation after a partial cache fill during peak traffic across multiple regions.',
+          input: 'Candidate tarball whose observed SHA-256 and canonical IR digest diverged from the immutable release build receipt produced in isolated CI',
+          application: 'Blocked promotion immediately, quarantined the mirror artifact, logged the digest mismatch, and re-fetched directly from the canonical build origin',
+          result: 'PRIMARY_EXAMPLE_SENTINEL: zero corrupt builds reached staging or production while deterministic digest enforcement remained intact',
         },
         method: {
           term: 'observation',
@@ -115,24 +115,24 @@ test('C1 explicit truncation metadata across all kdna read modes and Precision #
   try {
     const { assetPath } = buildFixtureAsset(dir);
 
-    // 1. catalog (body + compact): nothing omitted -> truncated:false, omitted_fields:[], NO full_read_hint
+    // 1. catalog (body + compact): folded view omitting full judgment bodies -> truncated:true, omitted_fields includes judgments, full_read_hint present
     for (const extra of [[], ['--compact']]) {
       const r = runCli(['read', assetPath, '--mode', 'catalog', ...extra, '--allow-read']);
       assert.equal(r.status, 0, r.stderr);
       const j = JSON.parse(r.stdout);
-      assert.equal(j.truncated, false);
-      assert.deepEqual(j.omitted_fields, []);
-      assert.equal(Object.hasOwn(j, 'full_read_hint'), false);
+      assert.equal(j.truncated, true);
+      assert.ok(j.omitted_fields.includes('judgments'), JSON.stringify(j.omitted_fields));
+      assert.equal(typeof j.full_read_hint, 'string');
       assert.equal(j.precedence_notice, EXPECTED_PREAMBLE);
     }
 
-    // 2. overview: untruncated -> truncated:false, omitted_fields:[], NO full_read_hint
+    // 2. overview: folded header view omitting full judgment bodies -> truncated:true, omitted_fields includes judgments, full_read_hint present
     const ov = runCli(['read', assetPath, '--mode', 'overview', '--allow-read']);
     assert.equal(ov.status, 0, ov.stderr);
     const ovJson = JSON.parse(ov.stdout);
-    assert.equal(ovJson.truncated, false);
-    assert.deepEqual(ovJson.omitted_fields, []);
-    assert.equal(Object.hasOwn(ovJson, 'full_read_hint'), false);
+    assert.equal(ovJson.truncated, true);
+    assert.ok(ovJson.omitted_fields.includes('judgments'), JSON.stringify(ovJson.omitted_fields));
+    assert.equal(typeof ovJson.full_read_hint, 'string');
     assert.equal(ovJson.precedence_notice, EXPECTED_PREAMBLE);
 
     // 3. exact_selection on standalone judgment (no examples, no peers) -> truncated:false, NO full_read_hint
@@ -326,7 +326,9 @@ test('C3 zero 275 B degrade accounting drift & single-asset --session minimal re
     const rows = sess.stdout.trim().split('\n').map(l => JSON.parse(l));
     assert.equal(rows.length, 2);
     assert.equal(rows[0].status, 'catalog_only');
-    assert.equal(rows[0].truncated, false);
+    assert.equal(rows[0].truncated, true);
+    assert.ok(rows[0].omitted_fields.includes('judgments'));
+    assert.equal(typeof rows[0].full_read_hint, 'string');
     assert.equal(rows[1].status, 'ready');
     assert.equal(rows[1].examples?.length, 1);
     assert.match(JSON.stringify(rows[1].examples), /PRIMARY_EXAMPLE_SENTINEL/);

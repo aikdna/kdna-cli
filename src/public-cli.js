@@ -381,14 +381,20 @@ function buildFullReadHint({ mode, omittedFields, obj }) {
     const needed = obj.truncation_diagnostic.untruncated_bytes;
     parts.push(`Increase --budget${needed ? ` (untruncated requires ${needed} bytes)` : ''} or omit --budget-strategy degrade for complete output.`);
   }
-  if (hasExamples && mode === 'exact_selection') {
-    parts.push('Pass --include-examples with --mode exact_selection (or --expand-target example:<id>) to inline linked examples.');
-  }
-  if (hasFolded) {
-    parts.push('Omit --max-inline-brake-hops or use --expand-target judgment:<id> to inspect folded closure peers.');
-  }
-  if (mode === 'whole_asset' && !hasDegrade) {
-    parts.push('Use --mode exact_selection --judgment-id <id>, --expand-target <kind>:<id>, or --view raw to inspect deferred entries.');
+  if (mode === 'catalog' && !hasDegrade) {
+    parts.push('Use --mode exact_selection --judgment-id <id> (add --include-examples for examples) or --mode whole_asset for full judgment bodies.');
+  } else if (mode === 'overview' && !hasDegrade) {
+    parts.push('Use --mode exact_selection --judgment-id <id> or --mode whole_asset to read full judgment statements.');
+  } else {
+    if (hasExamples && mode === 'exact_selection') {
+      parts.push('Pass --include-examples with --mode exact_selection (or --expand-target example:<id>) to inline linked examples.');
+    }
+    if (hasFolded) {
+      parts.push('Omit --max-inline-brake-hops or use --expand-target judgment:<id> to inspect folded closure peers.');
+    }
+    if (mode === 'whole_asset' && !hasDegrade) {
+      parts.push('Use --mode exact_selection --judgment-id <id>, --expand-target <kind>:<id>, or --view raw to inspect deferred entries.');
+    }
   }
   if (parts.length === 0) {
     parts.push(`Use --expand-target <kind>:<id> or --view raw to inspect omitted fields (${omittedFields.join(', ')}).`);
@@ -399,99 +405,120 @@ function buildFullReadHint({ mode, omittedFields, obj }) {
 function attachTruncationMetadata(obj, { mode, rawResult = null, viewObj = null, isOverview = false } = {}) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
   const effectiveMode = isOverview ? 'overview' : (mode ?? rawResult?.envelope?.mode ?? (Array.isArray(obj.catalog) && !obj.judgments ? 'catalog' : (obj.expanded_target ? 'expand' : 'exact_selection')));
+  const hasUpstreamC1 = typeof obj.truncated === 'boolean' && Array.isArray(obj.omitted_fields);
   const omittedSet = new Set(Array.isArray(obj.omitted_fields) ? obj.omitted_fields.filter(s => typeof s === 'string' && s) : []);
-
-  // Collect RFC-0005 degrade omissions
-  if (Array.isArray(obj.truncation_diagnostic?.omitted)) {
-    for (const tierEntry of obj.truncation_diagnostic.omitted) {
-      for (const f of (Array.isArray(tierEntry?.fields) ? tierEntry.fields : [])) {
-        if (typeof f === 'string' && f) omittedSet.add(f);
-      }
-    }
-  }
-  // Collect folded transitive peers
-  if (Array.isArray(obj.folded_transitive_judgments) && obj.folded_transitive_judgments.length > 0) {
-    omittedSet.add('folded_transitive_judgments');
-  }
 
   const rawOmissions = Array.isArray(rawResult?.envelope?.content?.omissions) ? rawResult.envelope.content.omissions : [];
 
-  if (effectiveMode === 'catalog') {
-    if (obj.deferred_summary?.truncated === true) omittedSet.add('deferred_summary.items');
-  } else if (effectiveMode === 'overview') {
-    // Overview contract intentionally returns headers; only degraded/upstream omissions count.
+  if (!hasUpstreamC1) {
+    // Collect RFC-0005 degrade omissions (Wave 2 kdna-read already records these in omitted_fields before metering)
+    if (Array.isArray(obj.truncation_diagnostic?.omitted)) {
+      for (const tierEntry of obj.truncation_diagnostic.omitted) {
+        for (const f of (Array.isArray(tierEntry?.fields) ? tierEntry.fields : [])) {
+          if (typeof f === 'string' && f) omittedSet.add(f);
+        }
+      }
+    }
+    // Collect folded transitive peers
+    if (Array.isArray(obj.folded_transitive_judgments) && obj.folded_transitive_judgments.length > 0) {
+      omittedSet.add('folded_transitive_judgments');
+    }
+    if (effectiveMode === 'catalog') {
+      const catRows = Array.isArray(obj.catalog) ? obj.catalog : (Array.isArray(obj.content?.catalog) ? obj.content.catalog : []);
+      if (catRows.length > 0) omittedSet.add('judgments');
+      const exCount = obj.deferred_counts?.examples ?? obj.content?.catalog_overview?.deferred_counts?.examples ?? obj.deferred_summary?.counts_by_kind?.example ?? 0;
+      const revCount = obj.deferred_counts?.revisions ?? obj.content?.catalog_overview?.deferred_counts?.revisions ?? obj.deferred_summary?.counts_by_kind?.revision ?? 0;
+      if (exCount > 0) omittedSet.add('examples');
+      if (revCount > 0) omittedSet.add('revisions');
+      if (obj.deferred_summary?.truncated === true) omittedSet.add('deferred_summary.items');
+    } else if (effectiveMode === 'overview') {
+      const catRows = Array.isArray(obj.catalog) ? obj.catalog : [];
+      if (catRows.length > 0) omittedSet.add('judgments');
+      const exCount = obj.counts?.examples ?? obj.deferred_counts?.examples ?? 0;
+      if (exCount > 0) omittedSet.add('examples');
+    } else if (effectiveMode === 'exact_selection') {
+      const selectedIds = Array.isArray(obj.judgments)
+        ? obj.judgments.map(j => j?.id).filter(Boolean)
+        : (Array.isArray(obj.content?.selected?.judgment_ids)
+          ? obj.content.selected.judgment_ids
+          : (obj.content?.selected?.judgment_id ? [obj.content.selected.judgment_id] : []));
+      const linkedExamples = collectSelectedExamplesFromView(viewObj, selectedIds);
+      const inlineExampleIds = new Set(
+        Array.isArray(obj.examples)
+          ? obj.examples.map(e => e?.id).filter(Boolean)
+          : (Array.isArray(obj.content?.closure)
+            ? obj.content.closure.filter(n => n?.role === 'example').map(n => n?.value?.id ?? n?.target?.id).filter(Boolean)
+            : []),
+      );
+      if (linkedExamples.some(ex => !inlineExampleIds.has(ex.id))) {
+        omittedSet.add('examples');
+      }
+      if (Array.isArray(obj.declarations?.shared_declarations) && obj.declarations.shared_declarations.some(sd => sd?.deferred === true)) {
+        omittedSet.add('worldview');
+      }
+      if (Array.isArray(obj.materials) && obj.materials.some(m => m?.deferred === true)) {
+        omittedSet.add('materials');
+      }
+      if (Array.isArray(obj.sources) && obj.sources.some(s => s?.deferred === true)) {
+        omittedSet.add('sources');
+      }
+      if (obj.deferred_summary?.revisions_omitted > 0) {
+        omittedSet.add('revisions');
+      }
+      if (Array.isArray(obj.related_judgments) && obj.related_judgments.some(rj => rj?.deferred === true)) {
+        omittedSet.add('support_peers');
+      }
+    } else if (effectiveMode === 'whole_asset') {
+      const closureNodes = Array.isArray(obj.content?.closure) ? obj.content.closure : [];
+      const declNodes = Array.isArray(obj.content?.declarations) ? obj.content.declarations : [];
+      const assetIdx = Array.isArray(rawResult?.envelope?.content?.asset_index) ? rawResult.envelope.content.asset_index : [];
+      if (
+        closureNodes.some(n => n?.body_delivery === 'deferred' || n?.state === 'reduced')
+        || declNodes.some(n => n?.body_delivery === 'deferred' || n?.state === 'reduced')
+        || assetIdx.some(e => e?.target?.kind === 'judgment' && e?.body_delivery === 'deferred')
+      ) {
+        omittedSet.add('judgments');
+      }
+      if (assetIdx.some(e => e?.target?.kind === 'example' && e?.body_delivery === 'deferred') || (obj.deferred_summary?.counts_by_kind?.example > 0)) {
+        omittedSet.add('examples');
+      }
+      if (assetIdx.some(e => e?.target?.kind === 'revision' && e?.body_delivery === 'deferred') || (obj.deferred_summary?.counts_by_kind?.revision > 0)) {
+        omittedSet.add('revisions');
+      }
+      for (const om of rawOmissions) {
+        if (om?.state === 'explicitly_omitted' && typeof om.field === 'string' && om.field) omittedSet.add(om.field);
+      }
+    } else if (effectiveMode === 'expand') {
+      if (Array.isArray(obj.missing) && obj.missing.length > 0) omittedSet.add('missing_target');
+      for (const om of rawOmissions) {
+        if (om?.state === 'explicitly_omitted' && typeof om.field === 'string' && om.field) omittedSet.add(om.field);
+      }
+    }
   } else if (effectiveMode === 'exact_selection') {
-    const selectedIds = Array.isArray(obj.judgments)
-      ? obj.judgments.map(j => j?.id).filter(Boolean)
-      : (Array.isArray(obj.content?.selected?.judgment_ids)
-        ? obj.content.selected.judgment_ids
-        : (obj.content?.selected?.judgment_id ? [obj.content.selected.judgment_id] : []));
-    const linkedExamples = collectSelectedExamplesFromView(viewObj, selectedIds);
-    const inlineExampleIds = new Set(
-      Array.isArray(obj.examples)
-        ? obj.examples.map(e => e?.id).filter(Boolean)
-        : (Array.isArray(obj.content?.closure)
-          ? obj.content.closure.filter(n => n?.role === 'example').map(n => n?.value?.id ?? n?.target?.id).filter(Boolean)
-          : []),
-    );
-    if (linkedExamples.some(ex => !inlineExampleIds.has(ex.id))) {
-      omittedSet.add('examples');
-    }
-    if (Array.isArray(obj.declarations?.shared_declarations) && obj.declarations.shared_declarations.some(sd => sd?.deferred === true)) {
-      omittedSet.add('shared_declarations.worldview');
-    }
-    if (Array.isArray(obj.materials) && obj.materials.some(m => m?.deferred === true)) {
-      omittedSet.add('materials');
-    }
-    if (Array.isArray(obj.sources) && obj.sources.some(s => s?.deferred === true)) {
-      omittedSet.add('sources');
-    }
-    if (obj.deferred_summary?.revisions_omitted > 0) {
-      omittedSet.add('revisions');
-    }
-    const hasReducedPeer = (Array.isArray(obj.related_judgments) && obj.related_judgments.some(rj => rj?.state === 'reduced'))
-      || (Array.isArray(obj.content?.closure) && obj.content.closure.some(n => n?.role === 'judgment' && (n?.state === 'reduced' || n?.body_delivery === 'deferred')));
-    if (hasReducedPeer) {
-      omittedSet.add('related_judgments.reduced_fields');
-    }
-  } else if (effectiveMode === 'whole_asset') {
-    const closureNodes = Array.isArray(obj.content?.closure) ? obj.content.closure : [];
-    const declNodes = Array.isArray(obj.content?.declarations) ? obj.content.declarations : [];
-    const assetIdx = Array.isArray(rawResult?.envelope?.content?.asset_index) ? rawResult.envelope.content.asset_index : [];
-    if (
-      closureNodes.some(n => n?.body_delivery === 'deferred' || n?.state === 'reduced')
-      || declNodes.some(n => n?.body_delivery === 'deferred' || n?.state === 'reduced')
-      || assetIdx.some(e => e?.target?.kind === 'judgment' && e?.body_delivery === 'deferred')
-    ) {
-      omittedSet.add('judgment_bodies');
-    }
-    if (assetIdx.some(e => e?.target?.kind === 'example' && e?.body_delivery === 'deferred') || (obj.deferred_summary?.counts_by_kind?.example > 0)) {
-      omittedSet.add('examples');
-    }
-    if (assetIdx.some(e => e?.target?.kind === 'revision' && e?.body_delivery === 'deferred') || (obj.deferred_summary?.counts_by_kind?.revision > 0)) {
-      omittedSet.add('revisions');
-    }
-    for (const om of rawOmissions) {
-      if (om?.state === 'explicitly_omitted' && typeof om.field === 'string' && om.field) omittedSet.add(om.field);
-    }
-  } else if (effectiveMode === 'expand') {
-    if (Array.isArray(obj.missing) && obj.missing.length > 0) omittedSet.add('missing_target');
-    for (const om of rawOmissions) {
-      if (om?.state === 'explicitly_omitted' && typeof om.field === 'string' && om.field) omittedSet.add(om.field);
+    // When upstream Wave 2 kdna-read already emitted C1 fields, only reconcile if CLI inlined selected examples afterwards.
+    if (Array.isArray(obj.examples) && obj.examples.length > 0 && omittedSet.has('examples')) {
+      const selectedIds = Array.isArray(obj.judgments) ? obj.judgments.map(j => j?.id).filter(Boolean) : [];
+      const linkedExamples = collectSelectedExamplesFromView(viewObj, selectedIds);
+      const inlineExampleIds = new Set(obj.examples.map(e => e?.id).filter(Boolean));
+      if (linkedExamples.every(ex => inlineExampleIds.has(ex.id))) {
+        omittedSet.delete('examples');
+      }
     }
   }
 
   const omitted_fields = [...omittedSet].sort();
-  const truncated = Boolean(obj.truncated === true || omitted_fields.length > 0);
+  const truncated = omitted_fields.length > 0;
   if (!truncated) {
     const out = { ...obj, truncated: false, omitted_fields: [] };
     delete out.full_read_hint;
     return out;
   }
   const upstreamHint = typeof obj.full_read_hint === 'string' && obj.full_read_hint.trim() ? obj.full_read_hint.trim() : null;
-  let full_read_hint = upstreamHint ?? buildFullReadHint({ mode: effectiveMode, omittedFields: omitted_fields, obj });
-  if (upstreamHint && omitted_fields.includes('examples') && effectiveMode === 'exact_selection' && !upstreamHint.includes('--include-examples')) {
-    full_read_hint = `${upstreamHint} Pass --include-examples with --mode exact_selection to inline linked examples.`;
+  let full_read_hint = (upstreamHint && (!upstreamHint.includes('--include-examples') || omitted_fields.includes('examples') || effectiveMode === 'catalog'))
+    ? upstreamHint
+    : buildFullReadHint({ mode: effectiveMode, omittedFields: omitted_fields, obj });
+  if (upstreamHint && omitted_fields.includes('examples') && effectiveMode === 'exact_selection' && !full_read_hint.includes('--include-examples')) {
+    full_read_hint = `${full_read_hint} Pass --include-examples with --mode exact_selection to inline linked examples.`;
   }
   return {
     ...obj,
@@ -4191,9 +4218,14 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           rawResult,
           viewObj: view,
         });
-        const loadedIds = Array.isArray(compact?.loaded_judgment_ids)
+        const closurePeerIds = (Array.isArray(compact?.related_judgments) ? compact.related_judgments : [])
+          .map(j => j?.id)
+          .filter(Boolean);
+        const baseLoadedIds = Array.isArray(compact?.loaded_judgment_ids)
           ? compact.loaded_judgment_ids
-          : [...(compact?.judgments ?? []).map(j => j.id), ...(compact?.related_judgments ?? []).map(j => j.id)].filter(Boolean);
+          : [...(compact?.judgments ?? []).map(j => j.id), ...closurePeerIds].filter(Boolean);
+        // Include deferred support peers from the closure graph when verifying test-suite closure reachability.
+        const loadedIds = [...new Set([...baseLoadedIds, ...closurePeerIds])];
         const relTypes = (Array.isArray(compact?.relationships) ? compact.relationships : [])
           .map(r => r?.kind?.term ?? r?.kind)
           .filter(Boolean);
