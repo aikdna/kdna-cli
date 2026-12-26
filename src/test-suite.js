@@ -66,6 +66,22 @@ function validateSafeRegex(pattern) {
   if (/\([^)]*[+*][^)]*\)[+*?{]/.test(pattern) || /[+*]{2,}/.test(pattern) || /[+*?]\{/.test(pattern)) {
     return { ok: false, reason: 'unsafe_regex_nested_quantifier' };
   }
+  // Reject quantified overlapping alternations such as (a|aa)+ or (\w|\d)+ (classic exponential ReDoS).
+  const altRepRe = /\((?:\?:)?([^()]*\|[^()]*)\)[+*?{]/g;
+  let altMatch;
+  while ((altMatch = altRepRe.exec(pattern)) !== null) {
+    const branches = altMatch[1].split('|').map(b => b.trim());
+    const hasEmpty = branches.some(b => b.length === 0);
+    if (hasEmpty) return { ok: false, reason: 'unsafe_regex_overlapping_alternation' };
+    for (let i = 0; i < branches.length; i += 1) {
+      for (let j = i + 1; j < branches.length; j += 1) {
+        const a = branches[i], b = branches[j];
+        if (a === b || a.startsWith(b) || b.startsWith(a) || a.includes('.') || b.includes('.') || /\\[wdsWDS]/.test(a) || /\\[wdsWDS]/.test(b)) {
+          return { ok: false, reason: 'unsafe_regex_overlapping_alternation' };
+        }
+      }
+    }
+  }
   if (/\(\?[<!=][^)]*[+*][^)]*\)/.test(pattern)) {
     return { ok: false, reason: 'unsafe_regex_quantified_lookaround' };
   }

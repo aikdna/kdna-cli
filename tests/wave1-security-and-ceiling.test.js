@@ -26,7 +26,7 @@ const protect = require(path.join(target, 'src', 'protect.js'));
 const resolveMod = require(path.join(target, 'src', 'resolve.js'));
 const { compileDraft } = require(path.join(target, 'src', 'draft.js'));
 const { createSectionAssetNode, admitNativeCreationRequest, createNativeCreationAuthority } = require('@aikdna/kdna-core/creation-sections-node');
-const { encodeStored } = require(path.join(target, 'node_modules/@aikdna/kdna-core/src/public-contract/container-writer.js'));
+const { encodeStored } = require(path.join(path.dirname(require.resolve('@aikdna/kdna-core/package.json')), 'src/public-contract/container-writer.js'));
 
 const runCli = (args, opts = {}) => spawnSync(process.execPath, [bin, ...args], { encoding: 'utf8', ...opts });
 const lastJson = (stdout) => JSON.parse(stdout.trim().split('\n').pop());
