@@ -1873,6 +1873,7 @@ function buildTriagePacket({
   traceCheck,
   authoringNotes,
   filteredContradictions,
+  conflictCandidates,
   ingestionSummary,
   lang,
 }) {
@@ -1982,6 +1983,7 @@ function buildTriagePacket({
     allowed_actions: ['adopt', 'revise', 'reject'],
   }));
 
+  const conflictCandidateList = Array.isArray(conflictCandidates) ? conflictCandidates : [];
   return {
     schema: TRIAGE_SCHEMA_VERSION,
     sovereignty: 'human_only',
@@ -1991,12 +1993,14 @@ function buildTriagePacket({
     requires_explicit_human_confirmation: true,
     decision_options: ['adopt', 'revise', 'reject'],
     stage_a: stageA,
+    conflict_candidates: conflictCandidateList,
     stage_b: {
       needs_decision: needsDecision,
       ready_to_review: readyToReview,
       open_questions: oqCards,
       additional_examples: additionalExamples,
       premise_notes: premiseCards,
+      conflict_candidates: conflictCandidateList,
       summary: {
         total_traces: ingestionSummary.accepted_count + ingestionSummary.rejected_non_text_count,
         pure_text_traces: ingestionSummary.accepted_count,
@@ -2006,6 +2010,7 @@ function buildTriagePacket({
         additional_example_count: additionalExamples.length,
         open_question_count: openQuestions.length,
         premise_note_count: premiseNotes.length,
+        conflict_candidate_count: conflictCandidateList.length,
         needs_decision_count: needsDecision.length,
         ready_to_review_count: readyToReview.length,
         trace_check_status: traceCheck.status,
@@ -2341,6 +2346,7 @@ function crystallizeTracesToDraft(options = {}) {
   const draftJudgments = [];
   const additionalExamples = [];
   const filteredContradictions = [];
+  const conflictCandidates = [];
   const topicRecords = [];
   const traceToJid = new Map();
   const usedJids = new Set();
@@ -2395,6 +2401,7 @@ function crystallizeTracesToDraft(options = {}) {
           .filter(tr => tr && (Number.isInteger(tr.authority_rank) ? tr.authority_rank : 3) === topRank && tr.source_ref)
           .map(tr => tr.source_ref),
       );
+      let linkedOqId = null;
       if (peerRefs.length >= 2) {
         const oq = buildOpenQuestionNote({
           rawId: `oq:conflict-${idx}`,
@@ -2408,8 +2415,29 @@ function crystallizeTracesToDraft(options = {}) {
           conflictSummary: textOf(topic.conflict_summary) || 'Equal-rank traces hold opposing stances.',
           relatedJudgmentIds: [jid],
         });
-        if (oq) openQuestionPool.push(oq);
+        if (oq) {
+          openQuestionPool.push(oq);
+          linkedOqId = oq.id;
+        }
       }
+      // Emit structured conflict_candidates[] strictly held at pending_human_review
+      // (never auto-compiled into draft.relationships without explicit human adoption).
+      conflictCandidates.push({
+        candidate_id: `conflict-cand:${idx}`,
+        judgment_id: jid,
+        focus: jdoc.focus,
+        conflict_kind: peerRefs.length >= 2 ? 'peer_stance_conflict' : 'authority_override_conflict',
+        highest_rank: topRank,
+        authority_label: topic.authority_label || authorityLabel(topRank, langTag),
+        source_refs: dedupStrings(topic.source_refs ?? []),
+        ...(peerRefs.length >= 2 ? { conflicting_source_refs: peerRefs } : {}),
+        ...(linkedOqId ? { open_question_id: linkedOqId } : {}),
+        conflict_summary: textOf(topic.conflict_summary) || 'Conflicting trace stances detected; human decision required.',
+        conflict_notes: Array.isArray(topic.conflict_notes) ? [...topic.conflict_notes] : [],
+        status: 'pending_human_review',
+        auto_compile_allowed: false,
+        action_authorized: false,
+      });
     }
 
     const normParent = normalizeJudgmentForTrace(jdoc, true);
@@ -2547,6 +2575,7 @@ function crystallizeTracesToDraft(options = {}) {
     traceCheck,
     authoringNotes,
     filteredContradictions,
+    conflictCandidates,
     ingestionSummary,
     lang: langTag,
   });
@@ -2561,6 +2590,7 @@ function crystallizeTracesToDraft(options = {}) {
     additional_example_count: authoringNotes.additional_examples.length,
     open_question_count: authoringNotes.open_questions.length,
     premise_note_count: authoringNotes.premise_notes.length,
+    conflict_candidate_count: conflictCandidates.length,
     filtered_contradiction_count: filteredContradictions.length,
     needs_decision_count: triage.stage_b.needs_decision.length,
     ready_to_review_count: triage.stage_b.ready_to_review.length,
@@ -2581,6 +2611,7 @@ function crystallizeTracesToDraft(options = {}) {
     action_authorized: false,
     draft: draftDoc,
     authoring_notes: authoringNotes,
+    conflict_candidates: conflictCandidates,
     triage,
     trace_check: traceCheck,
     traces,

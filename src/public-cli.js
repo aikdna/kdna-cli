@@ -5,9 +5,10 @@ const { execFileSync } = require('node:child_process');
 const { randomUUID, createHash } = require('node:crypto');
 const { parseJsonBytes, readAuthoredInput, readAssetBytes, readBoundedFile, saveNewAsset, saveInPlaceAtomic, checkDirectoryChainNoSymlinks, isValidPathString } = require('./authored-input.js');
 const {
-  FORMAT: DRAFT_FORMAT, INIT_MODES, INIT_TEMPLATES, INIT_LANGS, DUPLICATE_ROLE_FIX_HINT,
-  inspectMethodComponents, checkVersionPairAlignment, scaffoldDraft, compileDraft,
+  FORMAT: DRAFT_FORMAT, DRAFT_PATCH_FORMAT_11, INIT_MODES, INIT_TEMPLATES, INIT_LANGS, DUPLICATE_ROLE_FIX_HINT,
+  inspectMethodComponents, checkVersionPairAlignment, scaffoldDraft, buildStarterTestSuite, compileDraft,
   computeAdvisories, validateInput, validateWithCore, exportDraftFromSource, applyDraftPatch,
+  applyTriageDecisionsToDraft,
 } = require('./draft.js');
 const {
   systemWarnings, affectedByChange, analyzeClosureCascades, scanStalenessSpans,
@@ -28,6 +29,7 @@ const {
   compactReadResult, buildReviewDocument,
   renderReviewHuman, renderReviewStageAMarkdown, renderReviewStageAHuman,
   renderReviewDiffMarkdown, renderReviewDiffHuman,
+  renderDiffRegressionAuditHuman, renderTriageApplyHuman, renderInitWithSuiteHuman,
   ERROR_CODES, pluralJudgments, extractReadingSections, summarizeDeferredFromIndex,
   REALITY_PRECEDENCE_HEADER,
 } = require('./human.js');
@@ -147,7 +149,7 @@ function authoringGuidance(input,rejected){
   return guidance.length?guidance:null;
 }
 const commands = new Set([
-  'init', 'compile', 'validate-input', 'lint', 'create', 'export-draft', 'draft-patch',
+  'init', 'compile', 'validate-input', 'lint', 'create', 'export-draft', 'draft-patch', 'triage-apply',
   'activate', 'attribution-check', 'proposal-check', 'proposal-pack',
   'pull', 'hub-manifest', 'test', 'resolve', 'git-setup', 'extract-trace',
   'protect', 'unprotect', 'diff', 'review', 'source-open', 'source-pack', 'convert',
@@ -798,15 +800,20 @@ const independentStates = () => ({ writer: 'not_evaluated', confirmation: 'not_e
 const COMMAND_HELP = {
   help: [
     'kdna help [<command> | --all]',
-    '  Shows the 8-command everyday summary by default, full help for all 30 commands with --all,',
+    '  Shows the 8-command everyday summary by default, full help for all 31 commands with --all,',
     '  or detailed usage for a specific command.',
   ],
   init: [
     'kdna init [--mode minimal|interview|works|research] [--template single|graph] [--lang en|zh] [--example] [--output <draft.json>]',
+    'kdna init <dir-or-file> --with-suite [--bilingual] [--mode ...] [--template single|graph] [--lang en|zh] [--format json|human]',
     '  Scaffolds a 0.6.0 draft (kdna.draft/1) with canonical ASCII role keys (--lang en default; --lang zh',
     '  emits Chinese prompt text); --template graph emits a multi-judgment conflict-braked starter graph',
     '  with boundaries, conditional exceptions, sections[], worldview/value_order, and elimination roles;',
     '  --example emits a filled, ready-to-compile starter draft.',
+    '  --with-suite scaffolds a ready-to-compile starter draft alongside a kdna.test-suite/1.1 regression',
+    '  suite (<dir>/draft.json + <dir>/suite.test.json, or <file.json> + <file.test.json>; adding --bilingual',
+    '  also creates draft.zh-CN.json sharing the exact same asset_uid and judgment IDs). Refuses to overwrite',
+    '  any existing target file before writing (all-or-nothing KDNA_OUTPUT_EXISTS).',
   ],
   compile: [
     'kdna compile <draft.json> [--output <authored.json>] [--format json|human] [--no-wrap]',
@@ -833,16 +840,20 @@ const COMMAND_HELP = {
     '  and opt-in Tier C --staleness span locators. Never leaks .kdna prose or IDs without --allow-read.',
   ],
   create: [
-    'kdna create --draft <draft.json> --output <new-asset.kdna> [--compression none|rfc0024-tier0|rfc0024-tier1] [--allow-compressed-protected] [--format json|human] [--no-checksums]',
+    'kdna create --draft <draft.json> --output <new-asset.kdna> [--compression none|rfc0024-tier0|rfc0024-tier1 | --uncompressed] [--allow-compressed-protected] [--format json|human] [--no-checksums]',
     '  Same as compile then create in one step, embedding checksums.json by default.',
-    'kdna create <authored.json> --output <new-asset.kdna> [--compression none|rfc0024-tier0|rfc0024-tier1] [--allow-compressed-protected] [--format json|human] [--no-checksums]',
+    'kdna create <authored.json> --output <new-asset.kdna> [--compression none|rfc0024-tier0|rfc0024-tier1 | --uncompressed] [--allow-compressed-protected] [--format json|human] [--no-checksums]',
     '  Input: {manifest,payload,members:[{name,type:"file",mode,bytes_base64}]}; never replaces a file.',
     '  Revision path contract: revise drafts in place via `kdna draft-patch --in-place --auto-lineage` and',
     '  promote live `.kdna` containers via `kdna activate <candidate.kdna> --target <live.kdna>` instead of',
     '  creating ad-hoc `-r2`/`-v0.2.0` shadow copies; reserve versioned save-as filenames (`<slug>-<semver>.kdna`)',
     '  for intentional immutable release archives, and record prior ancestry in `asset.lineage`.',
-    '  --compression defaults to "none" (0.6.0 STORED); rfc0024-tier0/rfc0024-tier1 fail closed (KDNA_COMPRESSION_UNSUPPORTED) if the loaded Core lacks RFC-0024 writer support.',
-    '  Protected containers (payload.kdnab / manifest.encryption / manifest.protection / access: licensed) refuse RFC-0024 compression by default (KDNA_COMPRESSION_PROTECTED_CONTAINER) because the shipped macOS Reader and iOS unlock paths reject method != 0; --allow-compressed-protected is the explicit opt-in.',
+    '  --compression defaults to "rfc0024-tier1" (RFC-0024 Tier-1 strict-cbor-frames-compressed/1 + outer DEFLATE)',
+    '  for plaintext public containers; pass --uncompressed (equivalent to --compression none) to emit uncompressed',
+    '  0.6.0 STORED output. Combining --uncompressed with --compression rfc0024-tier0|rfc0024-tier1 fails closed (KDNA_ARGUMENT_CONFLICT).',
+    '  Protected containers (payload.kdnab / manifest.encryption / manifest.protection / access: licensed) default to "none"',
+    '  and refuse RFC-0024 compression by default (KDNA_COMPRESSION_PROTECTED_CONTAINER) because shipped Reader unlock paths',
+    '  reject method != 0; --allow-compressed-protected is the explicit opt-in.',
   ],
   'export-draft': [
     'kdna export-draft <asset.kdna> --output <draft.json> [--allow-lossy]',
@@ -866,6 +877,19 @@ const COMMAND_HELP = {
     '  Prefer --in-place --auto-lineage for canonical draft revisions (avoiding ad-hoc `-r2`/`-v0.2.0` shadow copies);',
     '  use --output only for planned immutable release snapshots.',
     '  Fails closed on active relationship, section, or value_order collisions unless explicit disposition is supplied.',
+  ],
+  'triage-apply': [
+    'kdna triage-apply <draft.json> --decisions <triage.json> [--output <out.json>] [--emit-patch] [--dry-run]',
+    '  [--allow-shrink] [--allow-drop-brake] [--format json|human] [--no-wrap]',
+    '  Translates human Stage A/B triage decisions ({ format?: "kdna.triage-decisions/1", reviewer?, decisions: [...] })',
+    '  into an auditable kdna.draft-patch/1.1 patch (adopt -> audited keep, revise -> surgical update / patch_ops,',
+    '  reject -> remove) and enforces the full G1-G5 anti-shrinkage & brake-preservation guard (KDNA_PATCH_REGRESSION_GUARD)',
+    '  unless explicit --allow-shrink / --allow-drop-brake flags are supplied.',
+    '  Fails closed with exit 2 (KDNA_TRIAGE_DECISIONS_INVALID) on unknown/duplicate judgment_id, invalid decision,',
+    '  or malformed file, and with exit 1 (KDNA_TRIAGE_EMPTY_DRAFT) if rejecting leaves 0 judgments.',
+    '  --emit-patch outputs the kdna.draft-patch/1.1 JSON (to --output or stdout) instead of mutating the draft;',
+    '  --dry-run performs full validation & G1-G5 guard audit with written=false and zero disk writes.',
+    '  Never fabricates HUMAN_APPROVED or action_authorized: true and always preserves asset_uid/lineage provenance.',
   ],
   activate: [
     'kdna activate <candidate.kdna> --target <live.kdna> [--expect-a <sha256:...>] [--archive-dir <dir>]',
@@ -940,13 +964,18 @@ const COMMAND_HELP = {
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  [--left-password-env <var> | --left-password-keychain <spec> | --left-password-cmd <cmd> | --left-password-prompt | --left-password-fd <fd> | --left-password-file <path>]',
     '  [--right-password-env <var> | --right-password-keychain <spec> | --right-password-cmd <cmd> | --right-password-prompt | --right-password-fd <fd> | --right-password-file <path>]',
+    'kdna diff <old.kdna|draft.json> <new.kdna|draft.json> --audit-regression [--fail-on-regression] [--format json|human]',
     'kdna diff --git-external-diff <path> <old-file> <old-hex> <old-mode> <new-file> <new-hex> <new-mode>',
     '  Compares two assets: identity, digests, judgments added/removed/changed, conditions,',
-    '  relations and downstream affected judgments. --structural-parity ignores natural-language prose',
-    '  and checks 100% structural isomorphism (asset_uid, version, judgment_ids, sections, relationships,',
-    '  boundaries, example counts), exiting 0 on match and 1 on any mismatch. --compact (JSON only;',
-    '  conflicts with --format human, --verbose, --git-external-diff, and --structural-parity) omits',
-    '  internal_references and internal judgment ID/wiring fields while preserving all semantic changes',
+    '  relations and downstream affected judgments. --audit-regression (conflicts with --structural-parity,',
+    '  --compact, and --git-external-diff) emits a deterministic offline regression audit (kdna.diff.regression-audit/1)',
+    '  for .kdna containers or draft.json inputs checking judgment shrinkage, dropped/downgraded conflict brakes,',
+    '  regressed boundaries, catalog budget exceedance/bloat, closure fan-out worsening, and asset UID mismatch;',
+    '  pass --fail-on-regression to exit 1 (KDNA_DIFF_REGRESSION_DETECTED) when any regression is detected.',
+    '  --structural-parity ignores natural-language prose and checks 100% structural isomorphism (asset_uid, version,',
+    '  judgment_ids, sections, relationships, boundaries, example counts), exiting 0 on match and 1 on any mismatch.',
+    '  --compact (JSON only; conflicts with --format human, --verbose, --git-external-diff, and --structural-parity)',
+    '  omits internal_references and internal judgment ID/wiring fields while preserving all semantic changes',
     '  plus omitted_internal_counts. --format human suppresses internal IR edge and ID wiring noise by',
     '  default; pass --verbose (or --format json) for complete details.',
     '  --git-external-diff adapts Git’s 7-argument diff.<driver>.command protocol directly.',
@@ -957,7 +986,7 @@ const COMMAND_HELP = {
     'kdna review <asset.kdna | draft.json> [--stage-a | --diff-against <baseline.kdna | draft.json>]',
     '  [--format markdown|human|json] [--output <review.md | review.json>]',
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>]',
-    '  [--slot-index <0-15>] [--baseline-password-env <var> | --baseline-password-file <path>] [--baseline-slot-index <0-15>]',
+    '  [--slot-index <0-15>] [--baseline-password-env <var> | --baseline-password-file <path> | --baseline-password-prompt] [--baseline-slot-index <0-15>]',
     '  Renders a complete one-page author review sheet (asset scope, shared declarations, every judgment with method,',
     '  reasons, boundaries, conditional exceptions, misuse warnings, examples and relationships) without truncation.',
     '  --stage-a emits a bare-topic Stage A sheet (questions + routing cues + objective structural signals only; zero body prose).',
@@ -1137,7 +1166,7 @@ const slimHelp = () => [
   '  kdna <command> --help | kdna help <command>   Detailed usage for any command',
   '  kdna --version | -v                           Print CLI version',
   '',
-  'Run "kdna help --all" to see all 30 commands.',
+  'Run "kdna help --all" to see all 31 commands.',
 ].join('\n') + '\n';
 const fullHelp = [
   ...COMMAND_HELP.init,
@@ -1147,6 +1176,7 @@ const fullHelp = [
   ...COMMAND_HELP.create,
   ...COMMAND_HELP['export-draft'],
   ...COMMAND_HELP['draft-patch'],
+  ...COMMAND_HELP['triage-apply'],
   ...COMMAND_HELP.activate,
   ...COMMAND_HELP['attribution-check'],
   ...COMMAND_HELP['proposal-check'],
@@ -1262,7 +1292,7 @@ function parse(argv, stdoutIsTTY = false) {
     '--layer', '--lock', '--hard-floor', '--compression',
     '--git', '--max-commits', '--since', '--input', '--pr-comments', '--redlines',
     '--title', '--language', '--max-judgments', '--author', '--domain', '--summary', '--now',
-    '--edits', '--patch', '--view', '--view-accept', '--draft',
+    '--edits', '--patch', '--decisions', '--view', '--view-accept', '--draft',
     '--as-of', '--stale-after-days', '--fail-on', '--max-shrink-pct',
     '--diff-against', '--baseline-slot-index', '--baseline-password-env', '--baseline-password-file',
     '--password-fd', '--password-file', '--password-env', '--password-keychain', '--password-cmd',
@@ -1274,16 +1304,17 @@ function parse(argv, stdoutIsTTY = false) {
   const booleanFlags = new Set([
     '--allow-create', '--allow-read', '--allow-source', '--allow-lossy', '--allow-same-version',
     '--allow-compressed-protected', '--allow-private-index', '--confirm-human', '--allow-warnings',
-    '--allow-shrink', '--allow-drop-brake',
+    '--allow-shrink', '--allow-drop-brake', '--uncompressed',
     '--report-only', '--force', '--strict',
-    '--auto-lineage', '--in-place',
+    '--auto-lineage', '--in-place', '--emit-patch', '--with-suite', '--bilingual',
     '--global', '--no-gitattributes', '--dry-run', '--git-external-diff', '--structural-parity',
+    '--audit-regression', '--fail-on-regression',
     '--json', '--session', '--all', '--include-examples',
     '--system', '--compact', '--example', '--verbose', '--metadata',
     '--closure', '--no-closure', '--staleness', '--trace-check', '--catalog-preview', '--format-only', '--require-craft-clean',
     '--stage-a',
     '--no-wrap', '--no-checksums', '--list',
-    '--password-prompt', '--left-password-prompt', '--right-password-prompt',
+    '--password-prompt', '--left-password-prompt', '--right-password-prompt', '--baseline-password-prompt',
   ]);
   const arrayValued = new Set(['--layer', '--hard-floor', '--git', '--input', '--pr-comments', '--redlines']);
   const gitExtDiffRequested = command === 'diff' && rest.includes('--git-external-diff');
@@ -1397,8 +1428,19 @@ function parse(argv, stdoutIsTTY = false) {
     if (!file && !['plan', 'load', 'init'].includes(command) && !draftCreate && !multiAssetRead && !restoreActivate) {
       return badArg(null, undefined, 'missing_required_file', `Command "${command}" requires a target file path. Run \`kdna ${command} --help\`.`);
     }
-    if (file && command === 'init') {
-      return badArg(null, file, 'unexpected_positional_argument', '`kdna init` takes no positional input file; use --output <draft.json> to save.');
+    if (file && command === 'init' && options['--with-suite'] !== true) {
+      return badArg(null, file, 'unexpected_positional_argument', '`kdna init` takes no positional input file unless `--with-suite` is passed; use --output <draft.json> to save.');
+    }
+    if (command === 'init' && options['--with-suite'] === true) {
+      if (file !== undefined && options['--output'] !== undefined) {
+        return conflict(['--output', file], 'cannot_combine_init_target_and_output', 'Pass either a positional `<dir-or-file>` or `--output <path>` with `kdna init --with-suite`, not both.');
+      }
+      if (file === undefined && options['--output'] === undefined) {
+        return badArg('--with-suite', undefined, 'missing_required_target', '`kdna init --with-suite` requires a target directory or .json file path (e.g. `kdna init ./my-asset --with-suite`).');
+      }
+    }
+    if (command === 'init' && options['--bilingual'] === true && options['--with-suite'] !== true) {
+      return badArg('--bilingual', undefined, 'bilingual_requires_with_suite', 'Pass `--with-suite` together with `--bilingual` (e.g. `kdna init <dir> --with-suite --bilingual`).');
     }
     if (file && draftCreate) {
       return conflict(['--draft', file], 'cannot_combine_draft_and_authored_file', 'Pass either `--draft <draft.json>` or a positional `<authored.json>`, not both.');
@@ -1411,13 +1453,14 @@ function parse(argv, stdoutIsTTY = false) {
   const leftPw = ['--left-password-fd', '--left-password-file', '--left-password-env', '--left-password-prompt', '--left-password-keychain', '--left-password-cmd'];
   const rightPw = ['--right-password-fd', '--right-password-file', '--right-password-env', '--right-password-prompt', '--right-password-keychain', '--right-password-cmd'];
   const legacyAllowFlags = ['--allow-read', '--allow-create', '--allow-source'];
-  const allowed = command === 'init' ? ['--output', '--mode', '--template', '--lang', '--example', '--json']
+  const allowed = command === 'init' ? ['--output', '--mode', '--template', '--lang', '--example', '--with-suite', '--bilingual', '--format', '--no-wrap', '--json']
     : command === 'compile' ? ['--output', '--format', '--no-wrap', '--json']
     : command === 'validate-input' ? ['--format', '--no-wrap', '--json']
     : command === 'lint' ? ['--closure', '--no-closure', '--trace-check', '--catalog-preview', '--staleness', '--as-of', '--stale-after-days', '--fail-on', '--format-only', '--require-craft-clean', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
-    : command === 'create' ? ['--output', '--allow-create', '--allow-compressed-protected', '--json', '--draft', '--compression', '--format', '--no-wrap', '--no-checksums']
+    : command === 'create' ? ['--output', '--allow-create', '--allow-compressed-protected', '--uncompressed', '--json', '--draft', '--compression', '--format', '--no-wrap', '--no-checksums']
     : command === 'export-draft' ? ['--output', '--allow-lossy', '--allow-source', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
     : command === 'draft-patch' ? ['--patch', '--output', '--auto-lineage', '--in-place', '--dry-run', '--allow-shrink', '--allow-drop-brake', '--max-shrink-pct', '--format', '--no-wrap', '--json']
+    : command === 'triage-apply' ? ['--decisions', '--output', '--emit-patch', '--dry-run', '--allow-shrink', '--allow-drop-brake', '--format', '--no-wrap', '--json']
     : command === 'activate' ? ['--target', '--expect-a', '--archive-dir', '--restore', '--allow-same-version', '--format', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
     : command === 'attribution-check' ? ['--receipt', '--format', '--no-wrap', '--json']
     : command === 'proposal-check' ? ['--format', '--no-wrap', '--json']
@@ -1435,8 +1478,8 @@ function parse(argv, stdoutIsTTY = false) {
     ]
     : command === 'protect' ? ['--output', '--format', '--no-wrap', '--json', ...sharedPw]
     : command === 'unprotect' ? ['--output', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
-    : command === 'diff' ? ['--git-external-diff', '--structural-parity', '--compact', '--format', '--verbose', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
-    : command === 'review' ? ['--stage-a', '--diff-against', '--baseline-slot-index', '--baseline-password-env', '--baseline-password-file', '--allow-read', '--format', '--output', '--json', '--slot-index', ...sharedPw]
+    : command === 'diff' ? ['--git-external-diff', '--structural-parity', '--audit-regression', '--fail-on-regression', '--compact', '--format', '--verbose', '--no-wrap', '--json', '--slot-index', '--left-slot-index', '--right-slot-index', ...sharedPw, ...leftPw, ...rightPw]
+    : command === 'review' ? ['--stage-a', '--diff-against', '--baseline-slot-index', '--baseline-password-env', '--baseline-password-file', '--baseline-password-prompt', '--allow-read', '--format', '--output', '--json', '--slot-index', ...sharedPw]
     : command === 'source-open' ? ['--expected-a', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'source-pack' ? ['--expected-a', '--edits', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'convert' ? ['--expected-a', '--output', '--allow-source', '--json']
@@ -1453,7 +1496,7 @@ function parse(argv, stdoutIsTTY = false) {
     options._gitExtDiffArgs = gitExtPositionals;
   }
   const pathOptions = [
-    '--output', '--target', '--restore', '--archive-dir', '--draft', '--patch', '--edits',
+    '--output', '--target', '--restore', '--archive-dir', '--draft', '--patch', '--decisions', '--edits',
     '--from-attribution', '--out', '--dir', '--suite', '--lock', '--diff-against',
     '--password-file', '--left-password-file', '--right-password-file', '--baseline-password-file',
   ];
@@ -1477,7 +1520,7 @@ function parse(argv, stdoutIsTTY = false) {
   const sharedPwCount = countFlags(sharedPw);
   const leftPwCount = countFlags(leftPw);
   const rightPwCount = countFlags(rightPw);
-  const baselinePw = ['--baseline-password-env', '--baseline-password-file'];
+  const baselinePw = ['--baseline-password-env', '--baseline-password-file', '--baseline-password-prompt'];
   const baselinePwCount = countFlags(baselinePw);
   if (sharedPwCount > 1 || leftPwCount > 1 || rightPwCount > 1 || baselinePwCount > 1) {
     return conflict(Object.keys(options).filter(k => k.includes('password')), 'multiple_password_sources', 'Provide at most one passphrase source per side.');
@@ -1497,7 +1540,7 @@ function parse(argv, stdoutIsTTY = false) {
       return badArg('--baseline-slot-index', options['--baseline-slot-index'], 'invalid_slot_index', '--baseline-slot-index must be an integer from 0 through 15.');
     }
     if (baselinePwCount === 0 && sharedPwCount === 0) {
-      return badArg('--baseline-slot-index', options['--baseline-slot-index'], 'slot_requires_password_source', '--baseline-slot-index requires --baseline-password-env, --baseline-password-file, or a shared --password-* source.');
+      return badArg('--baseline-slot-index', options['--baseline-slot-index'], 'slot_requires_password_source', '--baseline-slot-index requires --baseline-password-env, --baseline-password-file, --baseline-password-prompt, or a shared --password-* source.');
     }
   }
   for (const fdKey of ['--password-fd', '--left-password-fd', '--right-password-fd']) {
@@ -1554,7 +1597,7 @@ function parse(argv, stdoutIsTTY = false) {
       return conflict(['--stage-a', '--diff-against'], 'conflicting_review_modes', 'Pass either `--stage-a` OR `--diff-against <baseline>`, not both.');
     }
     if (options['--diff-against'] === undefined) {
-      const strayBaseline = ['--baseline-slot-index', '--baseline-password-env', '--baseline-password-file'].find(k => options[k] !== undefined);
+      const strayBaseline = ['--baseline-slot-index', '--baseline-password-env', '--baseline-password-file', '--baseline-password-prompt'].find(k => options[k] !== undefined);
       if (strayBaseline) {
         return badArg(strayBaseline, options[strayBaseline], 'baseline_flag_requires_diff_against', `Pass \`--diff-against <baseline>\` when specifying ${strayBaseline}.`);
       }
@@ -1725,9 +1768,12 @@ function parse(argv, stdoutIsTTY = false) {
       return badArg('--suite', options['--suite'], 'missing_required_flag', '`kdna test` requires `--suite <suite.json>`.');
     }
   }
-  if (command === 'create' && options['--compression'] !== undefined) {
-    if (!['none', 'rfc0024-tier0', 'rfc0024-tier1'].includes(options['--compression'])) {
+  if (command === 'create') {
+    if (options['--compression'] !== undefined && !['none', 'rfc0024-tier0', 'rfc0024-tier1'].includes(options['--compression'])) {
       return badArg('--compression', options['--compression'], 'invalid_compression', 'Allowed --compression values: none, rfc0024-tier0, rfc0024-tier1.');
+    }
+    if (options['--uncompressed'] === true && options['--compression'] !== undefined && options['--compression'] !== 'none') {
+      return conflict(['--uncompressed', '--compression'], 'uncompressed_conflicts_with_compression', 'Pass either `--uncompressed` (equivalent to `--compression none`) or `--compression <mode>`, not both.');
     }
   }
   if (command === 'resolve') {
@@ -1818,7 +1864,7 @@ function parse(argv, stdoutIsTTY = false) {
   if (options['--artifact-digest'] !== undefined && !/^sha256:[0-9a-f]{64}$/.test(options['--artifact-digest'])) {
     return badArg('--artifact-digest', options['--artifact-digest'], 'invalid_artifact_digest', '--artifact-digest must be a lowercase sha256:<64-hex-chars> digest.');
   }
-  if ((command === 'init' || command === 'compile' || command === 'source-open') && options['--output'] !== undefined && !options['--output'].endsWith('.json')) {
+  if (((command === 'init' && options['--with-suite'] !== true) || command === 'compile' || command === 'source-open') && options['--output'] !== undefined && !options['--output'].endsWith('.json')) {
     return badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command} --output\` requires a path ending in ".json".`);
   }
   if (command === 'export-draft' && (!options['--output'] || !options['--output'].endsWith('.json'))) {
@@ -1856,9 +1902,32 @@ function parse(argv, stdoutIsTTY = false) {
       }
     }
   }
+  if (command === 'triage-apply') {
+    if (!options['--decisions']) {
+      return badArg('--decisions', undefined, 'missing_required_flag', '`kdna triage-apply` requires `--decisions <triage.json>`.');
+    }
+    if (options['--output'] !== undefined && !options['--output'].endsWith('.json')) {
+      return badArg('--output', options['--output'], 'invalid_output_extension', '`kdna triage-apply --output` requires a path ending in ".json".');
+    }
+    if (options['--emit-patch'] !== true && options['--dry-run'] !== true && !options['--output']) {
+      return badArg('--output', undefined, 'missing_required_flag', '`kdna triage-apply` requires `--output <out.json>` (or pass `--emit-patch` / `--dry-run`).');
+    }
+  }
   if (command === 'diff') {
     if (options['--structural-parity'] === true && options['--git-external-diff'] === true) {
       return conflict(['--structural-parity', '--git-external-diff'], 'cannot_combine_structural_parity_and_git_external_diff', 'Pass either `--structural-parity` or `--git-external-diff`, not both.');
+    }
+    if (options['--audit-regression'] === true && options['--structural-parity'] === true) {
+      return conflict(['--audit-regression', '--structural-parity'], 'audit_regression_conflicts_with_structural_parity', 'Pass either `--audit-regression` or `--structural-parity`, not both.');
+    }
+    if (options['--audit-regression'] === true && options['--compact'] === true) {
+      return conflict(['--audit-regression', '--compact'], 'audit_regression_conflicts_with_compact', 'Pass either `--audit-regression` or `--compact`, not both.');
+    }
+    if (options['--audit-regression'] === true && options['--git-external-diff'] === true) {
+      return conflict(['--audit-regression', '--git-external-diff'], 'audit_regression_conflicts_with_git_external_diff', 'Pass either `--audit-regression` or `--git-external-diff`, not both.');
+    }
+    if (options['--fail-on-regression'] === true && options['--audit-regression'] !== true) {
+      return badArg('--fail-on-regression', undefined, 'fail_on_regression_requires_audit_regression', 'Pass `--audit-regression` together with `--fail-on-regression`.');
     }
     if (options['--compact'] === true && options['--verbose'] === true) {
       return conflict(['--compact', '--verbose'], 'compact_conflicts_with_verbose', 'Use `--compact` for lean semantic JSON output, OR `--verbose` for full verbose output; do not combine both.');
@@ -2976,7 +3045,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         ? 'Enter KDNA passphrase (left): '
         : effectiveSide === 'right'
           ? 'Enter KDNA passphrase (right): '
-          : 'Enter KDNA passphrase: ';
+          : effectiveSide === 'baseline'
+            ? 'Enter KDNA passphrase (baseline): '
+            : 'Enter KDNA passphrase: ';
       value = await readPasswordPrompt({ stdin: rawStdin, stderr: process.stderr, confirm, promptText: promptText ?? defaultPrompt });
     } else {
       value = readPasswordSource({ fd: fd === undefined ? undefined : Number(fd), file: passwordFile, env, keychain, cmd });
@@ -3340,6 +3411,140 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     if (!INIT_TEMPLATES.has(initTemplate)) return unavailable('KDNA_INVALID_INIT_TEMPLATE');
     const initLang = options['--lang'] ?? 'en';
     if (!INIT_LANGS.has(initLang)) return unavailable('KDNA_INVALID_INIT_LANG');
+    if (options['--with-suite'] === true) {
+      const initHuman = resolveHumanDefault(options, stdoutIsTTY);
+      const emitInit = async (obj) => {
+        if (initHuman) await write(renderInitWithSuiteHuman(obj, { noWrap }) + '\n');
+        else await emit(obj);
+      };
+      const rawTarget = file ?? options['--output'];
+      const bilingual = options['--bilingual'] === true;
+      const isFileMode = rawTarget.toLowerCase().endsWith('.json');
+      let targetDir;
+      let draftPath;
+      let suitePath;
+      let bilingualPath = null;
+      if (isFileMode) {
+        draftPath = rawTarget;
+        suitePath = rawTarget.replace(/\.json$/i, '.test.json');
+        if (bilingual) bilingualPath = rawTarget.replace(/\.json$/i, '.zh-CN.json');
+        targetDir = path.dirname(draftPath);
+      } else {
+        let dirStat = null;
+        try { dirStat = await fs.promises.lstat(rawTarget); } catch { /* does not exist yet */ }
+        if (dirStat && !dirStat.isDirectory()) {
+          await emitInit({
+            status: 'save_failed',
+            code: 'KDNA_OUTPUT_EXISTS',
+            existing_files: [rawTarget],
+            action_authorized: false,
+            creation_accepted: false,
+          });
+          return 1;
+        }
+        targetDir = rawTarget;
+        draftPath = path.join(targetDir, 'draft.json');
+        suitePath = path.join(targetDir, 'suite.test.json');
+        if (bilingual) bilingualPath = path.join(targetDir, 'draft.zh-CN.json');
+      }
+
+      const plannedPaths = [draftPath, suitePath, ...(bilingualPath ? [bilingualPath] : [])];
+      const existingFiles = [];
+      for (const p of plannedPaths) {
+        try {
+          await fs.promises.lstat(p);
+          existingFiles.push(p);
+        } catch { /* absent */ }
+      }
+      if (existingFiles.length > 0) {
+        await emitInit({
+          status: 'save_failed',
+          code: 'KDNA_OUTPUT_EXISTS',
+          existing_files: existingFiles,
+          action_authorized: false,
+          creation_accepted: false,
+        });
+        return 1;
+      }
+
+      const primaryLang = bilingual ? 'en' : initLang;
+      const primaryDraft = scaffoldDraft(initMode, { lang: primaryLang, example: true, template: initTemplate });
+      const sharedUid = primaryDraft.asset?.asset_uid || `uid:${primaryDraft.asset.id}`;
+      primaryDraft.asset.asset_uid = sharedUid;
+
+      let zhDraft = null;
+      if (bilingual) {
+        zhDraft = scaffoldDraft(initMode, { lang: 'zh', example: true, template: initTemplate });
+        zhDraft.asset.asset_uid = sharedUid;
+      }
+
+      const suiteDoc = buildStarterTestSuite(primaryDraft);
+      const { validateTestSuite } = getTestSuite();
+      const suiteCheck = validateTestSuite(suiteDoc);
+      if (!suiteCheck.ok) {
+        await emitInit({
+          status: 'rejected',
+          code: 'KDNA_TEST_SUITE_INVALID',
+          diagnostics: suiteCheck.diagnostics,
+          action_authorized: false,
+          creation_accepted: false,
+        });
+        return 1;
+      }
+
+      try {
+        await fs.promises.mkdir(targetDir, { recursive: true });
+      } catch {
+        await emitInit({ status: 'save_failed', code: 'KDNA_SAVE_FAILED', action_authorized: false, creation_accepted: false });
+        return 1;
+      }
+
+      const toWrite = [
+        { role: 'draft', file: draftPath, value: primaryDraft },
+        ...(bilingualPath && zhDraft ? [{ role: 'draft_zh_cn', file: bilingualPath, value: zhDraft }] : []),
+        { role: 'test_suite', file: suitePath, value: suiteDoc },
+      ];
+      const writtenFiles = [];
+      try {
+        for (const item of toWrite) {
+          const bytes = Buffer.from(JSON.stringify(item.value, null, 2) + '\n', 'utf8');
+          await saveNewAsset(item.file, bytes, assertActive);
+          writtenFiles.push({
+            role: item.role,
+            file: item.file,
+            bytes: bytes.length,
+            sha256: createHash('sha256').update(bytes).digest('hex'),
+          });
+        }
+      } catch (error) {
+        assertActive();
+        await emitInit({
+          status: 'save_failed',
+          code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED',
+          action_authorized: false,
+          creation_accepted: false,
+        });
+        return 1;
+      }
+
+      const sampleOutKdna = path.join(targetDir, `${primaryDraft.asset.id}.kdna`);
+      const payload = {
+        status: 'saved',
+        mode: isFileMode ? 'file' : 'directory',
+        asset_id: primaryDraft.asset.id.startsWith('asset:') ? primaryDraft.asset.id : `asset:${primaryDraft.asset.id}`,
+        asset_uid: sharedUid,
+        version: primaryDraft.asset.version,
+        bilingual,
+        suite_schema: suiteDoc.schema,
+        judgment_ids: primaryDraft.judgments.map(j => j.id),
+        files: writtenFiles,
+        next_steps: `kdna create --draft ${draftPath} --output ${sampleOutKdna} && kdna test ${sampleOutKdna} --suite ${suitePath}`,
+        action_authorized: false,
+        creation_accepted: false,
+      };
+      await emitInit(payload);
+      return 0;
+    }
     const draft = scaffoldDraft(initMode, { lang: initLang, example: options['--example'] === true, template: initTemplate });
     if (options['--output'] !== undefined) return saveJson(options['--output'], draft);
     await write(JSON.stringify(draft, null, 2) + '\n');
@@ -3439,7 +3644,11 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         return unavailable('KDNA_AUTHORED_INPUT_INVALID', error?.diagnostic ?? null, { human: createHuman, commandName: 'create', noWrap });
       }
     }
-    const compression = options['--compression'] ?? 'none';
+    const authoredProtection = inspectAuthoredProtection(input);
+    const explicitCompression = options['--uncompressed'] === true ? 'none' : options['--compression'];
+    const compression = explicitCompression !== undefined
+      ? explicitCompression
+      : (authoredProtection.protected ? 'none' : 'rfc0024-tier1');
     const allowCompressedProtected = options['--allow-compressed-protected'] === true;
     const protectedCompressionRejection = (reasons, stage) => ({
       status: 'rejected',
@@ -3452,13 +3661,12 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         value: compression,
         reason: 'protected_container_compression_refused',
         protected_reasons: reasons,
-        hint: 'RFC-0024 Tier-0/Tier-1 compression is not supported by the shipped macOS Reader and iOS unlock paths for protected containers (they reject ZIP member method != 0). Use --compression none (default), or pass --allow-compressed-protected only when every consumer supports compressed protected containers.',
+        hint: 'RFC-0024 Tier-0/Tier-1 compression is not supported by the shipped macOS Reader and iOS unlock paths for protected containers (they reject ZIP member method != 0). Omit --compression (protected containers default to none) or pass --uncompressed / --compression none; pass --allow-compressed-protected only when every consumer supports compressed protected containers.',
       },
       action_authorized: false,
       creation_accepted: false,
     });
     if (compression !== 'none' && !allowCompressedProtected) {
-      const authoredProtection = inspectAuthoredProtection(input);
       if (authoredProtection.protected) {
         await emitCreate(protectedCompressionRejection(authoredProtection.reasons, 'authored_input'));
         return 1;
@@ -3469,9 +3677,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     if (request.status !== 'admitted_request') { await emitCreate(request); return 1; }
     const authority = createNativeCreationAuthority(() => true);
     assertActive();
-    let produced = compression === 'none'
-      ? await createSectionAssetNode(input, request.request, authority)
-      : await createSectionAssetNode(input, request.request, authority, { compression });
+    let produced = await createSectionAssetNode(input, request.request, authority, { compression });
     const compressionUnsupportedRejection = (reasonDetail) => {
       let coreVersion = null;
       try { coreVersion = require('@aikdna/kdna-core/package.json').version ?? null; } catch { coreVersion = null; }
@@ -3488,7 +3694,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           required_capability: compression === 'rfc0024-tier1'
             ? 'RFC-0024 Tier-1 frame compression (strict-cbor-frames-compressed/1)'
             : 'RFC-0024 Tier-0 outer-entry DEFLATE (method 8)',
-          hint: `The bound @aikdna/kdna-core${coreVersion ? '@' + coreVersion : ''} writer does not support RFC-0024 "${compression}". Use --compression none (default) or upgrade @aikdna/kdna-core to a release supporting RFC-0024 compression.`,
+          hint: `The bound @aikdna/kdna-core${coreVersion ? '@' + coreVersion : ''} writer does not support RFC-0024 "${compression}". Pass --uncompressed (or --compression none) or upgrade @aikdna/kdna-core to a release supporting RFC-0024 compression.`,
         },
         action_authorized: false,
         creation_accepted: false,
@@ -3711,6 +3917,183 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       creation_accepted: false,
     };
     await emitPatch(resultObj);
+    return 0;
+  }
+  if (command === 'triage-apply') {
+    const triageHuman = resolveHumanDefault(options, stdoutIsTTY);
+    const emitTriage = async (obj, renderer = renderTriageApplyHuman) => (
+      triageHuman ? write(renderer(obj, { noWrap }) + '\n') : emit(obj)
+    );
+    const emitPatchMode = options['--emit-patch'] === true;
+    const dryRun = options['--dry-run'] === true;
+    const allowShrink = options['--allow-shrink'] === true;
+    const allowDropBrake = options['--allow-drop-brake'] === true;
+
+    const loadedDraft = await readJson(file);
+    if (loadedDraft.error) return loadedDraft.error;
+
+    let decisionsRaw;
+    try {
+      const decBytes = await readBoundedFile(options['--decisions'], 20 * 1024 * 1024, 'KDNA_TRIAGE_DECISIONS_INVALID', assertActive);
+      assertActive();
+      decisionsRaw = parseJsonBytes(decBytes);
+      if (isDoubleSerializedJsonString(decisionsRaw)) {
+        const rej = {
+          status: 'rejected',
+          ok: false,
+          code: 'KDNA_TRIAGE_DECISIONS_INVALID',
+          file: options['--decisions'],
+          reason: 'double_serialized_json_string',
+          human_approval_required: true,
+          action_authorized: false,
+        };
+        await emitTriage(rej, r => renderRejectionHuman('triage-apply', r, { noWrap }).trimEnd());
+        return 2;
+      }
+    } catch (error) {
+      assertActive();
+      const rej = {
+        status: 'rejected',
+        ok: false,
+        code: 'KDNA_TRIAGE_DECISIONS_INVALID',
+        file: options['--decisions'],
+        reason: error?.diagnostic?.reason ?? 'unreadable_or_invalid_json',
+        ...(error?.diagnostic ? { diagnostic: error.diagnostic } : {}),
+        human_approval_required: true,
+        action_authorized: false,
+      };
+      await emitTriage(rej, r => renderRejectionHuman('triage-apply', r, { noWrap }).trimEnd());
+      return 2;
+    }
+
+    const applied = applyTriageDecisionsToDraft(loadedDraft.value, decisionsRaw, {
+      allowShrink,
+      allowDropBrake,
+      dryRun: true,
+    });
+
+    if (applied.status !== 'ready') {
+      if (applied.code === 'KDNA_TRIAGE_DECISIONS_INVALID') {
+        await emitTriage(applied, r => renderRejectionHuman('triage-apply', r, { noWrap }).trimEnd());
+        return 2;
+      }
+      if (applied.code === 'KDNA_PATCH_REGRESSION_GUARD') {
+        const guardObj = {
+          status: 'error',
+          code: 'KDNA_PATCH_REGRESSION_GUARD',
+          message: applied.message,
+          violations: applied.violations,
+          ...(applied.shrink_audit ? { shrink_audit: applied.shrink_audit } : {}),
+          ...(applied.regression_overrides ? { regression_overrides: applied.regression_overrides } : {}),
+          triage_summary: applied.triage_summary,
+          triage_audit: applied.triage_audit,
+          human_approval_required: true,
+          action_authorized: false,
+        };
+        await emitTriage(guardObj, renderTriageApplyHuman);
+        return 1;
+      }
+      const rej = { ...applied, human_approval_required: true, action_authorized: false };
+      await emitTriage(rej, r => renderRejectionHuman('triage-apply', r, { noWrap }).trimEnd());
+      return 1;
+    }
+
+    if (dryRun) {
+      const dryObj = {
+        status: 'dry_run',
+        written: false,
+        mode: emitPatchMode ? 'emit_patch' : 'apply',
+        format: emitPatchMode ? DRAFT_PATCH_FORMAT_11 : DRAFT_FORMAT,
+        judgment_count: applied.draft.judgments.length,
+        changed_judgment_ids: applied.changed_judgment_ids,
+        affected_by_change: applied.affected_by_change,
+        triage_summary: applied.triage_summary,
+        triage_audit: applied.triage_audit,
+        shrink_audit: applied.shrink_audit,
+        field_changes: applied.field_changes ?? [],
+        ...(applied.regression_overrides ? { regression_overrides: applied.regression_overrides } : {}),
+        ...(emitPatchMode ? { patch: applied.patch } : {}),
+        human_approval_required: true,
+        action_authorized: false,
+      };
+      await emitTriage(dryObj);
+      return 0;
+    }
+
+    if (emitPatchMode) {
+      if (options['--output'] === undefined) {
+        if (triageHuman) {
+          await write(renderTriageApplyHuman({
+            status: 'emitted',
+            mode: 'emit_patch',
+            format: DRAFT_PATCH_FORMAT_11,
+            judgment_count: applied.draft.judgments.length,
+            changed_judgment_ids: applied.changed_judgment_ids,
+            triage_summary: applied.triage_summary,
+            triage_audit: applied.triage_audit,
+            ...(applied.regression_overrides ? { regression_overrides: applied.regression_overrides } : {}),
+            human_approval_required: true,
+            action_authorized: false,
+          }, { noWrap }) + '\n');
+        } else {
+          await emit(applied.patch);
+        }
+        return 0;
+      }
+      const patchBytes = Buffer.from(JSON.stringify(applied.patch, null, 2) + '\n', 'utf8');
+      let saved;
+      try {
+        saved = await saveNewAsset(options['--output'], patchBytes, assertActive, { mode: 0o600 });
+      } catch (error) {
+        assertActive();
+        const failObj = { status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', human_approval_required: true, action_authorized: false };
+        await emitTriage(failObj, r => renderRejectionHuman('triage-apply', r, { noWrap }).trimEnd());
+        return 1;
+      }
+      await emitTriage({
+        status: 'saved',
+        mode: 'emit_patch',
+        format: DRAFT_PATCH_FORMAT_11,
+        output: { file: options['--output'], bytes: patchBytes.length, sha256: createHash('sha256').update(patchBytes).digest('hex'), cleanup: saved.cleanup },
+        judgment_count: applied.draft.judgments.length,
+        changed_judgment_ids: applied.changed_judgment_ids,
+        triage_summary: applied.triage_summary,
+        triage_audit: applied.triage_audit,
+        shrink_audit: applied.shrink_audit,
+        ...(applied.regression_overrides ? { regression_overrides: applied.regression_overrides } : {}),
+        human_approval_required: true,
+        action_authorized: false,
+      });
+      return 0;
+    }
+
+    const outBytes = Buffer.from(JSON.stringify(applied.draft, null, 2) + '\n', 'utf8');
+    let saved;
+    try {
+      saved = await saveNewAsset(options['--output'], outBytes, assertActive, { mode: 0o600 });
+    } catch (error) {
+      assertActive();
+      const failObj = { status: 'save_failed', code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED', human_approval_required: true, action_authorized: false };
+      await emitTriage(failObj, r => renderRejectionHuman('triage-apply', r, { noWrap }).trimEnd());
+      return 1;
+    }
+    await emitTriage({
+      status: 'saved',
+      mode: 'apply',
+      format: DRAFT_FORMAT,
+      output: { file: options['--output'], bytes: outBytes.length, sha256: createHash('sha256').update(outBytes).digest('hex'), cleanup: saved.cleanup },
+      judgment_count: applied.draft.judgments.length,
+      changed_judgment_ids: applied.changed_judgment_ids,
+      affected_by_change: applied.affected_by_change,
+      triage_summary: applied.triage_summary,
+      triage_audit: applied.triage_audit,
+      shrink_audit: applied.shrink_audit,
+      field_changes: applied.field_changes ?? [],
+      ...(applied.regression_overrides ? { regression_overrides: applied.regression_overrides } : {}),
+      advisories: applied.advisories,
+      human_approval_required: true,
+      action_authorized: false,
+    });
     return 0;
   }
   if (command === 'attribution-check' || command === 'proposal-check' || command === 'proposal-pack') {
@@ -4723,7 +5106,124 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return 0;
   }
   if (command === 'diff') {
-    const { diffViews, compactDiffResult, renderDiffHuman, diffStructuralParity, renderStructuralParityHuman } = getDiff();
+    const {
+      diffViews, compactDiffResult, renderDiffHuman,
+      diffStructuralParity, renderStructuralParityHuman,
+      normalizeReviewTarget, auditDiffRegressions,
+    } = getDiff();
+    if (options['--audit-regression'] === true) {
+      const { extractCatalogRoutingHints } = loadCatalogRoutingHintsEngine();
+      const loadAuditTarget = async (targetPath, side) => {
+        let probeBytes;
+        try { probeBytes = await readBoundedFile(targetPath, 25 * 1024 * 1024, 'KDNA_ASSET_INPUT_INVALID', assertActive); }
+        catch {
+          assertActive();
+          return { ok: false, error: { status: 'rejected', code: 'KDNA_ASSET_INPUT_INVALID', file: targetPath, reason: 'unreadable_or_over_limit', action_authorized: false } };
+        }
+        assertActive();
+        const isKdnaContainer = targetPath.toLowerCase().endsWith('.kdna')
+          || (probeBytes.length >= 4 && probeBytes[0] === 0x50 && probeBytes[1] === 0x4b);
+        if (isKdnaContainer) {
+          const admission = await whole(targetPath, 'whole_asset', side);
+          if (admission.status !== 'accepted') return { ok: false, error: admission };
+          const view = viewOf(admission);
+          if (!view) return { ok: false, error: { status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED', action_authorized: false } };
+          const outerSummary = readUnencryptedManifestSummary(probeBytes);
+          let outerManifest = null;
+          try {
+            const entries = readZipEntryTable(probeBytes);
+            const mEntry = entries?.get('kdna.json');
+            if (mEntry?.decoded) outerManifest = JSON.parse(mEntry.decoded.toString('utf8'));
+          } catch { outerManifest = null; }
+          const normalized = normalizeReviewTarget(view, {
+            file: targetPath,
+            sourceKind: 'container',
+            outerSummary,
+            outerManifest,
+          });
+          return { ok: true, kind: 'container', view, normalized };
+        }
+        let parsedInput;
+        try { parsedInput = parseJsonBytes(probeBytes); }
+        catch {
+          return { ok: false, error: { status: 'rejected', code: 'KDNA_ASSET_INPUT_INVALID', file: targetPath, reason: 'not_valid_container_or_draft_json', action_authorized: false } };
+        }
+        if (isDoubleSerializedJsonString(parsedInput)) {
+          return { ok: false, error: buildDoubleSerializedRejection(targetPath) };
+        }
+        const checked = await validateWithCore(parsedInput);
+        if (checked.status !== 'valid') {
+          return {
+            ok: false,
+            error: {
+              status: 'rejected',
+              code: checked.input_kind === 'draft' ? 'KDNA_DRAFT_INVALID' : 'KDNA_ASSET_INPUT_INVALID',
+              file: targetPath,
+              reason: 'invalid_diff_input',
+              diagnostics: checked.diagnostics ?? [],
+              action_authorized: false,
+            },
+          };
+        }
+        const unwrapped = parsedInput?.status === 'source_opened' && parsedInput?.edits ? parsedInput.edits : parsedInput;
+        const isDraftInput = unwrapped?.format === DRAFT_FORMAT;
+        const compiled = isDraftInput ? compileDraft(unwrapped) : unwrapped;
+        const normalized = normalizeReviewTarget(compiled, {
+          file: targetPath,
+          sourceKind: isDraftInput ? 'draft' : 'authored',
+          ...(isDraftInput ? { draft: unwrapped } : {}),
+        });
+        return { ok: true, kind: isDraftInput ? 'draft' : 'authored', view: null, normalized };
+      };
+      const computeAuditHints = (loaded) => {
+        if (typeof extractCatalogRoutingHints !== 'function') return undefined;
+        const norm = loaded.normalized;
+        if (loaded.kind === 'container' && loaded.view?.ir) {
+          return extractCatalogRoutingHints({
+            ir: loaded.view.ir,
+            sections: norm.sections.length ? norm.sections : undefined,
+            catalog: loaded.view.ir.catalog,
+          });
+        }
+        const payload = norm.syntheticInput?.payload ?? {};
+        const payloadJudgments = Array.isArray(payload.judgments) ? payload.judgments : [];
+        const irLike = {
+          nodes: [
+            {
+              role: 'asset_declaration',
+              value: {
+                extensions: Array.isArray(payload.extensions) ? payload.extensions : [],
+                languages: Array.isArray(norm.languages) ? norm.languages : [],
+              },
+            },
+            ...payloadJudgments.map(j => ({ role: 'judgment', value: j })),
+          ],
+          relationships: Array.isArray(payload.relationships) ? payload.relationships : [],
+          catalog: norm.judgments.map(j => ({ judgment_id: j.id, focus: j.focus })),
+        };
+        return extractCatalogRoutingHints({
+          ir: irLike,
+          sections: norm.sections.length ? norm.sections : undefined,
+          catalog: irLike.catalog,
+        });
+      };
+      const leftLoaded = await loadAuditTarget(file, 'left');
+      if (!leftLoaded.ok) { await emitResult(leftLoaded.error, r => renderRejectionHuman('diff', r, { noWrap })); return 1; }
+      const rightLoaded = await loadAuditTarget(second, 'right');
+      if (!rightLoaded.ok) { await emitResult(rightLoaded.error, r => renderRejectionHuman('diff', r, { noWrap })); return 1; }
+      const baselineRoutingHints = computeAuditHints(leftLoaded);
+      const candidateRoutingHints = computeAuditHints(rightLoaded);
+      const failOnRegression = options['--fail-on-regression'] === true;
+      const report = auditDiffRegressions(leftLoaded.normalized, rightLoaded.normalized, {
+        baselineFile: file,
+        candidateFile: second,
+        ...(baselineRoutingHints ? { baselineRoutingHints } : {}),
+        ...(candidateRoutingHints ? { candidateRoutingHints } : {}),
+        failOnRegression,
+      });
+      await emitResult(report, r => renderDiffRegressionAuditHuman(r, { noWrap }));
+      return (failOnRegression && report.regressions.length > 0) ? 1 : 0;
+    }
     if (Array.isArray(options._gitExtDiffArgs)) {
       const [gitPath, oldFile, oldHex, _oldMode, newFile, newHex] = options._gitExtDiffArgs;
       const isNullSide = (f, hex) => f === '/dev/null' || /^0+$/.test(String(hex || '')) || (f.toLowerCase() === 'nul');

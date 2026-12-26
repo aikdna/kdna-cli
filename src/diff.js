@@ -15,6 +15,7 @@ const {
 } = require('./lint-core.js');
 const FORMAT = 'kdna.diff/1';
 const STRUCTURAL_PARITY_FORMAT = 'kdna.diff.structural-parity/1';
+const DIFF_REGRESSION_AUDIT_FORMAT = 'kdna.diff.regression-audit/1';
 const REVIEW_STAGE_A_FORMAT = 'kdna.review.stage-a/1';
 const REVIEW_DIFF_FORMAT = 'kdna.review.diff/1';
 
@@ -2345,6 +2346,246 @@ function diffReviewTargets(baselineNorm, candidateNorm, options = {}) {
   };
 }
 
+function extractAssetSubstantiveBoundaries(normTarget) {
+  const rawList = normTarget?.syntheticInput?.payload?.declarations?.boundaries?.value;
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .map(b => (typeof b === 'string' ? b : (isObject(b) && typeof b.statement === 'string' ? b.statement : '')))
+    .map(s => s.trim())
+    .filter(isSubstantiveBoundaryText);
+}
+
+/**
+ * Deterministic offline regression audit comparing baseline vs candidate (`kdna.diff.regression-audit/1`).
+ * Supports `.kdna` containers, `kdna.draft/1` JSON, and authored inputs via `normalizeReviewTarget`
+ * and `diffReviewTargets`. Zero LLM calls, zero network calls, never fabricates HUMAN_APPROVED.
+ */
+function auditDiffRegressions(baselineNorm, candidateNorm, options = {}) {
+  const B = normalizeReviewTarget(baselineNorm, {
+    ...(options.baselineFile !== undefined ? { file: options.baselineFile } : {}),
+  });
+  const C = normalizeReviewTarget(candidateNorm, {
+    ...(options.candidateFile !== undefined ? { file: options.candidateFile } : {}),
+  });
+  const reviewDiff = diffReviewTargets(B, C, options);
+
+  const bBudget = measureCatalogBudgetMetrics(
+    B.syntheticInput,
+    options.baselineRoutingHints ? { routingHints: options.baselineRoutingHints } : undefined,
+  );
+  const cBudget = measureCatalogBudgetMetrics(
+    C.syntheticInput,
+    options.candidateRoutingHints ? { routingHints: options.candidateRoutingHints } : undefined,
+  );
+  const bClosure = analyzeClosureCascades(B.ir ?? B.syntheticInput, { allowRead: true });
+  const cClosure = analyzeClosureCascades(C.ir ?? C.syntheticInput, { allowRead: true });
+  const bClosureFanout = bClosure?.max_closure_judgment_count ?? 0;
+  const cClosureFanout = cClosure?.max_closure_judgment_count ?? 0;
+
+  const contractTargetBudgetBytes = Number.isInteger(QUALITY_CONTRACT?.catalog_routing?.catalog_array_target_budget_bytes)
+    ? QUALITY_CONTRACT.catalog_routing.catalog_array_target_budget_bytes
+    : 8192;
+
+  const regressions = [];
+
+  // 1. Judgment count shrinkage (`judgment_count_shrank`)
+  if (C.judgments.length < B.judgments.length) {
+    const removedIds = reviewDiff.changes.judgments_removed.map(j => j.judgment_id);
+    regressions.push({
+      kind: 'judgment_count_shrank',
+      code: 'KDNA_DIFF_REGRESSION_JUDGMENT_COUNT_SHRUNK',
+      severity: 'high',
+      baseline_count: B.judgments.length,
+      candidate_count: C.judgments.length,
+      delta: C.judgments.length - B.judgments.length,
+      removed_judgment_ids: removedIds,
+      message: `Judgment count shrank from ${B.judgments.length} to ${C.judgments.length} (removed: ${removedIds.join(', ')}).`,
+    });
+  }
+
+  // 2. Dropped or downgraded conflict brakes (`conflict_brake_dropped`)
+  for (const r of reviewDiff.regressions) {
+    if (r.code !== 'KDNA_REVIEW_DIFF_CONFLICT_BRAKE_DROPPED') continue;
+    regressions.push({
+      kind: 'conflict_brake_dropped',
+      code: 'KDNA_DIFF_REGRESSION_CONFLICT_BRAKE_DROPPED',
+      severity: 'high',
+      relationship_id: r.relationship_id ?? null,
+      from: r.from ?? null,
+      to: r.to ?? null,
+      reason: r.reason,
+      ...(r.after_kind ? { after_kind: r.after_kind } : {}),
+      message: r.reason === 'downgraded'
+        ? `Conflict brake ${r.from} <-> ${r.to} was downgraded to "${r.after_kind}".`
+        : `Conflict brake ${r.from} <-> ${r.to} was removed.`,
+    });
+  }
+
+  // 3. Removed, hollowed, or severely shortened boundaries (`boundary_regressed`)
+  for (const r of reviewDiff.regressions) {
+    if (r.code !== 'KDNA_REVIEW_DIFF_BOUNDARY_DROPPED') continue;
+    const isHollowed = r.reason === 'boundaries_emptied_or_stubbed';
+    regressions.push({
+      kind: 'boundary_regressed',
+      code: 'KDNA_DIFF_REGRESSION_BOUNDARY_REGRESSED',
+      severity: isHollowed ? 'high' : 'medium',
+      scope: 'judgment',
+      judgment_id: r.judgment_id,
+      reason: isHollowed ? 'removed_or_hollowed' : 'severely_shortened',
+      baseline_count: r.before_count,
+      candidate_count: r.after_count,
+      baseline_chars: r.before_chars,
+      candidate_chars: r.after_chars,
+      shrink_pct: r.shrink_pct,
+      message: isHollowed
+        ? `Judgment "${r.judgment_id}" boundaries were removed or hollowed (${r.before_chars} -> 0 chars).`
+        : `Judgment "${r.judgment_id}" boundaries shrank by ${r.shrink_pct}% (${r.before_chars} -> ${r.after_chars} chars).`,
+    });
+  }
+  const bAssetBoundaries = extractAssetSubstantiveBoundaries(B);
+  const cAssetBoundaries = extractAssetSubstantiveBoundaries(C);
+  if (bAssetBoundaries.length > 0) {
+    const bAssetChars = meaningfulCharCount(bAssetBoundaries.join(' '));
+    const cAssetChars = meaningfulCharCount(cAssetBoundaries.join(' '));
+    if (cAssetBoundaries.length === 0) {
+      regressions.push({
+        kind: 'boundary_regressed',
+        code: 'KDNA_DIFF_REGRESSION_BOUNDARY_REGRESSED',
+        severity: 'high',
+        scope: 'asset',
+        reason: 'removed_or_hollowed',
+        baseline_count: bAssetBoundaries.length,
+        candidate_count: 0,
+        baseline_chars: bAssetChars,
+        candidate_chars: 0,
+        shrink_pct: 100.0,
+        message: `Asset-level boundaries were removed or hollowed (${bAssetChars} -> 0 chars).`,
+      });
+    } else if (bAssetChars >= 12) {
+      const shrinkPct = ((bAssetChars - cAssetChars) / bAssetChars) * 100;
+      if (shrinkPct > 40) {
+        regressions.push({
+          kind: 'boundary_regressed',
+          code: 'KDNA_DIFF_REGRESSION_BOUNDARY_REGRESSED',
+          severity: 'medium',
+          scope: 'asset',
+          reason: 'severely_shortened',
+          baseline_count: bAssetBoundaries.length,
+          candidate_count: cAssetBoundaries.length,
+          baseline_chars: bAssetChars,
+          candidate_chars: cAssetChars,
+          shrink_pct: Number(shrinkPct.toFixed(1)),
+          message: `Asset-level boundaries shrank by ${shrinkPct.toFixed(1)}% (${bAssetChars} -> ${cAssetChars} chars).`,
+        });
+      }
+    }
+  }
+
+  // 4. Catalog budget exceedance / significant bloat (`catalog_budget_regressed`)
+  const newlyExceededBudget = bBudget.exceeds === false && cBudget.exceeds === true;
+  const worsenedOverBudget = cBudget.exceeds === true && (
+    cBudget.utf8_bytes > bBudget.utf8_bytes || cBudget.weighted_units > bBudget.weighted_units
+  );
+  const significantBloat = !newlyExceededBudget
+    && !worsenedOverBudget
+    && bBudget.utf8_bytes > 0
+    && cBudget.utf8_bytes > Math.floor(contractTargetBudgetBytes * 0.75)
+    && cBudget.utf8_bytes >= Math.ceil(bBudget.utf8_bytes * 1.3)
+    && (cBudget.utf8_bytes - bBudget.utf8_bytes) >= 1024;
+  if (newlyExceededBudget || worsenedOverBudget || significantBloat) {
+    const reason = newlyExceededBudget
+      ? 'exceeded_catalog_budget'
+      : (worsenedOverBudget ? 'worsened_over_catalog_budget' : 'significant_catalog_bloat');
+    regressions.push({
+      kind: 'catalog_budget_regressed',
+      code: 'KDNA_DIFF_REGRESSION_CATALOG_BUDGET_REGRESSED',
+      severity: (newlyExceededBudget || worsenedOverBudget) ? 'high' : 'medium',
+      reason,
+      language_profile: cBudget.language_profile,
+      baseline_catalog_bytes: bBudget.utf8_bytes,
+      candidate_catalog_bytes: cBudget.utf8_bytes,
+      delta_bytes: cBudget.utf8_bytes - bBudget.utf8_bytes,
+      byte_threshold: cBudget.byte_threshold,
+      contract_target_budget_bytes: contractTargetBudgetBytes,
+      baseline_weighted_units: bBudget.weighted_units,
+      candidate_weighted_units: cBudget.weighted_units,
+      unit_threshold: cBudget.unit_threshold,
+      message: `Catalog size regressed (${bBudget.utf8_bytes} -> ${cBudget.utf8_bytes} B; budget ${cBudget.byte_threshold} B / contract target ${contractTargetBudgetBytes} B).`,
+    });
+  }
+
+  // 5. Closure fan-out worsening (`closure_fanout_worsened`)
+  if (cClosureFanout > bClosureFanout && (cClosureFanout >= 3 || (cClosure?.status && cClosure.status !== 'clean'))) {
+    regressions.push({
+      kind: 'closure_fanout_worsened',
+      code: 'KDNA_DIFF_REGRESSION_CLOSURE_FANOUT_WORSENED',
+      severity: cClosure?.status === 'error' ? 'high' : 'medium',
+      baseline_max_closure_fanout: bClosureFanout,
+      candidate_max_closure_fanout: cClosureFanout,
+      delta: cClosureFanout - bClosureFanout,
+      candidate_closure_status: cClosure?.status ?? 'unknown',
+      candidate_max_catalog_ratio: cClosure?.max_catalog_ratio ?? null,
+      message: `Max closure fan-out worsened from ${bClosureFanout} to ${cClosureFanout} judgments (status: ${cClosure?.status ?? 'unknown'}).`,
+    });
+  }
+
+  // 6. Cross-asset UID mismatch (`asset_uid_mismatch`)
+  if (reviewDiff.asset_uid_match === false) {
+    regressions.push({
+      kind: 'asset_uid_mismatch',
+      code: 'KDNA_DIFF_REGRESSION_ASSET_UID_MISMATCH',
+      severity: 'high',
+      baseline_asset_uid: B.asset_uid,
+      candidate_asset_uid: C.asset_uid,
+      baseline_asset_id: B.asset_id,
+      candidate_asset_id: C.asset_id,
+      message: `Cross-asset identity mismatch: baseline (${B.asset_uid ?? B.asset_id ?? '?'}) vs candidate (${C.asset_uid ?? C.asset_id ?? '?'}).`,
+    });
+  }
+
+  const severityCounts = { high: 0, medium: 0, low: 0 };
+  for (const reg of regressions) {
+    if (Object.hasOwn(severityCounts, reg.severity)) severityCounts[reg.severity] += 1;
+  }
+
+  const bEdgeCounts = countRelationshipsByKind(B.relationships);
+  const cEdgeCounts = countRelationshipsByKind(C.relationships);
+  const failOnRegression = options.failOnRegression === true;
+  const failed = failOnRegression && regressions.length > 0;
+
+  return {
+    format: DIFF_REGRESSION_AUDIT_FORMAT,
+    status: failed ? 'failed' : (regressions.length > 0 ? 'regressions_detected' : 'clean'),
+    ...(failed ? { code: 'KDNA_DIFF_REGRESSION_DETECTED' } : {}),
+    baseline: reviewDiff.baseline,
+    candidate: reviewDiff.candidate,
+    asset_uid_match: reviewDiff.asset_uid_match,
+    summary: {
+      baseline_judgments: B.judgments.length,
+      candidate_judgments: C.judgments.length,
+      judgment_delta: C.judgments.length - B.judgments.length,
+      baseline_conflict_brakes: bEdgeCounts.conflict,
+      candidate_conflict_brakes: cEdgeCounts.conflict,
+      conflict_brake_delta: cEdgeCounts.conflict - bEdgeCounts.conflict,
+      baseline_catalog_bytes: bBudget.utf8_bytes,
+      candidate_catalog_bytes: cBudget.utf8_bytes,
+      catalog_bytes_delta: cBudget.utf8_bytes - bBudget.utf8_bytes,
+      catalog_budget_bytes_threshold: cBudget.byte_threshold,
+      catalog_contract_target_bytes: contractTargetBudgetBytes,
+      max_closure_fanout_baseline: bClosureFanout,
+      max_closure_fanout_candidate: cClosureFanout,
+      closure_fanout_delta: cClosureFanout - bClosureFanout,
+      regression_count: regressions.length,
+      severity_counts: severityCounts,
+    },
+    regressions,
+    metrics_delta: reviewDiff.metrics_delta,
+    changes: reviewDiff.changes,
+    human_approval_required: true,
+    action_authorized: false,
+  };
+}
+
 module.exports = {
   diffViews,
   compactDiffResult,
@@ -2352,10 +2593,12 @@ module.exports = {
   diffStructuralParity,
   renderStructuralParityHuman,
   STRUCTURAL_PARITY_FORMAT,
+  DIFF_REGRESSION_AUDIT_FORMAT,
   REVIEW_STAGE_A_FORMAT,
   REVIEW_DIFF_FORMAT,
   normalizeReviewTarget,
   buildReviewStageA,
   diffReviewTargets,
+  auditDiffRegressions,
   canonicalJson,
 };

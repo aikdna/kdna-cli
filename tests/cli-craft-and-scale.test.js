@@ -159,8 +159,8 @@ test('draft authoring: compiles min_loader_version 0.37.11, lineage/history, rig
     const assetPath = path.join(dir, 'rich.kdna');
     fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2));
 
-    // create --draft embeds checksums.json by default -> verified_document_2 & E [matched]
-    const created = runCli(['create', '--draft', draftPath, '--output', assetPath, '--allow-create']);
+    // create --draft --uncompressed embeds checksums.json by default -> verified_document_2 & E [matched] with STORED min_loader_version 0.37.11
+    const created = runCli(['create', '--draft', draftPath, '--output', assetPath, '--uncompressed', '--allow-create']);
     assert.equal(created.status, 0, created.stdout + created.stderr);
     const createdJson = JSON.parse(created.stdout);
     assert.equal(createdJson.status, 'saved');
@@ -779,7 +779,7 @@ test('bundled Core 0.38.0 + Read 0.14.0 live contracts: catalog_overview, deferr
     const draftPath = path.join(dir, 'live.draft.json');
     const assetPath = path.join(dir, 'live.kdna');
     fs.writeFileSync(draftPath, JSON.stringify(makeRichZhDraft(), null, 2));
-    assert.equal(runCli(['create', '--draft', draftPath, '--output', assetPath, '--allow-create', '--no-checksums']).status, 0);
+    assert.equal(runCli(['create', '--draft', draftPath, '--output', assetPath, '--uncompressed', '--allow-create', '--no-checksums']).status, 0);
 
     // 2. Live L0 catalog (--view body AND --view raw) emits native content.catalog_overview from Read 0.13.8
     const catBody = JSON.parse(runCli(['read', assetPath, '--mode', 'catalog', '--allow-read']).stdout);

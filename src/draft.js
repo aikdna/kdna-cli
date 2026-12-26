@@ -4365,6 +4365,7 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
     'add_judgments', 'update_judgments', 'withdraw_judgments', 'remove_judgments',
     'add_relationships', 'remove_relationships',
     'edge_disposition', 'section_disposition', 'value_order_disposition',
+    'triage_summary', 'triage_audit', 'human_approval_required', 'action_authorized',
   ]);
   const unknownPatchKeys = Object.keys(patch).filter(k => !allowedPatchKeys.has(k));
   if (unknownPatchKeys.length > 0) {
@@ -4375,6 +4376,12 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
       reason: 'unknown_field',
       diagnostics: unknownPatchKeys.map(k => diag(k, 'unknown_field', `Unknown patch field "${k}".`, `Allowed: ${[...allowedPatchKeys].join(', ')}.`)),
     };
+  }
+  if (patch.action_authorized === true) {
+    return rejectPatchInvalid('action_authorized', 'forbidden_authorization', 'Draft patches cannot claim action_authorized: true.', 'Omit action_authorized or keep it false.');
+  }
+  if (patch.human_approval_required === false) {
+    return rejectPatchInvalid('human_approval_required', 'forbidden_approval_bypass', 'Draft patches cannot bypass human_approval_required.', 'Omit human_approval_required or keep it true.');
   }
   if (patch.format !== undefined && patch.format !== DRAFT_PATCH_FORMAT_1 && patch.format !== DRAFT_PATCH_FORMAT_11) {
     return rejectPatchInvalid(
@@ -5295,9 +5302,512 @@ function applyDraftPatch(baseDraft, rawPatch, options = {}) {
   };
 }
 
+const TRIAGE_DECISIONS_FORMAT = 'kdna.triage-decisions/1';
+const TRIAGE_TOP_LEVEL_KEYS = new Set(['format', 'reviewer', 'reviewed_at', 'summary', 'decisions']);
+const TRIAGE_DECISION_KEYS = new Set([
+  'judgment_id', 'decision', 'note',
+  'focus', 'statement', 'scope', 'applies_when', 'boundaries',
+  'reasons', 'misuse', 'exceptions', 'example',
+  'patch_ops', 'edge_disposition', 'rewire_to', 'allow_shrink',
+]);
+const TRIAGE_REVISION_PAYLOAD_KEYS = [
+  'focus', 'statement', 'scope', 'applies_when', 'boundaries',
+  'reasons', 'misuse', 'exceptions', 'example', 'patch_ops',
+];
+const TRIAGE_ALLOWED_DECISIONS = new Set(['adopt', 'revise', 'reject']);
+
+function rejectTriageDecisionsInvalid(diagnostics, reason = 'invalid_triage_decisions') {
+  return {
+    status: 'rejected',
+    ok: false,
+    code: 'KDNA_TRIAGE_DECISIONS_INVALID',
+    reason,
+    diagnostics: Array.isArray(diagnostics) ? diagnostics : [diagnostics],
+    human_approval_required: true,
+    action_authorized: false,
+  };
+}
+
+function normalizeTriagePatchOp(rawOp, fallbackJudgmentId, opPath) {
+  if (!isObj(rawOp) || !isText(rawOp.op)) {
+    return {
+      error: diag(opPath, 'invalid_patch_op', `${opPath} must be an object with a non-empty "op" string.`, 'Use a valid kdna.draft-patch/1.1 op such as update, remove, add, withdraw, update_relationship, or patch_array.'),
+    };
+  }
+  const opCopy = cloneJson(rawOp);
+  if (opCopy.op === 'update_judgment') opCopy.op = 'update';
+  else if (opCopy.op === 'remove_judgment') opCopy.op = 'remove';
+  else if (opCopy.op === 'add_judgment') opCopy.op = 'add';
+  else if (opCopy.op === 'withdraw_judgment') opCopy.op = 'withdraw';
+
+  const validOps = new Set(['add', 'update', 'withdraw', 'remove', 'update_relationship', 'patch_array']);
+  if (!validOps.has(opCopy.op)) {
+    return {
+      error: diag(`${opPath}.op`, 'invalid_patch_op', `${opPath}.op "${rawOp.op}" is not supported.`, 'Allowed ops: update, update_judgment, remove, remove_judgment, add, withdraw, update_relationship, patch_array.'),
+    };
+  }
+  if ((opCopy.op === 'update' || opCopy.op === 'remove' || opCopy.op === 'withdraw') && !isText(opCopy.id) && !isText(opCopy.judgment_id)) {
+    opCopy.id = fallbackJudgmentId;
+  }
+  if (opCopy.op === 'update' && isObj(opCopy.changes) && typeof opCopy.changes.scope === 'string' && opCopy.changes.applies_when === undefined) {
+    opCopy.changes.applies_when = opCopy.changes.scope;
+    delete opCopy.changes.scope;
+  }
+  return { op: opCopy };
+}
+
+function validateAndCompileTriageDecisions(baseDraft, rawDecisions) {
+  if (!isObj(baseDraft)) {
+    return { status: 'rejected', ok: false, code: 'KDNA_DRAFT_INVALID', diagnostics: [diag('', 'not_an_object', 'Draft must be a JSON object.', 'Provide a valid kdna.draft/1 JSON object.')], human_approval_required: true, action_authorized: false };
+  }
+  const baseProblems = validateDraft(baseDraft);
+  if (baseProblems.length > 0) {
+    return { status: 'rejected', ok: false, code: 'KDNA_DRAFT_INVALID', diagnostics: baseProblems, human_approval_required: true, action_authorized: false };
+  }
+  if (!isObj(rawDecisions)) {
+    return rejectTriageDecisionsInvalid(diag('/', 'not_an_object', 'Triage decisions file must be a JSON object.', 'Provide { format?: "kdna.triage-decisions/1", reviewer?, decisions: [...] }.'));
+  }
+
+  const diags = [];
+  if (rawDecisions.action_authorized === true || Object.hasOwn(rawDecisions, 'HUMAN_APPROVED') || Object.hasOwn(rawDecisions, 'human_approved')) {
+    diags.push(diag('/', 'forbidden_approval_fabrication', 'Triage decisions file cannot declare HUMAN_APPROVED or action_authorized: true.', 'Remove fabricated approval fields; triage-apply records human triage choices without setting HUMAN_APPROVED or action_authorized.'));
+  }
+  for (const key of Object.keys(rawDecisions)) {
+    if (!TRIAGE_TOP_LEVEL_KEYS.has(key)) {
+      diags.push(diag(`/${key}`, 'unknown_field', `Unknown top-level triage field "${key}".`, `Allowed fields: ${[...TRIAGE_TOP_LEVEL_KEYS].join(', ')}.`));
+    }
+  }
+  if (rawDecisions.format !== undefined && rawDecisions.format !== TRIAGE_DECISIONS_FORMAT) {
+    diags.push(diag('/format', 'invalid_format', `Triage format "${String(rawDecisions.format)}" is not supported.`, `Set format to "${TRIAGE_DECISIONS_FORMAT}" or omit it.`));
+  }
+  if (rawDecisions.reviewer !== undefined && !isText(rawDecisions.reviewer)) {
+    diags.push(diag('/reviewer', 'invalid_value', 'reviewer must be a non-empty string when provided.', 'Provide the human reviewer name or omit reviewer.'));
+  }
+  if (rawDecisions.reviewed_at !== undefined && !isText(rawDecisions.reviewed_at)) {
+    diags.push(diag('/reviewed_at', 'invalid_value', 'reviewed_at must be a non-empty ISO timestamp string when provided.', 'Provide an ISO-8601 timestamp or omit reviewed_at.'));
+  }
+  if (rawDecisions.summary !== undefined && typeof rawDecisions.summary !== 'string') {
+    diags.push(diag('/summary', 'invalid_value', 'summary must be a string when provided.', 'Provide a short text summary or omit summary.'));
+  }
+  if (!Array.isArray(rawDecisions.decisions) || rawDecisions.decisions.length === 0) {
+    diags.push(diag('/decisions', 'invalid_decisions_array', 'decisions must be a non-empty array of triage decision objects.', 'Provide at least one { judgment_id, decision } entry.'));
+  }
+  if (diags.length > 0) return rejectTriageDecisionsInvalid(diags);
+
+  const judgmentsById = new Map((baseDraft.judgments ?? []).map(j => [j.id, j]));
+  const seenJudgmentIds = new Set();
+  const operations = [];
+  const triageAudit = [];
+  let adoptedCount = 0;
+  let revisedCount = 0;
+  let rejectedCount = 0;
+  let addedCount = 0;
+
+  for (let i = 0; i < rawDecisions.decisions.length; i++) {
+    const entry = rawDecisions.decisions[i];
+    const basePath = `decisions[${i}]`;
+    if (!isObj(entry)) {
+      diags.push(diag(basePath, 'not_an_object', `${basePath} must be a plain object.`, 'Provide { judgment_id, decision, ... }.'));
+      continue;
+    }
+    for (const key of Object.keys(entry)) {
+      if (!TRIAGE_DECISION_KEYS.has(key)) {
+        diags.push(diag(`${basePath}.${key}`, 'unknown_field', `Unknown decision field "${key}" at ${basePath}.`, `Allowed fields: ${[...TRIAGE_DECISION_KEYS].join(', ')}.`));
+      }
+    }
+    const jid = entry.judgment_id;
+    if (!isText(jid)) {
+      diags.push(diag(`${basePath}.judgment_id`, 'missing_field', `${basePath}.judgment_id must be a non-empty string.`, 'Specify an exact judgment_id present in the draft.'));
+      continue;
+    }
+    if (!judgmentsById.has(jid)) {
+      diags.push(diag(`${basePath}.judgment_id`, 'unknown_judgment_id', `Judgment "${jid}" does not exist in draft.`, `Choose from existing draft judgment IDs: ${[...judgmentsById.keys()].join(', ')}.`));
+      continue;
+    }
+    if (seenJudgmentIds.has(jid)) {
+      diags.push(diag(`${basePath}.judgment_id`, 'duplicate_judgment_id', `Duplicate triage decision for judgment "${jid}".`, 'Provide at most one triage decision per judgment_id.'));
+      continue;
+    }
+    seenJudgmentIds.add(jid);
+
+    const decision = entry.decision;
+    if (typeof decision !== 'string' || !TRIAGE_ALLOWED_DECISIONS.has(decision)) {
+      diags.push(diag(`${basePath}.decision`, 'invalid_decision', `Invalid triage decision "${String(decision ?? '')}" for "${jid}".`, 'Allowed decisions: "adopt", "revise", "reject".'));
+      continue;
+    }
+    if (entry.note !== undefined && typeof entry.note !== 'string') {
+      diags.push(diag(`${basePath}.note`, 'invalid_value', `${basePath}.note must be a string.`, 'Provide a text note or omit note.'));
+    }
+
+    if (decision === 'adopt' || decision === 'reject') {
+      for (const rk of TRIAGE_REVISION_PAYLOAD_KEYS) {
+        if (entry[rk] !== undefined) {
+          diags.push(diag(`${basePath}.${rk}`, 'unexpected_revision_field', `Field "${rk}" is only permitted when decision is "revise" (found on "${decision}" for "${jid}").`, 'Change decision to "revise" or remove revision fields.'));
+        }
+      }
+      if (decision === 'adopt') {
+        adoptedCount += 1;
+        triageAudit.push({
+          judgment_id: jid,
+          decision: 'adopt',
+          ...(isText(entry.note) ? { note: entry.note.trim() } : {}),
+          ...(isText(rawDecisions.reviewer) ? { reviewer: rawDecisions.reviewer.trim() } : {}),
+          ops_emitted: 0,
+        });
+      } else {
+        if (entry.edge_disposition !== undefined && !['drop', 'drop_edges', 'rewire', 'rewire_to_replacement'].includes(entry.edge_disposition)) {
+          diags.push(diag(`${basePath}.edge_disposition`, 'invalid_value', `Invalid edge_disposition "${String(entry.edge_disposition)}" for reject.`, 'Use "drop" or "rewire" (with rewire_to).'));
+          continue;
+        }
+        rejectedCount += 1;
+        const removeOp = {
+          op: 'remove',
+          id: jid,
+          edge_disposition: entry.edge_disposition ?? 'drop',
+          section_disposition: 'remove_from_section',
+          value_order_disposition: 'drop',
+          ...(isText(entry.rewire_to) ? { rewire_to: entry.rewire_to.trim() } : {}),
+        };
+        operations.push(removeOp);
+        triageAudit.push({
+          judgment_id: jid,
+          decision: 'reject',
+          ...(isText(entry.note) ? { note: entry.note.trim() } : {}),
+          ...(isText(rawDecisions.reviewer) ? { reviewer: rawDecisions.reviewer.trim() } : {}),
+          ops_emitted: 1,
+        });
+      }
+      continue;
+    }
+
+    // decision === 'revise'
+    if (entry.scope !== undefined && entry.applies_when !== undefined && entry.scope !== entry.applies_when) {
+      diags.push(diag(`${basePath}.scope`, 'conflicting_scope_fields', `${basePath} specifies both "scope" and "applies_when" with different values.`, 'Use either "scope" or "applies_when" for the judgment trigger condition.'));
+      continue;
+    }
+    const directChanges = {};
+    for (const textKey of ['focus', 'statement', 'scope', 'applies_when']) {
+      if (entry[textKey] !== undefined) {
+        if (!isText(entry[textKey])) {
+          diags.push(diag(`${basePath}.${textKey}`, 'invalid_value', `${basePath}.${textKey} must be a non-empty string.`, `Provide a non-empty string for ${textKey}.`));
+        } else {
+          const targetField = textKey === 'scope' ? 'applies_when' : textKey;
+          directChanges[targetField] = entry[textKey].trim();
+        }
+      }
+    }
+    if (entry.boundaries !== undefined) {
+      const bVal = entry.boundaries;
+      const validB = bVal === null
+        || isText(bVal)
+        || (isObj(bVal) && isText(bVal.statement))
+        || (Array.isArray(bVal) && bVal.every(item => isText(item) || (isObj(item) && isText(item.statement))));
+      if (!validB) {
+        diags.push(diag(`${basePath}.boundaries`, 'invalid_value', `${basePath}.boundaries must be a string, boundary object, array of boundaries, or null.`, 'Provide valid boundary text or array.'));
+      } else {
+        directChanges.boundaries = cloneJson(bVal);
+      }
+    }
+    if (entry.reasons !== undefined) {
+      if (!Array.isArray(entry.reasons)) {
+        diags.push(diag(`${basePath}.reasons`, 'invalid_value', `${basePath}.reasons must be an array.`, 'Provide an array of reason strings or objects.'));
+      } else {
+        directChanges.reasons = cloneJson(entry.reasons);
+      }
+    }
+    if (entry.misuse !== undefined) {
+      if (!Array.isArray(entry.misuse)) {
+        diags.push(diag(`${basePath}.misuse`, 'invalid_value', `${basePath}.misuse must be an array.`, 'Provide an array of misuse strings.'));
+      } else {
+        directChanges.misuse = cloneJson(entry.misuse);
+      }
+    }
+    if (entry.exceptions !== undefined) {
+      if (!Array.isArray(entry.exceptions)) {
+        diags.push(diag(`${basePath}.exceptions`, 'invalid_value', `${basePath}.exceptions must be an array.`, 'Provide an array of exception objects.'));
+      } else {
+        directChanges.exceptions = cloneJson(entry.exceptions);
+      }
+    }
+    if (entry.example !== undefined) {
+      if (!(entry.example === null || isObj(entry.example))) {
+        diags.push(diag(`${basePath}.example`, 'invalid_value', `${basePath}.example must be an object or null.`, 'Provide a valid example object or null.'));
+      } else {
+        directChanges.example = cloneJson(entry.example);
+      }
+    }
+    if (entry.allow_shrink !== undefined && typeof entry.allow_shrink !== 'boolean') {
+      diags.push(diag(`${basePath}.allow_shrink`, 'invalid_value', `${basePath}.allow_shrink must be a boolean.`, 'Set allow_shrink to true or false.'));
+    }
+
+    const compiledExtraOps = [];
+    if (entry.patch_ops !== undefined) {
+      if (!Array.isArray(entry.patch_ops)) {
+        diags.push(diag(`${basePath}.patch_ops`, 'invalid_value', `${basePath}.patch_ops must be an array of patch operations.`, 'Provide an array of kdna.draft-patch/1.1 operations.'));
+      } else {
+        for (let pIdx = 0; pIdx < entry.patch_ops.length; pIdx++) {
+          const norm = normalizeTriagePatchOp(entry.patch_ops[pIdx], jid, `${basePath}.patch_ops[${pIdx}]`);
+          if (norm.error) diags.push(norm.error);
+          else {
+            if (norm.op.op === 'add') addedCount += 1;
+            compiledExtraOps.push(norm.op);
+          }
+        }
+      }
+    }
+
+    const hasDirectChanges = Object.keys(directChanges).length > 0;
+    if (!hasDirectChanges && compiledExtraOps.length === 0) {
+      diags.push(diag(basePath, 'empty_revise_decision', `Revise decision for "${jid}" supplies no field edits or patch_ops.`, 'Provide focus, statement, scope/applies_when, boundaries, reasons, misuse, exceptions, example, or patch_ops.'));
+      continue;
+    }
+
+    const existingJ = judgmentsById.get(jid);
+    if (hasDirectChanges && directChanges.statement && existingJ?.form === 'rule' && existingJ.formation_rule === existingJ.statement) {
+      directChanges.formation_rule = directChanges.statement;
+    }
+
+    let opsEmitted = 0;
+    if (hasDirectChanges) {
+      operations.push({
+        op: 'update',
+        id: jid,
+        changes: directChanges,
+        ...(entry.allow_shrink === true ? { allow_shrink: true } : {}),
+      });
+      opsEmitted += 1;
+    }
+    for (const extraOp of compiledExtraOps) {
+      operations.push(extraOp);
+      opsEmitted += 1;
+    }
+
+    revisedCount += 1;
+    triageAudit.push({
+      judgment_id: jid,
+      decision: 'revise',
+      ...(isText(entry.note) ? { note: entry.note.trim() } : {}),
+      ...(isText(rawDecisions.reviewer) ? { reviewer: rawDecisions.reviewer.trim() } : {}),
+      ops_emitted: opsEmitted,
+    });
+  }
+
+  if (diags.length > 0) return rejectTriageDecisionsInvalid(diags);
+
+  const baseCount = Array.isArray(baseDraft.judgments) ? baseDraft.judgments.length : 0;
+  const untouchedCount = Math.max(0, baseCount - seenJudgmentIds.size);
+  const survivingEstimate = baseCount - rejectedCount + addedCount;
+
+  const triageSummary = {
+    total_judgments: baseCount,
+    decided_count: seenJudgmentIds.size,
+    adopted: adoptedCount,
+    revised: revisedCount,
+    rejected: rejectedCount,
+    untouched: untouchedCount,
+    ...(isText(rawDecisions.reviewer) ? { reviewer: rawDecisions.reviewer.trim() } : {}),
+    ...(isText(rawDecisions.reviewed_at) ? { reviewed_at: rawDecisions.reviewed_at.trim() } : {}),
+  };
+
+  if (survivingEstimate <= 0) {
+    return {
+      status: 'rejected',
+      ok: false,
+      code: 'KDNA_TRIAGE_EMPTY_DRAFT',
+      message: 'Applying triage decisions would leave zero judgments in the draft; at least one judgment must remain.',
+      triage_summary: triageSummary,
+      triage_audit: triageAudit,
+      human_approval_required: true,
+      action_authorized: false,
+    };
+  }
+
+  const patchDoc = {
+    format: DRAFT_PATCH_FORMAT_11,
+    summary: isText(rawDecisions.summary)
+      ? rawDecisions.summary.trim()
+      : `Human triage applied (${adoptedCount} adopted, ${revisedCount} revised, ${rejectedCount} rejected).`,
+    operations,
+    triage_summary: triageSummary,
+    triage_audit: triageAudit,
+    human_approval_required: true,
+    action_authorized: false,
+  };
+
+  return {
+    status: 'compiled',
+    ok: true,
+    patch: patchDoc,
+    triage_summary: triageSummary,
+    triage_audit: triageAudit,
+  };
+}
+
+function applyTriageDecisionsToDraft(baseDraft, rawDecisions, options = {}) {
+  const compiled = validateAndCompileTriageDecisions(baseDraft, rawDecisions);
+  if (!compiled.ok) return compiled;
+
+  const applied = applyDraftPatch(baseDraft, compiled.patch, {
+    allowShrink: Boolean(options?.allowShrink),
+    allowDropBrake: Boolean(options?.allowDropBrake),
+    ...(typeof options?.maxShrinkPct === 'number' ? { maxShrinkPct: options.maxShrinkPct } : {}),
+    dryRun: Boolean(options?.dryRun),
+  });
+
+  if (applied.status !== 'ready') {
+    return {
+      ...applied,
+      triage_summary: compiled.triage_summary,
+      triage_audit: compiled.triage_audit,
+      human_approval_required: true,
+      action_authorized: false,
+    };
+  }
+
+  return {
+    ...applied,
+    patch: compiled.patch,
+    triage_summary: compiled.triage_summary,
+    triage_audit: compiled.triage_audit,
+    human_approval_required: true,
+    action_authorized: false,
+  };
+}
+
+function extractStarterMatchSnippet(text, maxChars = 28) {
+  const clean = String(text || '').replace(/\s+/gu, ' ').trim();
+  if (!clean) return null;
+  // Split at clause boundary so snippet is guaranteed verbatim inside the rendered prose
+  const firstClause = clean.split(/[。！？；，、,.!?;:]/u).map(s => s.trim()).find(s => s.length >= 6) || clean;
+  const chars = [...firstClause];
+  if (chars.length <= maxChars) return firstClause;
+  // For ASCII/EN text, avoid cutting mid-word
+  if (/^[\x20-\x7e]+$/.test(firstClause)) {
+    const words = firstClause.split(' ');
+    let out = '';
+    for (const w of words) {
+      const next = out ? `${out} ${w}` : w;
+      if (next.length > maxChars && out.length >= 8) break;
+      out = next;
+    }
+    return out || firstClause.slice(0, maxChars).trim();
+  }
+  return chars.slice(0, maxChars).join('').trim();
+}
+
+function buildStarterTestSuite(draft, options = {}) {
+  const rawAssetId = isText(draft?.asset?.id) ? draft.asset.id.trim() : 'my-first-judgment';
+  const normalizedAssetId = rawAssetId.startsWith('asset:') ? rawAssetId : `asset:${rawAssetId}`;
+  const version = isText(draft?.asset?.version) ? draft.asset.version.trim() : '0.1.0';
+  const judgments = Array.isArray(draft?.judgments) ? draft.judgments.filter(isObj) : [];
+  const relationships = Array.isArray(draft?.relationships) ? draft.relationships.filter(isObj) : [];
+  const requiredIds = judgments.map(j => j.id).filter(isText);
+
+  const closureAssertions = [];
+  if (relationships.length > 0) {
+    const targetIds = new Set();
+    for (const rel of relationships) {
+      if ((rel.kind === 'conflict' || rel.kind === 'qualify') && isText(rel.from) && isText(rel.to)) {
+        targetIds.add(rel.to);
+      }
+    }
+    for (const targetId of targetIds) {
+      const inbound = relationships.filter(r => r.to === targetId && (r.kind === 'conflict' || r.kind === 'qualify'));
+      const mustInclude = [...new Set([targetId, ...inbound.map(r => r.from)])];
+      const relTypes = [...new Set(inbound.map(r => r.kind))].sort();
+      closureAssertions.push({
+        name: `mandatory brake closure for ${targetId}`,
+        select_ids: [targetId],
+        must_include: mustInclude,
+        relationship_types: relTypes,
+      });
+    }
+  }
+  if (closureAssertions.length === 0 && requiredIds.length > 0) {
+    closureAssertions.push({
+      name: `selective read resolves ${requiredIds[0]}`,
+      select_ids: [requiredIds[0]],
+      must_include: [requiredIds[0]],
+    });
+  }
+
+  const contentAssertions = [];
+  const primary = judgments[0];
+  if (primary && isText(primary.id)) {
+    const posSnippet = extractStarterMatchSnippet(primary.statement);
+    if (posSnippet) {
+      contentAssertions.push({
+        name: `positive_prose retains core stance for ${primary.id}`,
+        judgment_id: primary.id,
+        scope: 'positive_prose',
+        must_contain: [posSnippet],
+      });
+    }
+    const rawPrimaryBoundary = typeof primary.boundaries === 'string'
+      ? primary.boundaries
+      : (isObj(primary.boundaries) ? primary.boundaries.statement
+        : (Array.isArray(primary.boundaries) && primary.boundaries.length > 0
+          ? (typeof primary.boundaries[0] === 'string' ? primary.boundaries[0] : primary.boundaries[0]?.statement)
+          : null));
+    const boundarySnippet = extractStarterMatchSnippet(rawPrimaryBoundary);
+    if (boundarySnippet) {
+      contentAssertions.push({
+        name: `judgment boundary preserved for ${primary.id}`,
+        judgment_id: primary.id,
+        scope: 'all',
+        must_contain: [boundarySnippet],
+      });
+    }
+  }
+
+  // Negative check across positive_prose: zero unfinished TODO scaffolds or hollow disclaimers
+  contentAssertions.push({
+    name: 'positive_prose rejects TODO placeholders and generic disclaimers',
+    judgment_id: '*',
+    scope: 'positive_prose',
+    case_insensitive: true,
+    must_not_contain: ['TODO:', 'for reference only', '仅供参考'],
+  });
+
+  // Out-of-scope / asset-level boundary check
+  const rawAssetBoundary = typeof draft?.boundaries === 'string'
+    ? draft.boundaries
+    : (Array.isArray(draft?.boundaries) && draft.boundaries.length > 0
+      ? (typeof draft.boundaries[0] === 'string' ? draft.boundaries[0] : draft.boundaries[0]?.statement)
+      : draft?.scope);
+  const assetScopeSnippet = extractStarterMatchSnippet(rawAssetBoundary);
+  if (assetScopeSnippet) {
+    contentAssertions.push({
+      name: 'asset-level boundary and out-of-scope declaration preserved',
+      judgment_id: '*',
+      scope: 'all',
+      must_contain: [assetScopeSnippet],
+    });
+  }
+
+  const catalogMaxBytes = Number.isInteger(QUALITY_CONTRACT?.catalog_routing?.catalog_array_target_budget_bytes)
+    ? QUALITY_CONTRACT.catalog_routing.catalog_array_target_budget_bytes
+    : 8192;
+
+  return {
+    schema: 'kdna.test-suite/1.1',
+    name: options?.name || `${rawAssetId} regression & boundary suite`,
+    description: 'Starter kdna.test-suite/1.1 verifying identity, required judgments, mandatory brake closure, positive prose, boundaries, out-of-scope limits, and catalog byte budget.',
+    asset_id: normalizedAssetId,
+    min_version: version,
+    required_judgment_ids: requiredIds,
+    closure_assertions: closureAssertions,
+    content_assertions: contentAssertions,
+    budget_assertions: {
+      catalog_max_bytes: catalogMaxBytes,
+    },
+  };
+}
+
 module.exports = {
   FORMAT,
   DRAFT_PATCH_FORMAT_11,
+  TRIAGE_DECISIONS_FORMAT,
   PATCH_ARRAY_ALLOWED_TARGETS,
   INIT_MODES,
   INIT_TEMPLATES,
@@ -5323,6 +5833,7 @@ module.exports = {
   checkVersionPairAlignment,
   inspectMethodComponents,
   scaffoldDraft,
+  buildStarterTestSuite,
   validateDraft,
   compileDraft,
   computeAdvisories,
@@ -5331,4 +5842,6 @@ module.exports = {
   exportDraftFromSource,
   auditDraftPatchRegressions,
   applyDraftPatch,
+  validateAndCompileTriageDecisions,
+  applyTriageDecisionsToDraft,
 };
