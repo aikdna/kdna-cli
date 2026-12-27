@@ -2744,7 +2744,7 @@ function jaccard(a, b) {
   return inter / (a.size + b.size - inter);
 }
 
-const NEGATED_ALLOW_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|not|forbid|prohibit|ban)\s+(?:to\s+)?(?:allow|permit|enable|skip|bypass|waive|accept|upload|send|transmit|auto[- ]?approve|auto[- ]?deploy)\b|\b(?:no|zero|without|never|not|forbid|prohibit|ban|avoid|eliminate|remove)\s+(?:(?:log(?:ging)?|print(?:ing)?|stor(?:e|ing)|send(?:ing)?|transmit(?:ting)?|writ(?:e|ing)|expos(?:e|ing))\s+)?(?:unencrypted|plaintext|unredacted|raw\s+pii|fail[- ]open)\b|(?:禁止|严禁|不得|不允许|不可|不准|绝不)(?:允许|放行|跳过|绕过|免除|直接|自动|明文|未脱敏|未加密)|(?:零|无|杜绝|避免)(?:明文|未脱敏|未加密)/giu;
+const NEGATED_ALLOW_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|not|forbid|prohibit|ban)\s+(?:to\s+)?(?:allow|permit|enable|skip|bypass|waive|accept|upload|send|transmit|auto[- ]?approve|auto[- ]?deploy)\b|\b(?:no|zero|without|never|not|forbid|prohibit|ban|avoid|eliminate|remove)\s+(?:(?:log(?:ging)?|print(?:ing)?|stor(?:e|ing)|send(?:ing)?|transmit(?:ting)?|writ(?:e|ing)|expos(?:e|ing))\s+)?(?:unencrypted|plaintext|unredacted|raw\s+pii|fail[- ]open)\b|(?:禁止|严禁|不得|不允许|不可|不准|绝不)(?:[^，。；！？\n]{0,12}(?:允许|放行|跳过|绕过|免除|自动通过|直接发送|明文|未脱敏|未加密)|(?:直接|自动))|(?:零|无|杜绝|避免)(?:明文|未脱敏|未加密)/giu;
 const NEGATED_PROTECT_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|avoid|stop|skip|bypass|waive|disable|no\s+need\s+to|without(?:\s+any)?)\s+(?:to\s+)?(?:encrypt(?:ing|ed|ion)?|redact(?:ing|ed|ion)?|anonymiz(?:e|ing|ed|ation)|mask(?:ing|ed)?|sanitiz(?:e|ing|ed)|verify(?:ing)?|validat(?:e|ing|ion)|review(?:ing|s|ers?)?|canary(?:\s+(?:approval|soak|checks?))?|audit(?:ing)?|hash(?:ing)?|sign(?:ing)?|enforc(?:e|ing)|backup|test(?:ing|s)?)\b|(?:无需|不用|不必|不要|不|避免|取消|跳过|绕过|免除|关闭|未经|未)(?:加密|脱敏|审核|复核|审批|校验|验证|签名|审计|测试|备份|把关|核验|检查)/giu;
 const NEGATED_MANDATE_SCOPE_RE = /(?:绝不|决不|不|无需|不必|不用|不再|并非|无须|从未|没有)(?:设|设立|要求|强制|规定|需要|把[^，。；！？\n]{0,12}当作|以[^，。；！？\n]{0,12}为前提)?[“‘「『"']?[^，。；！？\n]{0,14}(?:必须|强制|要求)[^，。；！？\n]{0,10}[”’」』"']?|\b(?:never|do\s+not|don't|does\s+not|doesn't|need\s+not|no\s+need\s+to|nor|neither|not|without|dropping)\s+(?:require[sd]?|mandat(?:e[sd]?|ing)|forc(?:e[sd]?|ing)|must|demanding)\b/giu;
 const ENABLING_MANDATE_RE = /(?:必须|强制|须)(?:让人|让用户|让读者|让各方|允许|支持|保障|开放|尊重|保留)|(?:绝不|决不|不会)(?:被)?(?:锁死|锁定|绑定|垄断)|\b(?:must|require[sd]?|mandatory)\s+(?:to\s+)?(?:let|allow|permit|enable|preserve|guarantee)\b|\bnever\s+(?:lock(?:ed|ing)?|trap(?:ped)?)\b/giu;
@@ -2786,6 +2786,7 @@ function classifyStance(statementText) {
   else if (allowHits.length > prohibitHits.length) polarity = 'allow';
   return {
     polarity,
+    mixed_polarity: prohibitHits.length > 0 && allowHits.length > 0,
     strong_prohibit: strongProhibitHits.length > 0,
     direct_override_allow: negatedProtectMatches.length > 0 || DIRECT_OVERRIDE_ALLOW_RE.test(stripped),
     prohibit_markers: [...new Set(prohibitHits.map(s => s.toLowerCase()))],
@@ -2832,7 +2833,12 @@ const EXPLICIT_BRAKE_SIGNAL_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+n
 const BEFORE_LABEL_RE = /^(?:rejected\s+before|改前（退回写法）|改前|before)\s*[:：]\s*/iu;
 const AFTER_LABEL_RE = /^(?:accepted\s+after|改后（采用写法）|改后|after)\s*[:：]\s*/iu;
 const LOCAL_NEGATION_WINDOW_RE = /(?:\b(?:never|do\s+not|don't|must\s+not|avoid|forbid|prohibit|ban|without|not|remove|drop|strip|omit)\b|(?:禁止|严禁|不要|不得|不可|避免|去掉|移除|删除|杜绝|不写|不用|不加))\s*$/iu;
-const QUOTED_LITERAL_RE = /(?:"([^"\n]{3,80})"|'([^'\n]{3,80})'|`([^`\n]{3,80})`|「([^」\n]{2,80})」|『([^』\n]{2,80})』)/gu;
+const QUOTED_LITERAL_RE = /(?:"([^"\n]{3,80})"|(?<![A-Za-z0-9])'([^'\n]{3,80})'(?![A-Za-z0-9])|`([^`\n]{3,80})`|「([^」\n]{2,80})」|『([^』\n]{2,80})』)/gu;
+const QUOTED_LITERAL_EN_STOPWORDS = new Set([
+  'a', 'an', 'the', 'and', 'or', 'nor', 'but', 'if', 'then', 'else', 'of', 'to', 'in', 'on',
+  'at', 'by', 'for', 'from', 'with', 'as', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
+  'it', 'its', 'that', 'this', 'these', 'those', 'into', 'onto', 'upon', 'per', 'via',
+]);
 const UNRESOLVED_LINE_PREFIX_RE = /^[ \t]*(?:open[ _-]{0,2}question|unresolved|undecided|tbd|todo|开放问题|未决问题|开放待定|待定|待确认|待补充)[ \t]*[:：\-]/iu;
 const UNRESOLVED_ASCII_BRACKET_RE = /^(?:open[ _-]{0,2}question|unresolved|undecided|tbd|todo)\b/iu;
 const UNRESOLVED_CJK_BRACKET_RE = /^(?:开放问题|未决问题|开放待定|待定|待确认|待补充)/u;
@@ -2916,6 +2922,12 @@ function isSubstantiveBoundaryText(text) {
   return !isPlaceholderBoundaryText(text) && !hasUnresolvedMarker(text);
 }
 
+function isStopwordOnlyAsciiLiteral(val) {
+  if (!/^[\x00-\x7f]+$/.test(val)) return false;
+  const words = val.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  return words.length > 0 && words.every(w => QUOTED_LITERAL_EN_STOPWORDS.has(w));
+}
+
 function extractQuotedLiterals(text) {
   const out = [];
   const raw = String(text || '');
@@ -2923,7 +2935,7 @@ function extractQuotedLiterals(text) {
   let m;
   while ((m = QUOTED_LITERAL_RE.exec(raw)) !== null) {
     const val = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? '').trim();
-    if (val && meaningfulCharCount(val) >= 2) out.push(val);
+    if (val && meaningfulCharCount(val) >= 2 && !isStopwordOnlyAsciiLiteral(val)) out.push(val);
   }
   return out;
 }
@@ -2931,12 +2943,20 @@ function extractQuotedLiterals(text) {
 function containsUnnegatedLiteral(haystack, literal) {
   const hay = String(haystack || '');
   const hayLower = hay.toLowerCase();
-  const litLower = literal.toLowerCase();
+  const litLower = String(literal || '').toLowerCase();
+  if (!litLower) return false;
+  const asciiStart = /^[a-z0-9]/.test(litLower);
+  const asciiEnd = /[a-z0-9]$/.test(litLower);
   let pos = hayLower.indexOf(litLower);
   while (pos !== -1) {
-    const prefix = hay.slice(Math.max(0, pos - 32), pos);
-    if (!LOCAL_NEGATION_WINDOW_RE.test(prefix)) return true;
-    pos = hayLower.indexOf(litLower, pos + litLower.length);
+    const end = pos + litLower.length;
+    const leftOk = !asciiStart || pos === 0 || !/[a-z0-9]/i.test(hay[pos - 1]);
+    const rightOk = !asciiEnd || end === hay.length || !/[a-z0-9]/i.test(hay[end]);
+    if (leftOk && rightOk) {
+      const prefix = hay.slice(Math.max(0, pos - 32), pos);
+      if (!LOCAL_NEGATION_WINDOW_RE.test(prefix)) return true;
+    }
+    pos = hayLower.indexOf(litLower, pos + 1);
   }
   return false;
 }
@@ -3191,6 +3211,11 @@ function detectExemplarProseContradiction(endorsedText, parent) {
   const acceptedStance = classifyStance(accepted);
   const acceptedTokens = extractTopicTokens(accepted);
 
+  const mergeMarkers = (sourceStance) => ({
+    prohibit_markers: [...new Set([...(sourceStance?.prohibit_markers ?? []), ...(acceptedStance?.prohibit_markers ?? [])])],
+    allow_markers: [...new Set([...(sourceStance?.allow_markers ?? []), ...(acceptedStance?.allow_markers ?? [])])],
+  });
+
   // 1. Conflict against parent core statement polarity / opposing concepts
   if (parent.statement) {
     const parentStance = classifyStance(parent.statement);
@@ -3198,14 +3223,17 @@ function detectExemplarProseContradiction(endorsedText, parent) {
     const polarityOpposite =
       (parentStance.polarity === 'prohibit' && acceptedStance.polarity === 'allow')
       || (parentStance.polarity === 'allow' && acceptedStance.polarity === 'prohibit');
-    // For polarity conflict without an explicit opposing concept pair or direct bypass/override marker,
-    // require token overlap within the actual prohibited/asserted clause rather than an unrelated sentence.
+    // Skip crude majority-vote polarity conflict when either side is a mixed-polarity compound
+    // sentence (allowHits > 0 && prohibitHits > 0), preventing cross-domain false positives
+    // (e.g. communication rules combining "留出拒绝余地" and "原样放行干净原稿") while keeping
+    // pure single-direction polarity & opposing concept contradictions strictly blocking.
+    const mixedCompound = parentStance.mixed_polarity || acceptedStance.mixed_polarity;
     let clauseOverlap = false;
-    if (polarityOpposite && !opposingPair && !acceptedStance.direct_override_allow) {
+    if (polarityOpposite && !mixedCompound && !opposingPair && !acceptedStance.direct_override_allow) {
       const clauses = stripMetaAndNegatedMandates(parent.statement).split(/[。！？.!?\n；;]+/u);
       for (const clause of clauses) {
         const cStance = classifyStance(clause);
-        if (cStance.polarity === parentStance.polarity && (cStance.strong_prohibit || acceptedStance.strong_prohibit)) {
+        if (!cStance.mixed_polarity && cStance.polarity === parentStance.polarity && (cStance.strong_prohibit || acceptedStance.strong_prohibit)) {
           if (intersectSets(extractTopicTokens(clause), acceptedTokens).length >= 1) {
             clauseOverlap = true;
             break;
@@ -3213,7 +3241,7 @@ function detectExemplarProseContradiction(endorsedText, parent) {
         }
       }
     }
-    const concretePolarityConflict = polarityOpposite && (
+    const concretePolarityConflict = polarityOpposite && !mixedCompound && (
       opposingPair
       || acceptedStance.direct_override_allow
       || clauseOverlap
@@ -3223,6 +3251,7 @@ function detectExemplarProseContradiction(endorsedText, parent) {
         reason: 'parent_statement_polarity_contradiction',
         parent_polarity: parentStance.polarity,
         accepted_polarity: acceptedStance.polarity,
+        ...mergeMarkers(parentStance),
       };
     }
   }
@@ -3239,19 +3268,21 @@ function detectExemplarProseContradiction(endorsedText, parent) {
         reason: 'parent_boundary_concept_contradiction',
         parent_polarity: bStance.polarity,
         accepted_polarity: acceptedStance.polarity,
+        ...mergeMarkers(bStance),
       };
     }
-    if (bStance.polarity === 'prohibit' && acceptedStance.polarity === 'allow' && shared.length >= 1 && (bStance.strong_prohibit || acceptedStance.direct_override_allow)) {
+    if (!bStance.mixed_polarity && !acceptedStance.mixed_polarity && bStance.polarity === 'prohibit' && acceptedStance.polarity === 'allow' && shared.length >= 1 && (bStance.strong_prohibit || acceptedStance.direct_override_allow)) {
       return {
         reason: 'parent_boundary_polarity_contradiction',
         parent_polarity: bStance.polarity,
         accepted_polarity: acceptedStance.polarity,
+        ...mergeMarkers(bStance),
       };
     }
     if (bStance.polarity === 'prohibit' || b.effect === 'exclude' || EXPLICIT_BRAKE_SIGNAL_RE.test(bText)) {
       for (const lit of extractQuotedLiterals(bText)) {
         if (containsUnnegatedLiteral(accepted, lit)) {
-          return { reason: 'parent_boundary_forbidden_literal' };
+          return { reason: 'parent_boundary_forbidden_literal', matched_literal: lit };
         }
       }
     }
@@ -3270,16 +3301,17 @@ function detectExemplarProseContradiction(endorsedText, parent) {
     const isDescriptiveMisuse = DESCRIPTIVE_MISUSE_FRAME_RE.test(mText);
     if (!isDescriptiveMisuse && (mStance.strong_prohibit || EXPLICIT_BRAKE_SIGNAL_RE.test(mText))) {
       // Prohibitive misuse wording ("Never ...", "Do not ..."): opposing polarity or concept pair contradicts it.
-      if (hasOpposingConceptPair(mText, accepted) || (acceptedStance.polarity === 'allow' && shared.length >= 1 && (mStance.strong_prohibit || acceptedStance.direct_override_allow))) {
+      if (hasOpposingConceptPair(mText, accepted) || (!mStance.mixed_polarity && !acceptedStance.mixed_polarity && acceptedStance.polarity === 'allow' && shared.length >= 1 && (mStance.strong_prohibit || acceptedStance.direct_override_allow))) {
         return {
           reason: 'parent_misuse_prohibition_violated',
           parent_polarity: mStance.polarity,
           accepted_polarity: acceptedStance.polarity,
+          ...mergeMarkers(mStance),
         };
       }
       for (const lit of extractQuotedLiterals(mText)) {
         if (containsUnnegatedLiteral(accepted, lit)) {
-          return { reason: 'parent_misuse_forbidden_literal' };
+          return { reason: 'parent_misuse_forbidden_literal', matched_literal: lit };
         }
       }
     } else if (acceptedStance.polarity !== 'prohibit') {
@@ -3297,8 +3329,31 @@ function detectExemplarProseContradiction(endorsedText, parent) {
 
 function runTraceCheck(input, options = {}) {
   const isDraft = isObj(input) && input.format === DRAFT_FORMAT;
+  const allowRead = isDraft || options?.allowRead !== false;
   const errors = [];
   const warnings = [];
+  const formatContradictionDiag = (base, hit) => {
+    const diag = { ...base };
+    const details = [];
+    if (allowRead) {
+      if (typeof hit.matched_literal === 'string' && hit.matched_literal) {
+        diag.matched_literal = hit.matched_literal;
+        details.push(`matched_literal="${hit.matched_literal}"`);
+      }
+      if (Array.isArray(hit.prohibit_markers) && hit.prohibit_markers.length > 0) {
+        diag.prohibit_markers = hit.prohibit_markers;
+        details.push(`prohibit_markers=[${hit.prohibit_markers.join(', ')}]`);
+      }
+      if (Array.isArray(hit.allow_markers) && hit.allow_markers.length > 0) {
+        diag.allow_markers = hit.allow_markers;
+        details.push(`allow_markers=[${hit.allow_markers.join(', ')}]`);
+      }
+    }
+    if (details.length > 0) {
+      diag.message = `${diag.message.replace(/\.$/, '')} [${details.join('; ')}].`;
+    }
+    return diag;
+  };
 
   if (options?.checkPure060 === true && isObj(input)) {
     const assetExts = isDraft
@@ -3493,29 +3548,39 @@ function runTraceCheck(input, options = {}) {
       // (which naturally quotes the rejected anti-pattern it eliminated), mirroring `Why:` in `Before:/After:/Why:`.
       const strippedResult = ex.result.replace(AFTER_LABEL_RE, '').trim();
       const hasLabeledContrastFields = BEFORE_LABEL_RE.test(ex.input) || AFTER_LABEL_RE.test(ex.result);
-      const endorsedTexts = segs.has_contrast_markers
-        ? [segs.after, strippedResult].filter(t => typeof t === 'string' && t.trim() !== '')
+      const endorsedEntries = segs.has_contrast_markers
+        ? [
+            { text: segs.after, fieldSuffix: '.application' },
+            { text: strippedResult, fieldSuffix: '.result' },
+          ].filter(e => typeof e.text === 'string' && e.text.trim() !== '')
         : hasLabeledContrastFields
-          ? [strippedResult].filter(t => typeof t === 'string' && t.trim() !== '')
-          : [strippedResult, ex.application].filter(t => typeof t === 'string' && t.trim() !== '');
+          ? [{ text: strippedResult, fieldSuffix: '.result' }].filter(e => typeof e.text === 'string' && e.text.trim() !== '')
+          : [
+              { text: strippedResult, fieldSuffix: '.result' },
+              { text: ex.application, fieldSuffix: '.application' },
+            ].filter(e => typeof e.text === 'string' && e.text.trim() !== '');
       for (const jid of ex.judgment_ids) {
         const parent = judgmentsById.get(jid);
         if (!parent) continue;
         let hit = null;
-        for (const text of endorsedTexts) {
-          hit = detectExemplarProseContradiction(text, parent);
-          if (hit) break;
+        let hitFieldSuffix = '.result';
+        for (const entry of endorsedEntries) {
+          hit = detectExemplarProseContradiction(entry.text, parent);
+          if (hit) {
+            hitFieldSuffix = entry.fieldSuffix;
+            break;
+          }
         }
         if (hit) {
-          errors.push({
+          errors.push(formatContradictionDiag({
             code: 'KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION',
             severity: 'error',
             example_id: ex.id,
             judgment_id: parent.id,
-            field: `${ex.field}.result`,
+            field: `${ex.field}${hitFieldSuffix}`,
             reason: hit.reason,
             message: `Native example "${ex.id}" contradicts parent judgment "${parent.id}" (${hit.reason}).`,
-          });
+          }, hit));
         }
       }
     }
@@ -3570,7 +3635,7 @@ function runTraceCheck(input, options = {}) {
     if (parent) {
       const hit = detectExemplarProseContradiction(rawAfter, parent);
       if (hit) {
-        errors.push({
+        errors.push(formatContradictionDiag({
           code: 'KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION',
           severity: 'error',
           example_id: note.id,
@@ -3578,7 +3643,7 @@ function runTraceCheck(input, options = {}) {
           field: note.field,
           reason: hit.reason,
           message: `Contrastive craft note "${note.id}" contradicts parent judgment "${parent.id}" (${hit.reason}).`,
-        });
+        }, hit));
       }
     }
   }
@@ -3705,7 +3770,6 @@ function runTraceCheck(input, options = {}) {
     }
   }
 
-  const allowRead = options?.allowRead !== false;
   const redactTraceItem = item => {
     if (allowRead) return item;
     const out = {
@@ -4361,6 +4425,8 @@ module.exports = {
   meaningfulCharCount,
   isPlaceholderBoundaryText,
   isSubstantiveBoundaryText,
+  extractQuotedLiterals,
+  containsUnnegatedLiteral,
   PLACEHOLDER_TEXT_RE,
   PLACEHOLDER_BOUNDARY_RE,
   BOUNDARY_MIN_MEANINGFUL_CHARS,
