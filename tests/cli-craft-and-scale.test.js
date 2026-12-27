@@ -766,14 +766,14 @@ function rewriteStoredZipEntry(zipBytes, entryName, replacementBytes) {
 test('bundled Core 0.38.0 + Read 0.14.0 live contracts: catalog_overview, deferred_summary, preserved closure constraints, doctor tuple, and pre-schema LOADER_VERSION_UNSUPPORTED', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-live-contracts-'));
   try {
-    // 1. Doctor reports exact 0.48.0 / 0.38.0 / 0.14.0 tuple as ok
+    // 1. Doctor reports exact 0.48.1 / 0.38.1 / 0.14.1 tuple as ok
     const docRes = runCli(['doctor']);
     assert.equal(docRes.status, 0, docRes.stdout + docRes.stderr);
     const doc = JSON.parse(docRes.stdout);
     assert.equal(doc.status, 'ok');
-    assert.equal(doc.packages.cli.version, '0.48.0');
-    assert.equal(doc.packages.core.version, '0.38.0');
-    assert.equal(doc.packages.read.version, '0.14.0');
+    assert.equal(doc.packages.cli.version, '0.48.1');
+    assert.equal(doc.packages.core.version, '0.38.1');
+    assert.equal(doc.packages.read.version, '0.14.1');
 
     // Create a rich asset via real CLI
     const draftPath = path.join(dir, 'live.draft.json');
@@ -826,7 +826,7 @@ test('bundled Core 0.38.0 + Read 0.14.0 live contracts: catalog_overview, deferr
     const valCode = valFutureJson.code ?? valFutureJson.reason ?? valFutureJson.diagnostics?.[0]?.code;
     assert.equal(valCode, 'LOADER_VERSION_UNSUPPORTED', JSON.stringify(valFutureJson));
     assert.match(valFuture.stdout, /99\.0\.0/);
-    assert.match(valFuture.stdout, /0\.38\.0/);
+    assert.match(valFuture.stdout, /0\.38\.1/);
 
     const readFuture = runCli(['read', futureAssetPath, '--mode', 'catalog', '--allow-read']);
     assert.equal(readFuture.status, 1);
@@ -1002,6 +1002,7 @@ test('release hygiene: changelog completeness gate passes on live repo and block
   assert.ok(live.documented.has('0.47.11'));
   assert.ok(live.documented.has('0.47.12'));
   assert.ok(live.documented.has('0.48.0'));
+  assert.ok(live.documented.has('0.48.1'));
 
   // Negative control: undocumented tag fails
   const missing = checkChangelog({ root: repoRoot, tags: ['0.46.0', '0.99.0'] });
@@ -1230,7 +1231,8 @@ test('CLI 0.47.5: --mode overview (plaintext & protected), --budget-strategy str
     assert.equal(compRun.status, 0, compRun.stdout + compRun.stderr);
     const compFull = JSON.parse(compRun.stdout);
     assert.equal(compFull.compact, 'kdna.read.compact/1.2.0');
-    assert.deepEqual(compFull.loaded_judgment_ids, ['j:01', 'j:02', 'j:03']);
+    assert.deepEqual(compFull.loaded_judgment_ids, ['j:01', 'j:03']);
+    assert.ok(compFull.related_judgments.some((r) => r.id === 'j:02'), 'support-only peer j:02 remains referenced as expandable summary');
     const compBytes = Buffer.byteLength(JSON.stringify(compFull), 'utf8');
 
     const strictOver = runCli(['read', plainAsset, '--mode', 'exact_selection', '--judgment-id', 'j:01', '--allow-read', '--compact', '--budget', String(Math.floor(compBytes * 0.75)), '--budget-strategy', 'strict']);

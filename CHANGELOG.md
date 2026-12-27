@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.48.1
+
+- Binds exact live companion packages `@aikdna/kdna-core@0.38.1` and `@aikdna/kdna-read@0.14.1` (7×–14.8× faster cold reads via eliminated uncompressed STORED frame syscall loops, profiled lossless read-path speedups, EN catalog `when` cue word weighting, `24 MiB` Read ceiling, `Symbol.for` shared side-channel WeakMaps, and C1/C2/C3 slimmed `exact_selection` with monotonic degrade floors).
+- Moves volatile `request_id` and `snapshot_id` to the JSON tail and bottom `human` footer for prompt-cache prefix stability (zero degrade drift), emits explicit `truncated` / `omitted_fields` / conditional `full_read_hint`, adds `--include-examples` on `exact_selection`, and aligns `source-input`, `protect`, and `resolve` to the unified `16 MiB` single-file / `24 MiB` total ceiling with fail-closed ZIP pre-scanner hardening.
+- Upgrades `kdna lint` (calibrated `--closure` byte estimation, 1-hop hub & 2–3 ID joint blast-radius warnings, `top_amplifying_edges`, boundary/placeholder & `highest_question_form` craft gates, and `--trace-check` negation/contrastive fixes), upgrades `kdna test --suite` to `kdna.test-suite/1.1` with ReDoS-safe regex guards and `budget_assertions`, adds `kdna diff --compact` and `--structural-parity`, and fixes Quickstart `--all` scope docs.
+
 ## 0.48.0
 
 - Binds exact live companion packages `@aikdna/kdna-core@0.38.0` and `@aikdna/kdna-read@0.14.0` (Container `0.6.0`, Step 1 `catalog` routing cues `when`/`section`/sparse brake flags, and slimmed `compactReadResult` closure payloads preserving the full RFC-0005 Tier-0 safety floor).
