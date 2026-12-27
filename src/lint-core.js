@@ -1822,7 +1822,7 @@ function hasOpposingConceptPair(stmtA, stmtB) {
 // ---- Deterministic Trace-Check Static Lint (`kdna lint --trace-check`) --------------
 
 const PLACEHOLDER_TEXT_RE = /^(?:todo\b.*|tbd\b.*|n\/?a|none|placeholder|fixme\b.*|xxx+|\.+|-+|待补充.*|待定.*|暂无.*|略)$/iu;
-const PLACEHOLDER_BOUNDARY_RE = /^(?:无|暂无|没有|不适用|略|待补充|待定|none|n\/?a|nil|null|tbd|todo|placeholder|fixme|xxx+|\.+|-+|—+)[.。!！?？;；:：,\s]*$/iu;
+const PLACEHOLDER_BOUNDARY_RE = /^(?:无|暂无|没有|不适用|略|待补充|待定|none|n\/?a|nil|null|tbd|todo|placeholder|fixme|xxx+|\.+|-+|—+)$/iu;
 const BOUNDARY_MIN_MEANINGFUL_CHARS = 6;
 const EXPLICIT_BRAKE_SIGNAL_RE = /\b(?:never|do\s+not|don't|must\s+not|shall\s+not|cannot|can't|forbid|forbidden|prohibit|prohibited|ban|banned|reject|rejected|refuse|refused|block|blocked|deny|denied|stop|halt|avoid|unless|except|instead\s+of|rather\s+than)\b|(?:绝不|不要|不得|不允许|不可|不准|禁止|严禁|拒绝|阻断|停用|停止|避免|除非|除了|宁可|而不是)/iu;
 const BEFORE_LABEL_RE = /^(?:rejected\s+before|改前（退回写法）|改前|before)\s*[:：]\s*/iu;
@@ -1884,11 +1884,26 @@ function meaningfulCharCount(text) {
   return matches ? matches.length : 0;
 }
 
+const TRAILING_BOUNDARY_PUNCT = new Set(['.', '。', '!', '！', '?', '？', ';', '；', ':', '：', ',']);
+
+function stripTrailingBoundaryPunctuation(str) {
+  let end = str.length;
+  while (end > 0) {
+    const ch = str[end - 1];
+    if (TRAILING_BOUNDARY_PUNCT.has(ch) || /\s/u.test(ch)) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return str.slice(0, end).trim();
+}
+
 function isPlaceholderBoundaryText(text) {
   const raw = String(text ?? '').trim();
   if (!raw) return true;
   if (PLACEHOLDER_TEXT_RE.test(raw) || PLACEHOLDER_BOUNDARY_RE.test(raw)) return true;
-  const stripped = raw.replace(/[.。!！?？;；:：,\s]+$/gu, '').trim();
+  const stripped = stripTrailingBoundaryPunctuation(raw);
   if (!stripped || PLACEHOLDER_TEXT_RE.test(stripped) || PLACEHOLDER_BOUNDARY_RE.test(stripped)) return true;
   return meaningfulCharCount(raw) < BOUNDARY_MIN_MEANINGFUL_CHARS;
 }
