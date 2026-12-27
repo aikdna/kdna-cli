@@ -1934,6 +1934,15 @@ function buildHubManifest({
   if (typeof version !== 'string' || !HUB_SEMVER_RE.test(version)) {
     return fail('KDNA_HUB_MANIFEST_INVALID', 'invalid_version', `Container version "${version ?? ''}" must be valid SemVer.`);
   }
+  if (version.includes('-')) {
+    const stableSuggestion = version.slice(0, version.indexOf('-'));
+    return fail(
+      'KDNA_HUB_MANIFEST_INVALID',
+      'prerelease_version_forbidden',
+      `Container version "${version}" contains a prerelease suffix and cannot be submitted to the public KDNA Hub catalog. Bump asset.version to a stable MAJOR.MINOR.PATCH release (e.g. "${stableSuggestion}") before running \`kdna hub-manifest\`.`,
+      { version },
+    );
+  }
   const assetUid = outerManifest?.asset_uid ?? decl?.asset_uid ?? null;
 
   const judgmentCount = catalog.length;

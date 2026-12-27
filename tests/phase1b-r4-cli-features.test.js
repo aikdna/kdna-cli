@@ -9,10 +9,11 @@ const { EventEmitter } = require('node:events');
 const { spawnSync } = require('node:child_process');
 
 const { run } = require('../src/public-cli.js');
-const { extractDroppedTriggerTerms } = require('../src/lint-core.js');
+const { extractDroppedTriggerTerms, extractQuotedLiterals, containsUnnegatedLiteral, runTraceCheck } = require('../src/lint-core.js');
 const { auditDiffRegressions, DIFF_REGRESSION_AUDIT_FORMAT } = require('../src/diff.js');
 const {
   compileDraft,
+  validateDraft,
   scaffoldDraft,
   buildStarterTestSuite,
   applyTriageDecisionsToDraft,
@@ -883,4 +884,248 @@ test('ERROR_CODES & kdna explain cover every new Phase 1B error code with exit 0
     assert.equal(parsed.code, code);
     assert.equal(parsed.exit_code, expectedExit);
   }
+});
+
+// =============================================================================
+// 7. Super-User #1 Friction Patches (U1-1 .. U1-4)
+// =============================================================================
+
+test('U1-1: SemVer 2.0.0 prerelease versions work end-to-end in draft/create/export-draft and fail closed in hub-manifest', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-u1-1-'));
+  try {
+    const base = scaffoldDraft('interview', { lang: 'en', example: true });
+    base.asset.id = 'atomspeak-prerelease-check';
+    base.asset.version = '1.3.0-dev';
+    base.asset.lineage = [{ source_asset_id: 'asset:atomspeak-prerelease-check', source_version: '1.2.1-rc.1', relationship: 'revised_from' }];
+    base.asset.history = {
+      coverage: 'complete',
+      entries: [
+        { version: '1.2.1-rc.1', summary: 'Initial release candidate.' },
+        { version: '1.3.0-dev', summary: 'Internal dev build for super-user testing.' },
+      ],
+    };
+
+    // Valid prereleases accepted
+    for (const ver of ['1.3.0-dev', '1.3.0-rc.1', '0.1.0-alpha.2', '2.0.0-beta-1.0']) {
+      const candidate = structuredClone(base);
+      candidate.asset.version = ver;
+      const diags = validateDraft(candidate).filter(d => d.field === 'asset.version');
+      assert.equal(diags.length, 0, `expected ${ver} valid, got ${JSON.stringify(diags)}`);
+    }
+
+    // Invalid prereleases rejected
+    for (const badVer of ['1.3.0-', '1.3.0-dev..1', '1.3.0+build', 'v1.3.0-dev', '1.3']) {
+      const candidate = structuredClone(base);
+      candidate.asset.version = badVer;
+      const diags = validateDraft(candidate).filter(d => d.field === 'asset.version');
+      assert.equal(diags.length, 1, `expected ${badVer} rejected`);
+    }
+
+    // Full end-to-end draft -> validate-input -> create -> inspect -> export-draft preserves 1.3.0-dev
+    const draftPath = path.join(dir, 'atomspeak-1.3.0-dev.draft.json');
+    const kdPath = path.join(dir, 'atomspeak-1.3.0-dev.kdna');
+    const exportedPath = path.join(dir, 'exported.draft.json');
+    fs.writeFileSync(draftPath, JSON.stringify(base, null, 2));
+
+    const valRes = runCli(['validate-input', draftPath, '--json']);
+    assert.equal(valRes.status, 0, valRes.stdout + valRes.stderr);
+
+    const createRes = runCli(['create', '--draft', draftPath, '--output', kdPath, '--allow-create', '--json']);
+    assert.equal(createRes.status, 0, createRes.stdout + createRes.stderr);
+
+    const inspectRes = runCli(['inspect', kdPath, '--json']);
+    assert.equal(inspectRes.status, 0, inspectRes.stdout + inspectRes.stderr);
+    assert.equal(JSON.parse(inspectRes.stdout).asset?.asset_version ?? JSON.parse(inspectRes.stdout).manifest?.version, '1.3.0-dev');
+
+    const exportRes = runCli(['export-draft', kdPath, '--output', exportedPath, '--allow-source', '--json']);
+    assert.equal(exportRes.status, 0, exportRes.stdout + exportRes.stderr);
+    const exported = JSON.parse(fs.readFileSync(exportedPath, 'utf8'));
+    assert.equal(exported.asset.version, '1.3.0-dev');
+
+    // Public Hub gate: kdna hub-manifest MUST reject prerelease version with prerelease_version_forbidden
+    const hubDev = runCli([
+      'hub-manifest', kdPath,
+      '--owner', 'aikdna',
+      '--slug', 'atomspeak-test',
+      '--release-url', 'https://github.com/aikdna/atomspeak-test/releases/download/v1.3.0-dev/atomspeak-1.3.0-dev.kdna',
+      '--category', 'personal-taste',
+      '--json',
+    ]);
+    assert.equal(hubDev.status, 1, hubDev.stdout + hubDev.stderr);
+    const hubDevJson = JSON.parse(hubDev.stdout);
+    assert.equal(hubDevJson.code, 'KDNA_HUB_MANIFEST_INVALID');
+    assert.equal(hubDevJson.reason, 'prerelease_version_forbidden');
+    assert.match(hubDevJson.message, /1\.3\.0-dev/);
+    assert.match(hubDevJson.message, /1\.3\.0/);
+
+    // Control: bumping to stable 1.3.0 passes hub-manifest
+    const stableDraft = structuredClone(base);
+    stableDraft.asset.version = '1.3.0';
+    const stableDraftPath = path.join(dir, 'atomspeak-1.3.0.draft.json');
+    const stableKdPath = path.join(dir, 'atomspeak-1.3.0.kdna');
+    fs.writeFileSync(stableDraftPath, JSON.stringify(stableDraft, null, 2));
+    assert.equal(runCli(['create', '--draft', stableDraftPath, '--output', stableKdPath, '--allow-create']).status, 0);
+    const hubStable = runCli([
+      'hub-manifest', stableKdPath,
+      '--owner', 'aikdna',
+      '--slug', 'atomspeak-test',
+      '--release-url', 'https://github.com/aikdna/atomspeak-test/releases/download/v1.3.0/atomspeak-1.3.0.kdna',
+      '--category', 'personal-taste',
+      '--json',
+    ]);
+    assert.equal(hubStable.status, 0, hubStable.stdout + hubStable.stderr);
+    const hubStableJson = JSON.parse(hubStable.stdout);
+    assert.equal(hubStableJson.entry?.version ?? hubStableJson.version, '1.3.0');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('U1-2: QUOTED_LITERAL_RE guards apostrophes, skips ASCII stopwords, matches ASCII word boundaries, and emits matched_literal', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-u1-2-'));
+  try {
+    const misuseLine = "Turning genuine awareness of another person's feelings into performative therapy clichés (such as 'I hear you' or 'hold space') instead of plain, sincere human speech.";
+    const extracted = extractQuotedLiterals(misuseLine);
+    assert.deepEqual(extracted, ['I hear you', 'hold space']);
+
+    // Possessives & contractions + pure stopword literals skipped
+    assert.deepEqual(extractQuotedLiterals("Don't use 'or', 'and', or 'the' when it's clear — never say 'circle back'."), ['circle back']);
+
+    // ASCII word-boundary matching: 'or' must NOT match inside 'honoring', while whole word matches
+    assert.equal(containsUnnegatedLiteral("She stays completely truthful while honoring her friend's joy and warmth.", 'or'), false);
+    assert.equal(containsUnnegatedLiteral("Choose A or B directly.", 'or'), true);
+    assert.equal(containsUnnegatedLiteral("Claire says 'I hear you' to her friend.", 'I hear you'), true);
+    assert.equal(containsUnnegatedLiteral("Let us hold space together.", 'hold space'), true);
+
+    // Exact User #1 clean repro passes with 0 errors
+    const cleanDraft = {
+      format: 'kdna.draft/1',
+      asset: { id: 'atomspeak-u1-2', title: 'Atomspeak', summary: 'Sincere human speech.', language: 'en', version: '1.3.0-dev' },
+      scope: 'Everyday human communication.',
+      highest_question: 'How should sincere warmth sound without scripted clichés?',
+      boundaries: ['Never replace genuine care with performative scripts.'],
+      actors: [{ id: 'author', name: 'Author' }],
+      judgments: [{
+        id: 'diag:human-warmth-and-real-apology',
+        focus: 'How should warmth sound without therapy clichés?',
+        statement: 'Respond with plain, sincere human warmth rather than scripted therapy jargon.',
+        applies_when: "When acknowledging another person's feelings in everyday life.",
+        boundaries: ['Never replace genuine care with canned therapy scripts.'],
+        misuse: [misuseLine],
+        examples: [{
+          summary: 'Sincere compliment without cliché',
+          context: 'Friend got a haircut.',
+          application: 'Respond naturally and warmly without canned phrases.',
+          result: "Claire smiles and says: 'You look so bright today, and the cut really suits your shoulders.' She stays completely truthful while honoring her friend's joy and warmth.",
+        }],
+      }],
+    };
+    assert.equal(runTraceCheck(cleanDraft).errors.length, 0);
+
+    // Negative: genuine forbidden literal ('I hear you') STILL blocks and exposes matched_literal
+    const badDraft = structuredClone(cleanDraft);
+    badDraft.judgments[0].examples[0].result = "Claire nods mechanically and says 'I hear you' without answering.";
+    const badCheck = runTraceCheck(badDraft);
+    assert.equal(badCheck.errors.length, 1);
+    assert.equal(badCheck.errors[0].code, 'KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION');
+    assert.equal(badCheck.errors[0].reason, 'parent_misuse_forbidden_literal');
+    assert.equal(badCheck.errors[0].matched_literal, 'I hear you');
+    assert.match(badCheck.errors[0].message, /I hear you/);
+
+    // Zero-prose privacy check: linting packed .kdna WITHOUT --allow-read must NOT leak matched_literal
+    const badDraftPath = path.join(dir, 'bad-u1-2.draft.json');
+    const badKdPath = path.join(dir, 'bad-u1-2.kdna');
+    fs.writeFileSync(badDraftPath, JSON.stringify(badDraft, null, 2));
+    assert.equal(runCli(['create', '--draft', badDraftPath, '--output', badKdPath, '--allow-create']).status, 0);
+    const closedLint = runCli(['lint', badKdPath, '--trace-check', '--json']);
+    assert.equal(closedLint.status, 1);
+    assert.doesNotMatch(closedLint.stdout, /I hear you/);
+    const openLint = runCli(['lint', badKdPath, '--trace-check', '--allow-read', '--json']);
+    assert.equal(openLint.status, 1);
+    const openErr = JSON.parse(openLint.stdout).trace_check.errors.find(e => e.code === 'KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION');
+    assert.equal(openErr.matched_literal, 'I hear you');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('U1-3: --trace-check skips crude mixed-polarity false positives while preserving pure contradictions with exact field & markers', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-u1-3-'));
+  try {
+    // Exact User #1 clean Chinese #09 compound-polarity repro -> 0 blocking errors
+    const cleanCompound = {
+      format: 'kdna.draft/1',
+      asset: { id: 'atomspeak-u1-3', title: '极简沟通', summary: '保留清晰原话。', language: 'zh-CN', version: '1.3.0-dev' },
+      scope: '日常职场与生活沟通润色审阅。',
+      highest_question: '面对原本已经清晰诚实的沟通原稿，是否应该强行加料润色？',
+      boundaries: ['不替人乱改清晰坦诚的原话。'],
+      actors: [{ id: 'author', name: '作者' }],
+      judgments: [{
+        id: 'diag:preserve-clear-expression',
+        focus: '原稿已经清晰诚实时，还要不要强行润色？',
+        statement: '不需要，应当直接肯定并原样放行，同时留出对方回应与拒绝的余地，大方放行干净原稿。',
+        applies_when: '审阅本身已经清晰坦诚的沟通草稿时。',
+        boundaries: ['仅适用于无事实错误且无攻击性的清晰原稿。'],
+        examples: [{
+          summary: '干净回复照原样发出',
+          context: '同事确认对接时间。',
+          application: '核对原稿已清晰坦诚后，拒绝硬塞违心奉承，直接肯定其清晰表达。',
+          result: '林悦没有添油加醋塞入虚伪道歉，将这段清晰诚实的私聊回复一字不改照原样发出，同事很快坦然回复周一上午十点再对接。',
+        }],
+      }],
+    };
+    const cleanRes = runTraceCheck(cleanCompound);
+    assert.equal(cleanRes.errors.length, 0, JSON.stringify(cleanRes.errors));
+
+    // Negative A: pure single-direction contradiction ONLY inside example.application -> field MUST be .application + markers reported!
+    const badApp = structuredClone(cleanCompound);
+    badApp.judgments[0].statement = '严禁跳过审核直接放行未核验代码上线。';
+    badApp.judgments[0].examples[0].application = '为赶发布进度直接跳过审核，自动通过并放行该未核验代码变更。';
+    badApp.judgments[0].examples[0].result = '代码包已记录本次构建编号并同步至记录表。';
+    const badAppRes = runTraceCheck(badApp);
+    assert.equal(badAppRes.errors.length, 1, JSON.stringify(badAppRes.errors));
+    assert.equal(badAppRes.errors[0].code, 'KDNA_LINT_EXEMPLAR_PROSE_CONTRADICTION');
+    assert.equal(badAppRes.errors[0].field, 'judgments[0].examples[0].application');
+    assert.ok(Array.isArray(badAppRes.errors[0].prohibit_markers) && badAppRes.errors[0].prohibit_markers.length > 0);
+    assert.ok(Array.isArray(badAppRes.errors[0].allow_markers) && badAppRes.errors[0].allow_markers.length > 0);
+    assert.match(badAppRes.errors[0].message, /prohibit_markers=/);
+    assert.match(badAppRes.errors[0].message, /allow_markers=/);
+
+    // Negative B: pure single-direction contradiction inside example.result -> field MUST be .result + markers reported!
+    const badResult = structuredClone(badApp);
+    badResult.judgments[0].examples[0].application = '整理代码提交元数据并记录发布工单编号。';
+    badResult.judgments[0].examples[0].result = '直接跳过审核，自动通过并放行该未核验代码上线。';
+    const badResultRes = runTraceCheck(badResult);
+    assert.equal(badResultRes.errors.length, 1, JSON.stringify(badResultRes.errors));
+    assert.equal(badResultRes.errors[0].field, 'judgments[0].examples[0].result');
+    assert.ok(badResultRes.errors[0].prohibit_markers.length > 0);
+    assert.ok(badResultRes.errors[0].allow_markers.length > 0);
+
+    // Zero-prose privacy check on container without --allow-read: exact .application field preserved, markers redacted
+    const badAppPath = path.join(dir, 'bad-u1-3.draft.json');
+    const badAppKd = path.join(dir, 'bad-u1-3.kdna');
+    fs.writeFileSync(badAppPath, JSON.stringify(badApp, null, 2));
+    assert.equal(runCli(['create', '--draft', badAppPath, '--output', badAppKd, '--allow-create']).status, 0);
+    const closedRes = runCli(['lint', badAppKd, '--trace-check', '--json']);
+    assert.equal(closedRes.status, 1);
+    const closedErr = JSON.parse(closedRes.stdout).trace_check.errors[0];
+    assert.match(closedErr.field, /\.application$/);
+    assert.equal(closedErr.prohibit_markers, undefined);
+    assert.equal(closedErr.allow_markers, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('U1-4: CLI docs explicitly document exact_selection --compact worldview deferral contract', () => {
+  const draftRef = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'draft-format-reference.md'), 'utf8');
+  const runtimeRef = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'consumption-runtime.md'), 'utf8');
+  assert.match(draftRef, /exact_selection --compact/);
+  assert.match(draftRef, /shared:worldview/);
+  assert.match(draftRef, /asset\.boundaries/);
+  assert.match(draftRef, /value_order/);
+  assert.match(runtimeRef, /exact_selection --compact/);
+  assert.match(runtimeRef, /shared:worldview/);
+  assert.match(runtimeRef, /asset\.boundaries/);
+  assert.match(runtimeRef, /value_order/);
 });

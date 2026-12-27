@@ -20,7 +20,12 @@ kdna read --assets ./work.zh-CN.kdna,./work.en.kdna \
 
 Catalog is metadata; `overview` (`kdna.read.overview/1.0.0`) delivers bounded
 orientation, sections, worldview, `value_order`, boundaries/misuse, conflicts,
-and deferred target counts in a single call. `--all` reads every judgment in
+and deferred target counts in a single call. In `exact_selection --compact`,
+`shared:worldview` is deferred by default to control per-turn payload size
+(expand on demand via `--expand-target`); authors who need a global hard
+boundary to appear unconditionally on every single-judgment selection should
+place it in `asset.boundaries`, `asset.misuse`, or `value_order` rather than
+only in `worldview`. `--all` reads every judgment in
 one step for compact works (`<= 25` judgments and `<= 32 KiB` default
 `--max-all-bytes`); larger works use the two-step `catalog` ->
 `exact_selection` workflow. `--budget` defaults to `1000000`

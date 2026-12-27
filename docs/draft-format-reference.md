@@ -43,7 +43,7 @@ kdna draft-patch exported.draft.json --patch changes.patch.json --output next.dr
 | `boundaries` | Yes | Asset-level limits (`string`, `{ statement, effect? }`, non-empty array of those, or `null`; `effect`: `limit` \| `exclude` \| `out_of_domain`). |
 | `exceptions` | No | Asset-level conditional exceptions `[{ when, statement?, then?: "waive" \| "replace_boundary", replace_boundary? }]` (requires non-empty `boundaries`). |
 | `misuse` | No | `string[]` listing foreseeable misuse warnings at the asset level. |
-| `worldview` | No | `string[]` declaring shared premises (`shared_declarations` kind `worldview`). |
+| `worldview` | No | `string[]` declaring shared premises (`shared_declarations` kind `worldview`). Note: deferred by default in `exact_selection --compact` (see note below). |
 | `value_order` | No | `string[]` declaring ranked priorities (`shared_declarations` kind `value_order`). |
 | `sources` | No | Evidence/source records `[{ id, name?, title?, identity, version?, uri?, digest?, source_kind?, anchor?, lineage? }]`. |
 | `sections` | No | Topic/chapter grouping (`topics` navigation) `[{ id?, number?, title, range?, judgments: string[] }]` (see §4). |
@@ -51,11 +51,13 @@ kdna draft-patch exported.draft.json --patch changes.patch.json --output next.dr
 | `judgments` | Yes | Non-empty array of authored judgment units (see §5). |
 | `timestamp` | No | ISO-8601 UTC `"Z"` timestamp used for `created_at` (if omitted on `asset`) and `updated_at`; defaults to current UTC time. |
 
+> **Consumption projection contract (`exact_selection --compact` & `worldview`)**: To keep single-turn payloads lean, `kdna read --mode exact_selection --compact` defers `shared:worldview` by default (while keeping `boundaries`, `misuse`, and `value_order` inline). Put any global hard boundary or invariant that **must** be visible on every single-judgment selection into `boundaries` (`asset.boundaries`), `misuse` (`asset.misuse`), or `value_order`—do not place it solely in `worldview`.
+
 ---
 
 ## 3. `asset` Object Fields
 
-Required keys: `id` (lowercase slug `[a-z0-9][a-z0-9._-]*`), `title`, `summary`, `language` (e.g. `"en"`, `"zh-CN"`), and `version` (`MAJOR.MINOR.PATCH`).
+Required keys: `id` (lowercase slug `[a-z0-9][a-z0-9._-]*`), `title`, `summary`, `language` (e.g. `"en"`, `"zh-CN"`), and `version` (SemVer 2.0.0: `MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-prerelease`, e.g. `"1.3.0-dev"` / `"1.3.0-rc.1"` for internal candidates; `kdna hub-manifest` refuses prerelease suffixes for public Hub publication).
 
 Optional keys:
 

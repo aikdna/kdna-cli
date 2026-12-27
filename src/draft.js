@@ -46,6 +46,7 @@ const utf8Encoder = new TextEncoder();
 const FORMAT = 'kdna.draft/1';
 const MIN_LOADER_VERSION_FLOOR = '0.37.11';
 const SLUG = /^[a-z0-9][a-z0-9._-]*$/;
+const SEMVER_PRERELEASE_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const QUALITY_CONTRACT = require('../schema/quality-contract.json');
@@ -1498,7 +1499,7 @@ function validateDraft(draft) {
     need('asset.title', a.title, 'a title');
     need('asset.summary', a.summary, 'a one-sentence summary');
     need('asset.language', a.language, 'a language tag', '"en"');
-    if (need('asset.version', a.version, 'a semantic version', '"0.1.0"') && !/^\d+\.\d+\.\d+$/.test(a.version)) out.push(diag('asset.version', 'invalid_value', 'asset.version must be MAJOR.MINOR.PATCH.', 'Use e.g. "0.1.0".'));
+    if (need('asset.version', a.version, 'a semantic version', '"0.1.0"') && !SEMVER_PRERELEASE_RE.test(a.version)) out.push(diag('asset.version', 'invalid_value', 'asset.version must be valid SemVer (MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-prerelease).', 'Use e.g. "0.1.0", "1.3.0-dev", or "1.3.0-rc.1".'));
     if (a.asset_uid !== undefined) {
       if (!isText(a.asset_uid) || !isCoreIdentifier(a.asset_uid)) {
         out.push(diag('asset.asset_uid', 'invalid_value', 'asset.asset_uid must be a valid Core Identifier (non-empty string <= 256 UTF-8 bytes without control characters).', 'Use e.g. "uid:my-work-2026" or omit asset.asset_uid to default to "uid:<asset.id>".'));
@@ -2978,7 +2979,7 @@ const COUNT_WORDS = Object.freeze({
 });
 
 function isVersionAbove100(version) {
-  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(version || '').trim());
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(String(version || '').trim());
   if (!m) return false;
   const major = Number(m[1]), minor = Number(m[2]), patch = Number(m[3]);
   return major > 1 || (major === 1 && (minor > 0 || patch > 0));
@@ -3750,7 +3751,7 @@ function exportDraftFromSource(sourceBundle, options = {}) {
       ...(isText(manifest.description) ? { description: manifest.description } : {}),
       ...(Array.isArray(manifest.keywords) && manifest.keywords.length > 0 ? { keywords: [...manifest.keywords] } : {}),
       language: Array.isArray(manifest.languages) && isText(manifest.languages[0]) ? manifest.languages[0] : 'en',
-      version: /^\d+\.\d+\.\d+$/.test(String(manifest.version || '')) ? manifest.version : '0.1.0',
+      version: SEMVER_PRERELEASE_RE.test(String(manifest.version || '')) ? manifest.version : '0.1.0',
       ...(isText(manifest.judgment_version) && manifest.judgment_version !== manifest.version ? { judgment_version: manifest.judgment_version } : {}),
       ...(isText(manifest.created_at) ? { created_at: manifest.created_at } : {}),
       ...(isObj(manifest.license) && isText(manifest.license.identifier)

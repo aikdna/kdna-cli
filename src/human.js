@@ -780,7 +780,7 @@ const ERROR_CODES = Object.freeze({
   KDNA_HUB_MANIFEST_INVALID: {
     category: 'authoring',
     exit_code: 1,
-    summary: '`kdna hub-manifest` could not generate a valid `kdna.hub.entry/1` submission manifest (invalid URL/flag, protected container, size outside 1 KiB..16 MiB, missing provenance sources for curated-reference, or policy violation).',
+    summary: '`kdna hub-manifest` could not generate a valid `kdna.hub.entry/1` submission manifest (invalid URL/flag, prerelease version suffix, protected container, size outside 1 KiB..16 MiB, missing provenance sources for curated-reference, or policy violation).',
     next: 'Fix the reported field, use an immutable HTTPS release URL on github.com/raw.githubusercontent.com/objects.githubusercontent.com/dl.aikdna.com, and retry.',
   },
   KDNA_HUB_MANIFEST_LINT_FAILED: {
