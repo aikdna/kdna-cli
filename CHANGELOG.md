@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.49.0
+
+- Binds exact live companion packages `@aikdna/kdna-core@0.39.0` and `@aikdna/kdna-read@0.15.0` (default RFC-0024 Tier-1 `deflate-raw` plaintext Container `0.6.0` framing with `--uncompressed` / `--compression none` opt-out, SHA-256-verified plaintext local read-only index cache, `64 MiB` aggregate decoded ceiling / `100k` collection bounds, and `schema/quality-contract.json` `1.1.0`).
+- Ships Phase 1A R4 offline authoring tools: `kdna lint --catalog-preview` (with Tier B `KDNA_CRAFT_WHEN_TRUNCATED_TRIGGER` / `KDNA_CRAFT_WHEN_DUPLICATE_PREFIX` advisories and `9===9` `IMPLEMENTED_CRAFT_RULE_IDS` parity lock), `kdna review --stage-a` / `--diff-against` (`kdna.review.stage-a/1`, `kdna.review.diff/1`, encrypted baseline support, ZH `Intl.Segmenter` `dropped_terms` tokenization), `kdna draft-patch` `kdna.draft-patch/1.1` (`--dry-run` and G1–G5 `KDNA_PATCH_REGRESSION_GUARD`), `kdna diff --audit-regression [--fail-on-regression]`, `kdna triage-apply`, and `kdna init --with-suite [--bilingual]`.
+- Ships super-user ergonomics (`U1-1..U1-4`): SemVer 2.0.0 prerelease suffix support in draft/export/extract-trace (still fail-closed in `kdna hub-manifest`), possessive/contraction-safe `--trace-check` quoted literals and mixed-polarity compound-sentence handling with exact triggering field reporting, and documented `exact_selection --compact` `shared:worldview` deferral contract.
+
 ## 0.48.1
 
 - Binds exact live companion packages `@aikdna/kdna-core@0.38.1` and `@aikdna/kdna-read@0.14.1` (7×–14.8× faster cold reads via eliminated uncompressed STORED frame syscall loops, profiled lossless read-path speedups, EN catalog `when` cue word weighting, `24 MiB` Read ceiling, `Symbol.for` shared side-channel WeakMaps, and C1/C2/C3 slimmed `exact_selection` with monotonic degrade floors).

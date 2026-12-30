@@ -2,7 +2,7 @@
   "format": "kdna.consumer-exact-binding/1",
   "implementation": {
     "name": "@aikdna/kdna-cli",
-    "version": "0.48.1"
+    "version": "0.49.0"
   },
   "tuple": {
     "container": "0.6.0",
@@ -20,41 +20,41 @@
     {
       "file": "sections/contract.json",
       "bytes": 378299,
-      "sha256": "c3acdd8842c1e3cf5728e1926958c4e2907b2fc5bbe56b83862300b1e4139d1a"
+      "sha256": "df7f69ce5eac1e784b52020c24beec932b8c8e947c9cb4df52c69cfafc55f608"
     },
     {
       "file": "sectionbytes/contract.json",
       "bytes": 14738,
-      "sha256": "0f09ddc5f29965ffd90fcf884bae18086ff085c8fc49b56a0b32469253b8a70f"
+      "sha256": "c3b9b844a819f20fc0e4c1d35045709ba8a44a603aa1379ec8209e2aeca869bd"
     },
     {
       "file": "retained/contract.json",
       "bytes": 28204,
-      "sha256": "5ddc15da47ef1831c74f28912bcf72bb68b4ac1a7a5308ad8c79fa60b48beb3e"
+      "sha256": "5c7b3474c12ab4a55ce35cab8ea4b947189208a181ab2eb0cef2554bb9c6332d"
     },
     {
       "file": "creation06/contract.json",
       "bytes": 25872,
-      "sha256": "a3dd50c72fa5885e31ce0d8a87bddc071f6b255049203d74dffa4f20e3e1af67"
+      "sha256": "2fe7feca993b7bd8cb8ca17ec41ecbe9ef7f3ed5d0ff3d34b44009e94f4f3e0b"
     },
     {
       "file": "source06/contract.json",
       "bytes": 26180,
-      "sha256": "32349e4aaafbd48732963d0d6351c1782c656e2f872e58a92e3ac1c87f968973"
+      "sha256": "afb5b8cabcbafdeef6feeba9277978429b5da960dc44fa09007a37dff4b0a3e9"
     },
     {
       "file": "migration06/contract.json",
       "bytes": 21657,
-      "sha256": "881c237c0d584535fa61bee9f58d70136058dda0e8c1b83479a097761ddb006b"
+      "sha256": "4d7c46492bfe6f598244fca78f03f3ca14da3c0e03269b690f8905ea57ecc3ed"
     }
   ],
   "accepted_core": {
-    "version": "0.38.1",
-    "tar_sha256": "089cfd20e940bb5eb1afae7cb9bdd71b37eca477bd95a5f3721cc30ecc25350c"
+    "version": "0.39.0",
+    "tar_sha256": "8248736a18052c3540b1514bbf165363624307a54471b7acb6ff42dde3fa7337"
   },
   "accepted_read": {
-    "version": "0.14.1",
-    "tar_sha256": "b204b257a57ff1fe7c7090761e6a2e6b09ecbe6e33e8d5073f59eaf198029b5d"
+    "version": "0.15.0",
+    "tar_sha256": "48dbd2472affae409f333bf26ad299742622ae58937c145a242e0cdea2ea2ffa"
   },
   "release_state": "STABLE_RELEASE_CANDIDATE",
   "authority_limit": "Producer observation, filesystem save, Core admission and explicit local read permission do not establish authorship, human confirmation, Creation completion, task adoption or action authorization.",

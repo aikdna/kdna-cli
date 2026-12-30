@@ -1,5 +1,11 @@
 # Stable CLI change notes
 
+## CLI 0.49.0
+
+- Binds exact live companion packages `@aikdna/kdna-core@0.39.0` and `@aikdna/kdna-read@0.15.0` (default RFC-0024 Tier-1 `deflate-raw` plaintext Container `0.6.0` framing with `--uncompressed` / `--compression none` opt-out, SHA-256-verified plaintext local read-only index cache, `64 MiB` aggregate decoded ceiling / `100k` collection bounds, and `schema/quality-contract.json` `1.1.0`).
+- Ships Phase 1A R4 offline authoring tools: `kdna lint --catalog-preview` (`9===9` craft rule parity lock and Tier B routing advisories), `kdna review --stage-a` / `--diff-against` (ZH `Intl.Segmenter` `dropped_terms` tokenization and `--baseline-password-prompt`), `kdna draft-patch` `kdna.draft-patch/1.1` (`--dry-run` and G1–G5 regression guard), `kdna diff --audit-regression`, `kdna triage-apply`, and `kdna init --with-suite [--bilingual]`.
+- Resolves super-user friction (`U1-1..U1-4`): SemVer 2.0.0 prerelease suffixes in draft/export/extract-trace (fail-closed in `kdna hub-manifest`), possessive/contraction-safe quoted literals and mixed-polarity compound-sentence handling in `--trace-check`, and `exact_selection --compact` `shared:worldview` deferral docs.
+
 ## CLI 0.48.1
 
 - Binds exact live companion packages `@aikdna/kdna-core@0.38.1` and `@aikdna/kdna-read@0.14.1` (Container `0.6.0`, 7×–14.8× faster cold reads, EN catalog `when` cue word weighting, `24 MiB` Read ceiling, `Symbol.for` shared side-channel WeakMaps, and slimmed `exact_selection` payloads with monotonic degrade floors).
