@@ -1137,6 +1137,16 @@ const GRAPHEME_SEGMENTER_EN = typeof Intl === 'object' && typeof Intl.Segmenter 
   ? new Intl.Segmenter('en', { granularity: 'grapheme' })
   : null;
 
+const WHEN_CUE_TRAILING_PUNCT = new Set(['；', '。', '！', '？', ';', ',', '.', '—', '–', '、', '，', ':', '!', '?', '-']);
+
+function stripTrailingWhenCuePunctuation(str) {
+  let end = str.length;
+  while (end > 0 && WHEN_CUE_TRAILING_PUNCT.has(str[end - 1])) {
+    end -= 1;
+  }
+  return str.slice(0, end).trim();
+}
+
 function clipWhenCueForTierB(rawText, maxUnits = CATALOG_WHEN_MAX_UNITS_TIER_B, focus = null) {
   const s = String(rawText || '').trim().replace(/\s+/gu, ' ');
   if (!s) return '';
@@ -1149,7 +1159,7 @@ function clipWhenCueForTierB(rawText, maxUnits = CATALOG_WHEN_MAX_UNITS_TIER_B, 
     if (weightedFocusUnits(next) > maxUnits) break;
     out = next;
   }
-  const trimmed = out.trim().replace(/[；。！？;,.—–、，:!?-]+$/u, '').trim();
+  const trimmed = stripTrailingWhenCuePunctuation(out.trim());
   const base = trimmed || out.trim();
   return base ? `${base}…` : '';
 }

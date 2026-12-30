@@ -3859,8 +3859,22 @@ const PATCH_ARRAY_ALLOWED_TARGETS = Object.freeze([
   'sections',
 ]);
 const PATCH_ARRAY_ALLOWED_TARGET_SET = new Set(PATCH_ARRAY_ALLOWED_TARGETS);
-const PATCH_PLACEHOLDER_BOUNDARY_RE = /^(?:无|暂无|没有|不适用|略|待补充|待定|none|n\/?a|nil|null|tbd|todo|placeholder|fixme|xxx+|\.+|-+|—+)[.。!！?？;；:：,\s]*$/iu;
+const PATCH_PLACEHOLDER_BOUNDARY_RE = /^(?:无|暂无|没有|不适用|略|待补充|待定|none|n\/?a|nil|null|tbd|todo|placeholder|fixme|xxx+|\.+|-+|—+)$/iu;
+const PATCH_TRAILING_BOUNDARY_PUNCT = new Set(['.', '。', '!', '！', '?', '？', ';', '；', ':', '：', ',']);
 const PATCH_BOUNDARY_MIN_MEANINGFUL_CHARS = 6;
+
+function stripTrailingPatchBoundaryPunctuation(str) {
+  let end = str.length;
+  while (end > 0) {
+    const ch = str[end - 1];
+    if (PATCH_TRAILING_BOUNDARY_PUNCT.has(ch) || /\s/u.test(ch)) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return str.slice(0, end).trim();
+}
 
 function cloneJson(value) {
   return JSON.parse(JSON.stringify(value));
@@ -3885,7 +3899,7 @@ function isPlaceholderOrStubBoundary(text) {
   const raw = String(text ?? '').trim();
   if (!raw) return true;
   if (PATCH_PLACEHOLDER_BOUNDARY_RE.test(raw)) return true;
-  const stripped = raw.replace(/[.。!！?？;；:：,\s]+$/gu, '').trim();
+  const stripped = stripTrailingPatchBoundaryPunctuation(raw);
   if (!stripped || PATCH_PLACEHOLDER_BOUNDARY_RE.test(stripped)) return true;
   return meaningfulCharCount(raw) < PATCH_BOUNDARY_MIN_MEANINGFUL_CHARS;
 }
