@@ -1261,11 +1261,19 @@ function resolveHumanDefault(options, stdoutIsTTY = false, { allowTtyDefault = t
   return allowTtyDefault && stdoutIsTTY === true;
 }
 
+class CliParseFailure {
+  constructor(payload) {
+    this.payload = payload;
+  }
+}
+
 function parse(argv, stdoutIsTTY = false) {
   const [command, ...rest] = argv;
   const humanRequested = detectHumanRequested(rest, stdoutIsTTY);
   const noWrapRequested = rest.includes('--no-wrap');
-  const fail = (error, diagnostic) => ({ error, command, diagnostic, humanRequested, noWrapRequested });
+  const fail = (error, diagnostic) => {
+    throw new CliParseFailure({ error, command, diagnostic, humanRequested, noWrapRequested });
+  };
   const badArg = (flag, value, reason, hint) => fail('KDNA_ARGUMENT_INVALID', {
     ...(flag !== undefined && flag !== null ? { flag } : {}),
     ...(value !== undefined ? { value } : {}),
@@ -2474,13 +2482,18 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   }
   if (argv.length === 1 && ['--version', '-v'].includes(argv[0])) { await write(require('../package.json').version + '\n'); return 0; }
   if (commands.has(argv[0]) && argv.slice(1).some(arg => arg === '--help' || arg === '-h')) { await write(helpForCommand(argv[0])); return 0; }
-  const parsed = parse(argv, stdoutIsTTY);
-  if (parsed.error) {
-    return unavailable(parsed.error, parsed.diagnostic ?? null, {
-      human: parsed.humanRequested,
-      commandName: parsed.command,
-      noWrap: parsed.noWrapRequested,
-    });
+  let parsed;
+  try {
+    parsed = parse(argv, stdoutIsTTY);
+  } catch (err) {
+    if (err instanceof CliParseFailure) {
+      return unavailable(err.payload.error, err.payload.diagnostic ?? null, {
+        human: err.payload.humanRequested,
+        commandName: err.payload.command,
+        noWrap: err.payload.noWrapRequested,
+      });
+    }
+    throw err;
   }
   const { command, file, second, options } = parsed;
   const noWrap = options['--no-wrap'] === true;
