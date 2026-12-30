@@ -1272,7 +1272,7 @@ function parse(argv, stdoutIsTTY = false) {
   const humanRequested = detectHumanRequested(rest, stdoutIsTTY);
   const noWrapRequested = rest.includes('--no-wrap');
   const fail = (error, diagnostic) => {
-    throw new CliParseFailure({ error, command, diagnostic, humanRequested, noWrapRequested });
+    return new CliParseFailure({ error, command, diagnostic, humanRequested, noWrapRequested });
   };
   const badArg = (flag, value, reason, hint) => fail('KDNA_ARGUMENT_INVALID', {
     ...(flag !== undefined && flag !== null ? { flag } : {}),
@@ -1283,7 +1283,7 @@ function parse(argv, stdoutIsTTY = false) {
   const conflict = (flags, reason, hint) => fail('KDNA_ARGUMENT_CONFLICT', { flags, reason, ...(hint ? { hint } : {}) });
 
   if (!commands.has(command)) {
-    return fail('KDNA_COMMAND_UNAVAILABLE', {
+    throw fail('KDNA_COMMAND_UNAVAILABLE', {
       command: command ?? null,
       reason: 'unknown_or_retired_command',
       hint: 'Run `kdna help --all` to see all available commands.',
@@ -1331,7 +1331,7 @@ function parse(argv, stdoutIsTTY = false) {
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
     if (booleanFlags.has(arg)) {
-      if (options[arg] !== undefined) return badArg(arg, undefined, 'duplicate_flag', `Pass ${arg} at most once.`);
+      if (options[arg] !== undefined) throw badArg(arg, undefined, 'duplicate_flag', `Pass ${arg} at most once.`);
       options[arg] = true;
     } else if (valued.has(arg)) {
       // --judgment-id, --assets, and --receipt repeat as comma-joined strings;
@@ -1339,10 +1339,10 @@ function parse(argv, stdoutIsTTY = false) {
       const isArrayFlag = arrayValued.has(arg);
       const repeatable = (arg === '--judgment-id' || arg === '--assets' || arg === '--receipt') && options[arg] !== undefined;
       if (!isArrayFlag && options[arg] !== undefined && !repeatable) {
-        return badArg(arg, rest[i + 1], 'duplicate_flag', `Pass ${arg} at most once.`);
+        throw badArg(arg, rest[i + 1], 'duplicate_flag', `Pass ${arg} at most once.`);
       }
       if (i + 1 >= rest.length || rest[i + 1].startsWith('--')) {
-        return badArg(arg, rest[i + 1], 'missing_flag_value', `${arg} requires a value immediately after it.`);
+        throw badArg(arg, rest[i + 1], 'missing_flag_value', `${arg} requires a value immediately after it.`);
       }
       if (isArrayFlag) {
         if (!Array.isArray(options[arg])) options[arg] = [];
@@ -1353,11 +1353,11 @@ function parse(argv, stdoutIsTTY = false) {
     } else if (arg.startsWith('-')) {
       const eqKey = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
       const typoHint = Object.hasOwn(UNKNOWN_FLAG_HINTS, eqKey) ? UNKNOWN_FLAG_HINTS[eqKey] : null;
-      return badArg(arg, undefined, 'unknown_flag', typoHint ? `${typoHint} Run \`kdna ${command} --help\`.` : `Flag "${arg}" is not recognized. Run \`kdna ${command} --help\`.`);
+      throw badArg(arg, undefined, 'unknown_flag', typoHint ? `${typoHint} Run \`kdna ${command} --help\`.` : `Flag "${arg}" is not recognized. Run \`kdna ${command} --help\`.`);
     } else if (gitExtDiffRequested) {
       gitExtPositionals.push(arg);
     } else if (file !== undefined && !(command === 'diff' && second === undefined)) {
-      return badArg(null, arg, 'unexpected_positional_argument', `Command "${command}" does not accept extra positional argument "${arg}".`);
+      throw badArg(null, arg, 'unexpected_positional_argument', `Command "${command}" does not accept extra positional argument "${arg}".`);
     } else if (file === undefined) {
       file = arg;
     } else {
@@ -1366,7 +1366,7 @@ function parse(argv, stdoutIsTTY = false) {
   }
   if (gitExtDiffRequested) {
     if (gitExtPositionals.length !== 7) {
-      return badArg('--git-external-diff', String(gitExtPositionals.length), 'invalid_git_external_diff_args', '`kdna diff --git-external-diff` expects Git’s 7 positional arguments: <path> <old-file> <old-hex> <old-mode> <new-file> <new-hex> <new-mode>.');
+      throw badArg('--git-external-diff', String(gitExtPositionals.length), 'invalid_git_external_diff_args', '`kdna diff --git-external-diff` expects Git’s 7 positional arguments: <path> <old-file> <old-hex> <old-mode> <new-file> <new-hex> <new-mode>.');
     }
     file = gitExtPositionals[1];
     second = gitExtPositionals[4];
@@ -1376,11 +1376,11 @@ function parse(argv, stdoutIsTTY = false) {
   const restoreActivate = command === 'activate' && options['--restore'] !== undefined;
   const fromAttrPack = command === 'proposal-pack' && options['--from-attribution'] !== undefined;
   if (command === 'doctor') {
-    if (file !== undefined) return badArg(null, file, 'unexpected_positional_argument', '`kdna doctor` takes no positional arguments.');
+    if (file !== undefined) throw badArg(null, file, 'unexpected_positional_argument', '`kdna doctor` takes no positional arguments.');
   } else if (command === 'git-setup') {
-    if (file !== undefined) return badArg(null, file, 'unexpected_positional_argument', '`kdna git-setup` takes no positional arguments; use --dir <repo> to target another directory.');
+    if (file !== undefined) throw badArg(null, file, 'unexpected_positional_argument', '`kdna git-setup` takes no positional arguments; use --dir <repo> to target another directory.');
     if (options['--global'] === true && options['--dir'] !== undefined) {
-      return conflict(['--global', '--dir'], 'cannot_combine_global_and_dir', 'Pass either `--global` or `--dir <repo>`, not both.');
+      throw conflict(['--global', '--dir'], 'cannot_combine_global_and_dir', 'Pass either `--global` or `--dir <repo>`, not both.');
     }
   } else if (command === 'extract-trace') {
     const hasAnyInput = Boolean(
@@ -1391,70 +1391,70 @@ function parse(argv, stdoutIsTTY = false) {
       || (Array.isArray(options['--redlines']) && options['--redlines'].length > 0),
     );
     if (!hasAnyInput) {
-      return badArg('--input', undefined, 'missing_required_input', '`kdna extract-trace` requires at least one trace input (`--git <repo>`, `--input <path|->`, `--pr-comments <path>`, `--redlines <path>`, or a positional file).');
+      throw badArg('--input', undefined, 'missing_required_input', '`kdna extract-trace` requires at least one trace input (`--git <repo>`, `--input <path|->`, `--pr-comments <path>`, `--redlines <path>`, or a positional file).');
     }
     if (options['--output'] !== undefined && options['--out'] !== undefined) {
-      return conflict(['--output', '--out'], 'cannot_combine_output_and_out', 'Pass either `--output <path>` or `--out <path>`, not both.');
+      throw conflict(['--output', '--out'], 'cannot_combine_output_and_out', 'Pass either `--output <path>` or `--out <path>`, not both.');
     }
     if (options['--language'] !== undefined && options['--lang'] !== undefined) {
-      return conflict(['--language', '--lang'], 'cannot_combine_language_and_lang', 'Pass either `--language <tag>` or `--lang <tag>`, not both.');
+      throw conflict(['--language', '--lang'], 'cannot_combine_language_and_lang', 'Pass either `--language <tag>` or `--lang <tag>`, not both.');
     }
   } else if (command === 'resolve') {
-    if (file !== undefined) return badArg(null, file, 'unexpected_positional_argument', '`kdna resolve` takes `--layer <role>:<path.kdna>` or `--lock <kdna.lock>` flags, not positional file arguments.');
+    if (file !== undefined) throw badArg(null, file, 'unexpected_positional_argument', '`kdna resolve` takes `--layer <role>:<path.kdna>` or `--lock <kdna.lock>` flags, not positional file arguments.');
     const hasLayerFlag = Array.isArray(options['--layer']) && options['--layer'].length > 0;
     const hasLockFlag = options['--lock'] !== undefined;
     if (hasLockFlag && hasLayerFlag) {
-      return conflict(['--lock', '--layer'], 'cannot_combine_lock_and_layer', 'Pass either `--lock <kdna.lock>` or `--layer <role>:<path.kdna>`, not both.');
+      throw conflict(['--lock', '--layer'], 'cannot_combine_lock_and_layer', 'Pass either `--lock <kdna.lock>` or `--layer <role>:<path.kdna>`, not both.');
     }
     if (!hasLockFlag && !hasLayerFlag) {
-      return badArg('--layer', undefined, 'missing_required_flag', '`kdna resolve` requires either `--lock <kdna.lock>` or at least one `--layer <role>:<path.kdna>`.');
+      throw badArg('--layer', undefined, 'missing_required_flag', '`kdna resolve` requires either `--lock <kdna.lock>` or at least one `--layer <role>:<path.kdna>`.');
     }
     if (options['--strict'] === true && !hasLockFlag) {
-      return badArg('--strict', undefined, 'strict_requires_lock', 'Pass `--strict` together with `--lock <kdna.lock>`.');
+      throw badArg('--strict', undefined, 'strict_requires_lock', 'Pass `--strict` together with `--lock <kdna.lock>`.');
     }
   } else if (command === 'explain') {
     if (file !== undefined && options['--list'] === true) {
-      return conflict(['--list', file], 'cannot_combine_code_and_list', 'Pass either an error code or --list, not both.');
+      throw conflict(['--list', file], 'cannot_combine_code_and_list', 'Pass either an error code or --list, not both.');
     }
     if (file === undefined && options['--list'] !== true) {
-      return badArg(null, undefined, 'missing_error_code', 'Pass an error code (e.g. `kdna explain READ_BUDGET_INSUFFICIENT`) or `--list`.');
+      throw badArg(null, undefined, 'missing_error_code', 'Pass an error code (e.g. `kdna explain READ_BUDGET_INSUFFICIENT`) or `--list`.');
     }
   } else if (command === 'proposal-pack') {
     if (file !== undefined && fromAttrPack) {
-      return conflict(['--from-attribution', file], 'cannot_combine_from_attribution_and_positional', 'Pass `--from-attribution <attribution.json>` without an extra positional file.');
+      throw conflict(['--from-attribution', file], 'cannot_combine_from_attribution_and_positional', 'Pass `--from-attribution <attribution.json>` without an extra positional file.');
     }
     if (file === undefined && !fromAttrPack) {
-      return badArg('--from-attribution', undefined, 'missing_required_flag', '`kdna proposal-pack` requires `--from-attribution <attribution.json>`.');
+      throw badArg('--from-attribution', undefined, 'missing_required_flag', '`kdna proposal-pack` requires `--from-attribution <attribution.json>`.');
     }
   } else {
     if (multiAssetRead && file !== undefined) {
-      return conflict(['--assets', file], 'cannot_combine_positional_file_and_assets', 'Use either a single positional <asset.kdna> or --assets <a.kdna,b.kdna>, not both.');
+      throw conflict(['--assets', file], 'cannot_combine_positional_file_and_assets', 'Use either a single positional <asset.kdna> or --assets <a.kdna,b.kdna>, not both.');
     }
     if (restoreActivate && file !== undefined) {
-      return conflict(['--restore', file], 'cannot_combine_positional_file_and_restore', 'Pass either a positional <candidate.kdna> or --restore <archived.kdna>, not both.');
+      throw conflict(['--restore', file], 'cannot_combine_positional_file_and_restore', 'Pass either a positional <candidate.kdna> or --restore <archived.kdna>, not both.');
     }
     if (!file && !['plan', 'load', 'init'].includes(command) && !draftCreate && !multiAssetRead && !restoreActivate) {
-      return badArg(null, undefined, 'missing_required_file', `Command "${command}" requires a target file path. Run \`kdna ${command} --help\`.`);
+      throw badArg(null, undefined, 'missing_required_file', `Command "${command}" requires a target file path. Run \`kdna ${command} --help\`.`);
     }
     if (file && command === 'init' && options['--with-suite'] !== true) {
-      return badArg(null, file, 'unexpected_positional_argument', '`kdna init` takes no positional input file unless `--with-suite` is passed; use --output <draft.json> to save.');
+      throw badArg(null, file, 'unexpected_positional_argument', '`kdna init` takes no positional input file unless `--with-suite` is passed; use --output <draft.json> to save.');
     }
     if (command === 'init' && options['--with-suite'] === true) {
       if (file !== undefined && options['--output'] !== undefined) {
-        return conflict(['--output', file], 'cannot_combine_init_target_and_output', 'Pass either a positional `<dir-or-file>` or `--output <path>` with `kdna init --with-suite`, not both.');
+        throw conflict(['--output', file], 'cannot_combine_init_target_and_output', 'Pass either a positional `<dir-or-file>` or `--output <path>` with `kdna init --with-suite`, not both.');
       }
       if (file === undefined && options['--output'] === undefined) {
-        return badArg('--with-suite', undefined, 'missing_required_target', '`kdna init --with-suite` requires a target directory or .json file path (e.g. `kdna init ./my-asset --with-suite`).');
+        throw badArg('--with-suite', undefined, 'missing_required_target', '`kdna init --with-suite` requires a target directory or .json file path (e.g. `kdna init ./my-asset --with-suite`).');
       }
     }
     if (command === 'init' && options['--bilingual'] === true && options['--with-suite'] !== true) {
-      return badArg('--bilingual', undefined, 'bilingual_requires_with_suite', 'Pass `--with-suite` together with `--bilingual` (e.g. `kdna init <dir> --with-suite --bilingual`).');
+      throw badArg('--bilingual', undefined, 'bilingual_requires_with_suite', 'Pass `--with-suite` together with `--bilingual` (e.g. `kdna init <dir> --with-suite --bilingual`).');
     }
     if (file && draftCreate) {
-      return conflict(['--draft', file], 'cannot_combine_draft_and_authored_file', 'Pass either `--draft <draft.json>` or a positional `<authored.json>`, not both.');
+      throw conflict(['--draft', file], 'cannot_combine_draft_and_authored_file', 'Pass either `--draft <draft.json>` or a positional `<authored.json>`, not both.');
     }
     if (command === 'diff' && second === undefined) {
-      return badArg(null, undefined, 'missing_second_file', '`kdna diff` requires two asset paths: `kdna diff <left.kdna> <right.kdna>`.');
+      throw badArg(null, undefined, 'missing_second_file', '`kdna diff` requires two asset paths: `kdna diff <left.kdna> <right.kdna>`.');
     }
   }
   const sharedPw = ['--password-fd', '--password-file', '--password-env', '--password-prompt', '--password-keychain', '--password-cmd'];
@@ -1498,7 +1498,7 @@ function parse(argv, stdoutIsTTY = false) {
     : ['--json', '--format', '--no-wrap', '--metadata', '--slot-index', ...sharedPw];
   const disallowedFlag = Object.keys(options).find(k => !allowed.includes(k) && !legacyAllowFlags.includes(k));
   if (disallowedFlag) {
-    return badArg(disallowedFlag, options[disallowedFlag] === true ? undefined : options[disallowedFlag], 'flag_not_allowed_for_command', `Allowed flags for \`kdna ${command}\`: ${allowed.join(', ')}.`);
+    throw badArg(disallowedFlag, options[disallowedFlag] === true ? undefined : options[disallowedFlag], 'flag_not_allowed_for_command', `Allowed flags for \`kdna ${command}\`: ${allowed.join(', ')}.`);
   }
   if (gitExtDiffRequested) {
     options._gitExtDiffArgs = gitExtPositionals;
@@ -1510,19 +1510,19 @@ function parse(argv, stdoutIsTTY = false) {
   ];
   for (const pathFlag of pathOptions) {
     if (options[pathFlag] !== undefined && !isValidPathString(options[pathFlag])) {
-      return badArg(pathFlag, options[pathFlag], 'invalid_file_path', `${pathFlag} must be a non-empty file path without null bytes.`);
+      throw badArg(pathFlag, options[pathFlag], 'invalid_file_path', `${pathFlag} must be a non-empty file path without null bytes.`);
     }
   }
   if (command !== 'explain') {
     if (file !== undefined && !isValidPathString(file)) {
-      return badArg(null, file, 'invalid_file_path', 'File path argument must be non-empty and contain no null bytes.');
+      throw badArg(null, file, 'invalid_file_path', 'File path argument must be non-empty and contain no null bytes.');
     }
     if (second !== undefined && !isValidPathString(second)) {
-      return badArg(null, second, 'invalid_file_path', 'Second file path argument must be non-empty and contain no null bytes.');
+      throw badArg(null, second, 'invalid_file_path', 'Second file path argument must be non-empty and contain no null bytes.');
     }
   }
   if ((command === 'create' || command === 'protect' || command === 'unprotect') && (!options['--output'] || !options['--output'].endsWith('.kdna'))) {
-    return badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command}\` requires --output <path.kdna> ending in ".kdna".`);
+    throw badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command}\` requires --output <path.kdna> ending in ".kdna".`);
   }
   const countFlags = flags => flags.filter(k => options[k] !== undefined).length;
   const sharedPwCount = countFlags(sharedPw);
@@ -1531,41 +1531,41 @@ function parse(argv, stdoutIsTTY = false) {
   const baselinePw = ['--baseline-password-env', '--baseline-password-file', '--baseline-password-prompt'];
   const baselinePwCount = countFlags(baselinePw);
   if (sharedPwCount > 1 || leftPwCount > 1 || rightPwCount > 1 || baselinePwCount > 1) {
-    return conflict(Object.keys(options).filter(k => k.includes('password')), 'multiple_password_sources', 'Provide at most one passphrase source per side.');
+    throw conflict(Object.keys(options).filter(k => k.includes('password')), 'multiple_password_sources', 'Provide at most one passphrase source per side.');
   }
   if (sharedPwCount > 0 && (leftPwCount > 0 || rightPwCount > 0)) {
-    return conflict(Object.keys(options).filter(k => k.includes('password')), 'mixed_shared_and_sided_password_sources', 'Use either shared --password-* OR side-specific --left-password-* / --right-password-*, not both.');
+    throw conflict(Object.keys(options).filter(k => k.includes('password')), 'mixed_shared_and_sided_password_sources', 'Use either shared --password-* OR side-specific --left-password-* / --right-password-*, not both.');
   }
   for (const [flag, sources, count] of [['--slot-index', sharedPw, sharedPwCount], ['--left-slot-index', leftPw, leftPwCount], ['--right-slot-index', rightPw, rightPwCount]]) {
     if (options[flag] === undefined) continue;
     if (!/^(?:[0-9]|1[0-5])$/.test(options[flag])) {
-      return badArg(flag, options[flag], 'invalid_slot_index', `${flag} must be an integer from 0 through 15.`);
+      throw badArg(flag, options[flag], 'invalid_slot_index', `${flag} must be an integer from 0 through 15.`);
     }
-    if (count === 0) return badArg(flag, options[flag], 'slot_requires_password_source', `${flag} requires one of ${sources.join(', ')}.`);
+    if (count === 0) throw badArg(flag, options[flag], 'slot_requires_password_source', `${flag} requires one of ${sources.join(', ')}.`);
   }
   if (options['--baseline-slot-index'] !== undefined) {
     if (!/^(?:[0-9]|1[0-5])$/.test(options['--baseline-slot-index'])) {
-      return badArg('--baseline-slot-index', options['--baseline-slot-index'], 'invalid_slot_index', '--baseline-slot-index must be an integer from 0 through 15.');
+      throw badArg('--baseline-slot-index', options['--baseline-slot-index'], 'invalid_slot_index', '--baseline-slot-index must be an integer from 0 through 15.');
     }
     if (baselinePwCount === 0 && sharedPwCount === 0) {
-      return badArg('--baseline-slot-index', options['--baseline-slot-index'], 'slot_requires_password_source', '--baseline-slot-index requires --baseline-password-env, --baseline-password-file, --baseline-password-prompt, or a shared --password-* source.');
+      throw badArg('--baseline-slot-index', options['--baseline-slot-index'], 'slot_requires_password_source', '--baseline-slot-index requires --baseline-password-env, --baseline-password-file, --baseline-password-prompt, or a shared --password-* source.');
     }
   }
   for (const fdKey of ['--password-fd', '--left-password-fd', '--right-password-fd']) {
     if (options[fdKey] !== undefined && !/^(?:[3-9]|[1-9][0-9]+)$/.test(options[fdKey])) {
-      return badArg(fdKey, options[fdKey], 'invalid_fd', `${fdKey} must be an integer file descriptor >= 3.`);
+      throw badArg(fdKey, options[fdKey], 'invalid_fd', `${fdKey} must be an integer file descriptor >= 3.`);
     }
   }
   for (const envKey of ['--password-env', '--left-password-env', '--right-password-env', '--baseline-password-env']) {
     if (options[envKey] !== undefined && options[envKey].trim() === '') {
-      return badArg(envKey, options[envKey], 'empty_env_var_name', `${envKey} must name a non-empty environment variable.`);
+      throw badArg(envKey, options[envKey], 'empty_env_var_name', `${envKey} must name a non-empty environment variable.`);
     }
   }
   for (const kcKey of ['--password-keychain', '--left-password-keychain', '--right-password-keychain']) {
     if (options[kcKey] !== undefined) {
       try { parseKeychainSpec(options[kcKey]); }
       catch (err) {
-        return fail('KDNA_PASSWORD_KEYCHAIN_INVALID', {
+        throw fail('KDNA_PASSWORD_KEYCHAIN_INVALID', {
           flag: kcKey,
           reason: err?.reason || 'invalid_keychain_spec',
           hint: `Pass ${kcKey} <account> or ${kcKey} <service>:<account> without control characters or leading dashes.`,
@@ -1577,7 +1577,7 @@ function parse(argv, stdoutIsTTY = false) {
     if (options[cmdKey] !== undefined) {
       try { parsePasswordCommand(options[cmdKey]); }
       catch (err) {
-        return fail('KDNA_PASSWORD_CMD_UNSAFE', {
+        throw fail('KDNA_PASSWORD_CMD_UNSAFE', {
           flag: cmdKey,
           reason: err?.reason || 'unsafe_password_command',
           hint: `${cmdKey} runs an executable directly without a shell; omit shell metacharacters (;, |, &, \`, $(, >, <, newlines, NUL) and close all quotes.`,
@@ -1585,9 +1585,9 @@ function parse(argv, stdoutIsTTY = false) {
       }
     }
   }
-  if ((command === 'protect' || command === 'unprotect') && sharedPwCount === 0) return fail('KDNA_PASSWORD_SOURCE_REQUIRED', { reason: 'missing_password_source' });
+  if ((command === 'protect' || command === 'unprotect') && sharedPwCount === 0) throw fail('KDNA_PASSWORD_SOURCE_REQUIRED', { reason: 'missing_password_source' });
   if (command === 'inspect' && options['--metadata'] === true && sharedPwCount > 0) {
-    return conflict(['--metadata', ...sharedPw.filter(k => options[k] !== undefined)], 'metadata_conflicts_with_password', '`--metadata` reads only the unencrypted outer manifest and takes no password source.');
+    throw conflict(['--metadata', ...sharedPw.filter(k => options[k] !== undefined)], 'metadata_conflicts_with_password', '`--metadata` reads only the unencrypted outer manifest and takes no password source.');
   }
   const allowedFormats = command === 'review'
     ? ['markdown', 'human', 'json']
@@ -1595,19 +1595,19 @@ function parse(argv, stdoutIsTTY = false) {
       ? ['json', 'human', 'kdna', 'agents-md', 'okf']
       : ['json', 'human'];
   if (options['--format'] !== undefined && !allowedFormats.includes(options['--format'])) {
-    return badArg('--format', options['--format'], 'invalid_format', `Allowed --format values for \`kdna ${command}\`: ${allowedFormats.join(', ')}.`);
+    throw badArg('--format', options['--format'], 'invalid_format', `Allowed --format values for \`kdna ${command}\`: ${allowedFormats.join(', ')}.`);
   }
   if (options['--compact'] === true && options['--format'] === 'human') {
-    return conflict(['--compact', '--format human'], 'compact_conflicts_with_human_format', 'Use `--compact` for lean JSON output, OR `--format human` for human-readable text; do not combine both.');
+    throw conflict(['--compact', '--format human'], 'compact_conflicts_with_human_format', 'Use `--compact` for lean JSON output, OR `--format human` for human-readable text; do not combine both.');
   }
   if (command === 'review') {
     if (options['--stage-a'] === true && options['--diff-against'] !== undefined) {
-      return conflict(['--stage-a', '--diff-against'], 'conflicting_review_modes', 'Pass either `--stage-a` OR `--diff-against <baseline>`, not both.');
+      throw conflict(['--stage-a', '--diff-against'], 'conflicting_review_modes', 'Pass either `--stage-a` OR `--diff-against <baseline>`, not both.');
     }
     if (options['--diff-against'] === undefined) {
       const strayBaseline = ['--baseline-slot-index', '--baseline-password-env', '--baseline-password-file', '--baseline-password-prompt'].find(k => options[k] !== undefined);
       if (strayBaseline) {
-        return badArg(strayBaseline, options[strayBaseline], 'baseline_flag_requires_diff_against', `Pass \`--diff-against <baseline>\` when specifying ${strayBaseline}.`);
+        throw badArg(strayBaseline, options[strayBaseline], 'baseline_flag_requires_diff_against', `Pass \`--diff-against <baseline>\` when specifying ${strayBaseline}.`);
       }
     }
   }
@@ -1616,101 +1616,101 @@ function parse(argv, stdoutIsTTY = false) {
     const isJsonExt = outPath.endsWith('.json');
     const isTextExt = outPath.endsWith('.md') || outPath.endsWith('.txt');
     if (!isJsonExt && !isTextExt) {
-      return badArg('--output', outPath, 'invalid_output_extension', '`kdna review --output` requires a .md, .txt, or .json filename.');
+      throw badArg('--output', outPath, 'invalid_output_extension', '`kdna review --output` requires a .md, .txt, or .json filename.');
     }
     if (isJsonExt && options['--format'] !== undefined && options['--format'] !== 'json') {
-      return badArg('--format', options['--format'], 'output_format_mismatch', 'Use --format json (or omit --format) when saving review output to a .json file.');
+      throw badArg('--format', options['--format'], 'output_format_mismatch', 'Use --format json (or omit --format) when saving review output to a .json file.');
     }
     if (isTextExt && (options['--json'] === true || options['--format'] === 'json')) {
-      return badArg('--output', outPath, 'output_format_mismatch', 'Use a .json output filename when requesting JSON format.');
+      throw badArg('--output', outPath, 'output_format_mismatch', 'Use a .json output filename when requesting JSON format.');
     }
   }
   if (options['--compact'] && options['--view'] !== undefined && options['--view'] !== 'body') {
-    return badArg('--compact', options['--view'], 'compact_requires_body_view', '`--compact` only applies to `--view body`.');
+    throw badArg('--compact', options['--view'], 'compact_requires_body_view', '`--compact` only applies to `--view body`.');
   }
   if (options['--budget-strategy'] !== undefined && !['strict', 'degrade'].includes(options['--budget-strategy'])) {
-    return badArg('--budget-strategy', options['--budget-strategy'], 'invalid_budget_strategy', 'Allowed --budget-strategy values: strict, degrade.');
+    throw badArg('--budget-strategy', options['--budget-strategy'], 'invalid_budget_strategy', 'Allowed --budget-strategy values: strict, degrade.');
   }
   if (options['--budget-strategy'] === 'degrade' && options['--view'] !== undefined && options['--view'] !== 'body') {
-    return badArg('--budget-strategy', options['--budget-strategy'], 'budget_strategy_degrade_requires_body_view', '`--budget-strategy degrade` only applies to `--view body`.');
+    throw badArg('--budget-strategy', options['--budget-strategy'], 'budget_strategy_degrade_requires_body_view', '`--budget-strategy degrade` only applies to `--view body`.');
   }
   if (options['--max-inline-brake-hops'] !== undefined) {
     if (!/^[1-9][0-9]*$/.test(options['--max-inline-brake-hops']) || !Number.isSafeInteger(Number(options['--max-inline-brake-hops']))) {
-      return badArg('--max-inline-brake-hops', options['--max-inline-brake-hops'], 'invalid_max_inline_brake_hops', '--max-inline-brake-hops must be a positive integer (>= 1).');
+      throw badArg('--max-inline-brake-hops', options['--max-inline-brake-hops'], 'invalid_max_inline_brake_hops', '--max-inline-brake-hops must be a positive integer (>= 1).');
     }
     if (options['--view'] !== undefined && options['--view'] !== 'body') {
-      return badArg('--max-inline-brake-hops', options['--max-inline-brake-hops'], 'max_inline_brake_hops_requires_body_view', '`--max-inline-brake-hops` only applies to `--view body`.');
+      throw badArg('--max-inline-brake-hops', options['--max-inline-brake-hops'], 'max_inline_brake_hops_requires_body_view', '`--max-inline-brake-hops` only applies to `--view body`.');
     }
   }
   if (command === 'activate') {
     if (!options['--target'] || !options['--target'].endsWith('.kdna')) {
-      return badArg('--target', options['--target'], options['--target'] ? 'invalid_target_extension' : 'missing_required_flag', '`kdna activate` requires `--target <live.kdna>` ending in ".kdna".');
+      throw badArg('--target', options['--target'], options['--target'] ? 'invalid_target_extension' : 'missing_required_flag', '`kdna activate` requires `--target <live.kdna>` ending in ".kdna".');
     }
     if (options['--restore'] !== undefined && !options['--restore'].endsWith('.kdna')) {
-      return badArg('--restore', options['--restore'], 'invalid_restore_extension', '`--restore` must name an archived `.kdna` file.');
+      throw badArg('--restore', options['--restore'], 'invalid_restore_extension', '`--restore` must name an archived `.kdna` file.');
     }
     if (options['--restore'] !== undefined && options['--allow-same-version'] === true) {
-      return conflict(['--restore', '--allow-same-version'], 'restore_conflicts_with_allow_same_version', '`--restore` already permits rolling back versions; drop `--allow-same-version`.');
+      throw conflict(['--restore', '--allow-same-version'], 'restore_conflicts_with_allow_same_version', '`--restore` already permits rolling back versions; drop `--allow-same-version`.');
     }
     if (options['--expect-a'] !== undefined && !/^sha256:[0-9a-f]{64}$/.test(options['--expect-a'])) {
-      return badArg('--expect-a', options['--expect-a'], 'invalid_expect_a', '--expect-a must be a lowercase sha256:<64-hex-chars> digest.');
+      throw badArg('--expect-a', options['--expect-a'], 'invalid_expect_a', '--expect-a must be a lowercase sha256:<64-hex-chars> digest.');
     }
   }
   if (command === 'proposal-pack' && (!options['--output'] || options['--output'].trim() === '')) {
-    return badArg('--output', options['--output'], 'missing_required_flag', '`kdna proposal-pack` requires `--output <proposal.json | dir>`.');
+    throw badArg('--output', options['--output'], 'missing_required_flag', '`kdna proposal-pack` requires `--output <proposal.json | dir>`.');
   }
   if (command === 'pull') {
     if (options['--out'] !== undefined && options['--dir'] !== undefined) {
-      return conflict(['--out', '--dir'], 'cannot_combine_out_and_dir', 'Pass either `--out <file.kdna>` or `--dir <dir>`, not both.');
+      throw conflict(['--out', '--dir'], 'cannot_combine_out_and_dir', 'Pass either `--out <file.kdna>` or `--dir <dir>`, not both.');
     }
     if (options['--out'] !== undefined && !options['--out'].endsWith('.kdna')) {
-      return badArg('--out', options['--out'], 'invalid_output_extension', '`kdna pull --out` requires a path ending in ".kdna".');
+      throw badArg('--out', options['--out'], 'invalid_output_extension', '`kdna pull --out` requires a path ending in ".kdna".');
     }
     if (options['--version'] !== undefined && !parseStrictSemver(options['--version'])) {
-      return badArg('--version', options['--version'], 'invalid_semver', '--version must be a valid SemVer string (e.g. 1.0.2).');
+      throw badArg('--version', options['--version'], 'invalid_semver', '--version must be a valid SemVer string (e.g. 1.0.2).');
     }
     if (options['--lang'] !== undefined && options['--lang'].trim() === '') {
-      return badArg('--lang', options['--lang'], 'empty_lang', '--lang must be a non-empty language tag (e.g. en, zh-CN).');
+      throw badArg('--lang', options['--lang'], 'empty_lang', '--lang must be a non-empty language tag (e.g. en, zh-CN).');
     }
     if (options['--index-url'] !== undefined && !isValidPathString(options['--index-url'])) {
-      return badArg('--index-url', options['--index-url'], 'invalid_index_url', '--index-url must be a non-empty URL or file path without null bytes.');
+      throw badArg('--index-url', options['--index-url'], 'invalid_index_url', '--index-url must be a non-empty URL or file path without null bytes.');
     }
     if (options['--allow-private-index'] === true && options['--index-url'] === undefined) {
-      return badArg('--allow-private-index', undefined, 'allow_private_index_requires_index_url', 'Pass --index-url <https://...> when using --allow-private-index; default public hubs never permit private RFC-1918/ULA addresses.');
+      throw badArg('--allow-private-index', undefined, 'allow_private_index_requires_index_url', 'Pass --index-url <https://...> when using --allow-private-index; default public hubs never permit private RFC-1918/ULA addresses.');
     }
   }
   if (command === 'hub-manifest') {
     if (options['--out'] !== undefined && options['--output'] !== undefined) {
-      return conflict(['--out', '--output'], 'cannot_combine_out_and_output', 'Pass either `--out <file.json>` or `--output <file.json>`, not both.');
+      throw conflict(['--out', '--output'], 'cannot_combine_out_and_output', 'Pass either `--out <file.json>` or `--output <file.json>`, not both.');
     }
     const hubOut = options['--out'] ?? options['--output'];
     if (hubOut !== undefined && !hubOut.endsWith('.json')) {
       const flag = options['--out'] !== undefined ? '--out' : '--output';
-      return badArg(flag, hubOut, 'invalid_output_extension', `\`kdna hub-manifest ${flag}\` requires a path ending in ".json".`);
+      throw badArg(flag, hubOut, 'invalid_output_extension', `\`kdna hub-manifest ${flag}\` requires a path ending in ".json".`);
     }
     if (!options['--owner']) {
-      return badArg('--owner', undefined, 'missing_required_flag', '`kdna hub-manifest` requires `--owner <gh-owner>` (lowercase GitHub username).');
+      throw badArg('--owner', undefined, 'missing_required_flag', '`kdna hub-manifest` requires `--owner <gh-owner>` (lowercase GitHub username).');
     }
     if (!/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/.test(options['--owner'])) {
-      return badArg('--owner', options['--owner'], 'invalid_owner', '--owner must be a lowercase GitHub username matching ^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$.');
+      throw badArg('--owner', options['--owner'], 'invalid_owner', '--owner must be a lowercase GitHub username matching ^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$.');
     }
     if (!options['--slug']) {
-      return badArg('--slug', undefined, 'missing_required_flag', '`kdna hub-manifest` requires `--slug <slug>` (2..64 chars kebab-case).');
+      throw badArg('--slug', undefined, 'missing_required_flag', '`kdna hub-manifest` requires `--slug <slug>` (2..64 chars kebab-case).');
     }
     if (options['--slug'].length < 2 || options['--slug'].length > 64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(options['--slug'])) {
-      return badArg('--slug', options['--slug'], 'invalid_slug', '--slug must be 2..64 lowercase kebab-case characters matching ^[a-z0-9]+(?:-[a-z0-9]+)*$.');
+      throw badArg('--slug', options['--slug'], 'invalid_slug', '--slug must be 2..64 lowercase kebab-case characters matching ^[a-z0-9]+(?:-[a-z0-9]+)*$.');
     }
     if (!options['--release-url']) {
-      return badArg('--release-url', undefined, 'missing_required_flag', '`kdna hub-manifest` requires `--release-url <https-url>`.');
+      throw badArg('--release-url', undefined, 'missing_required_flag', '`kdna hub-manifest` requires `--release-url <https-url>`.');
     }
     if (options['--category'] !== undefined && !['personal-taste', 'engineering-fde', 'curated-reference'].includes(options['--category'])) {
-      return badArg('--category', options['--category'], 'invalid_category', 'Allowed --category values: personal-taste, engineering-fde, curated-reference.');
+      throw badArg('--category', options['--category'], 'invalid_category', 'Allowed --category values: personal-taste, engineering-fde, curated-reference.');
     }
     if (options['--release-state'] !== undefined && !['live', 'staged'].includes(options['--release-state'])) {
-      return badArg('--release-state', options['--release-state'], 'invalid_release_state', 'Allowed --release-state values: live, staged.');
+      throw badArg('--release-state', options['--release-state'], 'invalid_release_state', 'Allowed --release-state values: live, staged.');
     }
     if (options['--lang'] !== undefined && !/^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(options['--lang'])) {
-      return badArg('--lang', options['--lang'], 'invalid_lang', '--lang must be a BCP-47 tag matching ^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$ (e.g. en, zh, zh-CN).');
+      throw badArg('--lang', options['--lang'], 'invalid_lang', '--lang must be a BCP-47 tag matching ^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$ (e.g. en, zh, zh-CN).');
     }
     if (
       options['--repo-url'] !== undefined
@@ -1718,23 +1718,23 @@ function parse(argv, stdoutIsTTY = false) {
         || options['--repo-url'].includes('..')
         || options['--repo-url'].toLowerCase().includes('%2e'))
     ) {
-      return badArg('--repo-url', options['--repo-url'], 'invalid_repository_url', '--repo-url must be https://github.com/<owner>/<repo>.');
+      throw badArg('--repo-url', options['--repo-url'], 'invalid_repository_url', '--repo-url must be https://github.com/<owner>/<repo>.');
     }
     if (
       options['--now'] !== undefined
       && (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(options['--now']) || !Number.isFinite(Date.parse(options['--now'])))
     ) {
-      return badArg('--now', options['--now'], 'invalid_now_timestamp', '--now must be a valid ISO-8601 UTC timestamp (e.g. 2026-12-20T00:00:00Z).');
+      throw badArg('--now', options['--now'], 'invalid_now_timestamp', '--now must be a valid ISO-8601 UTC timestamp (e.g. 2026-12-20T00:00:00Z).');
     }
   }
   if (command === 'extract-trace') {
     for (const arrFlag of ['--git', '--input', '--pr-comments', '--redlines']) {
       for (const val of (options[arrFlag] ?? [])) {
         if (!isValidPathString(val)) {
-          return badArg(arrFlag, val, 'invalid_file_path', `${arrFlag} must be a non-empty path without null bytes.`);
+          throw badArg(arrFlag, val, 'invalid_file_path', `${arrFlag} must be a non-empty path without null bytes.`);
         }
         if (arrFlag === '--git' && val === '-') {
-          return badArg(arrFlag, val, 'invalid_git_repo_path', '`--git` requires a local directory path, not `-`.');
+          throw badArg(arrFlag, val, 'invalid_git_repo_path', '`--git` requires a local directory path, not `-`.');
         }
       }
     }
@@ -1745,43 +1745,43 @@ function parse(argv, stdoutIsTTY = false) {
       ...(options['--redlines'] ?? []).filter(v => v === '-'),
     ].length;
     if (stdinCount > 1) {
-      return conflict(['-'], 'multiple_stdin_inputs', 'Standard input (`-`) may be specified at most once across trace input flags.');
+      throw conflict(['-'], 'multiple_stdin_inputs', 'Standard input (`-`) may be specified at most once across trace input flags.');
     }
     if (options['--max-commits'] !== undefined) {
       const n = Number(options['--max-commits']);
       if (!/^[1-9][0-9]*$/.test(options['--max-commits']) || !Number.isSafeInteger(n) || n > 80) {
-        return badArg('--max-commits', options['--max-commits'], 'invalid_max_commits', '--max-commits must be an integer from 1 through 80.');
+        throw badArg('--max-commits', options['--max-commits'], 'invalid_max_commits', '--max-commits must be an integer from 1 through 80.');
       }
     }
     if (options['--max-judgments'] !== undefined) {
       const n = Number(options['--max-judgments']);
       if (!/^[1-9][0-9]*$/.test(options['--max-judgments']) || !Number.isSafeInteger(n) || n > 500) {
-        return badArg('--max-judgments', options['--max-judgments'], 'invalid_max_judgments', '--max-judgments must be an integer from 1 through 500.');
+        throw badArg('--max-judgments', options['--max-judgments'], 'invalid_max_judgments', '--max-judgments must be an integer from 1 through 500.');
       }
     }
     if (options['--since'] !== undefined && (options['--since'].trim() === '' || options['--since'].trim().startsWith('-'))) {
-      return badArg('--since', options['--since'], 'invalid_since', '--since must be a non-empty Git ref or date expression without a leading "-".');
+      throw badArg('--since', options['--since'], 'invalid_since', '--since must be a non-empty Git ref or date expression without a leading "-".');
     }
     const effOut = options['--output'] ?? options['--out'];
     const effFmt = options['--format'] ?? 'json';
     if (effFmt === 'kdna' && (!effOut || !effOut.endsWith('.kdna'))) {
-      return badArg('--output', effOut, 'invalid_output_extension', '`kdna extract-trace --format kdna` requires `--output <path.kdna>` (or `--out <path.kdna>`) ending in ".kdna".');
+      throw badArg('--output', effOut, 'invalid_output_extension', '`kdna extract-trace --format kdna` requires `--output <path.kdna>` (or `--out <path.kdna>`) ending in ".kdna".');
     }
     if (options['--version'] !== undefined && !parseStrictSemver(options['--version'])) {
-      return badArg('--version', options['--version'], 'invalid_semver', '--version must be a valid SemVer string (e.g. 0.1.0).');
+      throw badArg('--version', options['--version'], 'invalid_semver', '--version must be a valid SemVer string (e.g. 0.1.0).');
     }
   }
   if (command === 'test') {
     if (!options['--suite'] || options['--suite'].trim() === '') {
-      return badArg('--suite', options['--suite'], 'missing_required_flag', '`kdna test` requires `--suite <suite.json>`.');
+      throw badArg('--suite', options['--suite'], 'missing_required_flag', '`kdna test` requires `--suite <suite.json>`.');
     }
   }
   if (command === 'create') {
     if (options['--compression'] !== undefined && !['none', 'rfc0024-tier0', 'rfc0024-tier1'].includes(options['--compression'])) {
-      return badArg('--compression', options['--compression'], 'invalid_compression', 'Allowed --compression values: none, rfc0024-tier0, rfc0024-tier1.');
+      throw badArg('--compression', options['--compression'], 'invalid_compression', 'Allowed --compression values: none, rfc0024-tier0, rfc0024-tier1.');
     }
     if (options['--uncompressed'] === true && options['--compression'] !== undefined && options['--compression'] !== 'none') {
-      return conflict(['--uncompressed', '--compression'], 'uncompressed_conflicts_with_compression', 'Pass either `--uncompressed` (equivalent to `--compression none`) or `--compression <mode>`, not both.');
+      throw conflict(['--uncompressed', '--compression'], 'uncompressed_conflicts_with_compression', 'Pass either `--uncompressed` (equivalent to `--compression none`) or `--compression <mode>`, not both.');
     }
   }
   if (command === 'resolve') {
@@ -1791,10 +1791,10 @@ function parse(argv, stdoutIsTTY = false) {
     for (const rawSpec of options['--layer'] ?? []) {
       const parsedLayer = parseLayerSpec(rawSpec);
       if (!parsedLayer.ok) {
-        return badArg('--layer', rawSpec, parsedLayer.reason, parsedLayer.hint);
+        throw badArg('--layer', rawSpec, parsedLayer.reason, parsedLayer.hint);
       }
       if (seenRoles.has(parsedLayer.role)) {
-        return badArg('--layer', rawSpec, 'duplicate_layer_role', `Layer role "${parsedLayer.role}" was supplied more than once; each --layer must have a distinct role.`);
+        throw badArg('--layer', rawSpec, 'duplicate_layer_role', `Layer role "${parsedLayer.role}" was supplied more than once; each --layer must have a distinct role.`);
       }
       seenRoles.add(parsedLayer.role);
       parsedLayers.push(parsedLayer);
@@ -1806,11 +1806,11 @@ function parse(argv, stdoutIsTTY = false) {
     for (const rawFloor of options['--hard-floor'] ?? []) {
       const roles = String(rawFloor).split(',').map(s => s.trim()).filter(Boolean);
       if (roles.length === 0) {
-        return badArg('--hard-floor', rawFloor, 'empty_hard_floor_role', '--hard-floor requires a non-empty layer role name.');
+        throw badArg('--hard-floor', rawFloor, 'empty_hard_floor_role', '--hard-floor requires a non-empty layer role name.');
       }
       for (const r of roles) {
         if (!usingLock && !seenRoles.has(r)) {
-          return badArg('--hard-floor', r, 'unknown_hard_floor_role', `--hard-floor role "${r}" does not match any declared --layer role (${[...seenRoles].join(', ')}).`);
+          throw badArg('--hard-floor', r, 'unknown_hard_floor_role', `--hard-floor role "${r}" does not match any declared --layer role (${[...seenRoles].join(', ')}).`);
         }
         if (!seenFloors.has(r)) {
           seenFloors.add(r);
@@ -1822,7 +1822,7 @@ function parse(argv, stdoutIsTTY = false) {
   }
   if (command === 'read' && !options['--session']) {
     if (options['--mode'] !== undefined && !READ_MODES.includes(options['--mode'])) {
-      return badArg(
+      throw badArg(
         '--mode',
         options['--mode'],
         'invalid_read_mode',
@@ -1831,138 +1831,138 @@ function parse(argv, stdoutIsTTY = false) {
     }
     if (options['--max-all-bytes'] !== undefined) {
       if (options['--all'] !== true) {
-        return badArg('--max-all-bytes', options['--max-all-bytes'], 'max_all_bytes_requires_all', 'Pass --all when specifying --max-all-bytes <bytes>.');
+        throw badArg('--max-all-bytes', options['--max-all-bytes'], 'max_all_bytes_requires_all', 'Pass --all when specifying --max-all-bytes <bytes>.');
       }
       if (!/^[1-9][0-9]*$/.test(options['--max-all-bytes']) || !Number.isSafeInteger(Number(options['--max-all-bytes']))) {
-        return badArg('--max-all-bytes', options['--max-all-bytes'], 'invalid_max_all_bytes', '--max-all-bytes must be a positive integer byte count (>= 1).');
+        throw badArg('--max-all-bytes', options['--max-all-bytes'], 'invalid_max_all_bytes', '--max-all-bytes must be a positive integer byte count (>= 1).');
       }
     }
     if (options['--all'] === true) {
       if (options['--judgment-id'] !== undefined) {
-        return badArg('--all', undefined, 'all_conflicts_with_judgment_id', `Use either \`--all\` (all judgments, <= ${READ_ALL_MAX_JUDGMENTS}) or \`--judgment-id <id[,id...]>\`, not both.`);
+        throw badArg('--all', undefined, 'all_conflicts_with_judgment_id', `Use either \`--all\` (all judgments, <= ${READ_ALL_MAX_JUDGMENTS}) or \`--judgment-id <id[,id...]>\`, not both.`);
       }
       if (options['--section'] !== undefined) {
-        return badArg('--all', undefined, 'all_conflicts_with_section', 'Use either `--all` or `--section <id>`, not both.');
+        throw badArg('--all', undefined, 'all_conflicts_with_section', 'Use either `--all` or `--section <id>`, not both.');
       }
       if (options['--expand-target'] !== undefined) {
-        return badArg('--all', undefined, 'all_conflicts_with_expand_target', 'Use either `--all` or `--expand-target <kind>:<id>`, not both.');
+        throw badArg('--all', undefined, 'all_conflicts_with_expand_target', 'Use either `--all` or `--expand-target <kind>:<id>`, not both.');
       }
       if (options['--mode'] !== undefined && options['--mode'] !== 'exact_selection') {
-        return badArg('--all', options['--mode'], 'all_conflicts_with_mode', 'Omit --mode (or pass --mode exact_selection) when using --all.');
+        throw badArg('--all', options['--mode'], 'all_conflicts_with_mode', 'Omit --mode (or pass --mode exact_selection) when using --all.');
       }
       if (options['--assets'] !== undefined && options['--artifact-digest'] === undefined) {
-        return badArg('--all', undefined, 'all_requires_artifact_digest_with_assets', 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or run `kdna read <file.kdna> --all`.');
+        throw badArg('--all', undefined, 'all_requires_artifact_digest_with_assets', 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or run `kdna read <file.kdna> --all`.');
       }
     }
   }
   if (options['--expand-target'] !== undefined) {
     if (!parseExpandTargetSpec(options['--expand-target'])) {
-      return badArg('--expand-target', options['--expand-target'], 'invalid_expand_target', 'Pass `--expand-target <kind>:<id>` (e.g. `example:example:j:01` or `revision:rev-1`).');
+      throw badArg('--expand-target', options['--expand-target'], 'invalid_expand_target', 'Pass `--expand-target <kind>:<id>` (e.g. `example:example:j:01` or `revision:rev-1`).');
     }
     if (options['--judgment-id'] !== undefined || options['--section'] !== undefined) {
-      return conflict(['--expand-target', options['--judgment-id'] !== undefined ? '--judgment-id' : '--section'], 'cannot_combine_expand_target_and_selection', 'Use either --expand-target or --judgment-id / --section, not both.');
+      throw conflict(['--expand-target', options['--judgment-id'] !== undefined ? '--judgment-id' : '--section'], 'cannot_combine_expand_target_and_selection', 'Use either --expand-target or --judgment-id / --section, not both.');
     }
     if (options['--assets'] !== undefined && options['--artifact-digest'] === undefined) {
-      return conflict(['--expand-target', '--assets'], 'cannot_combine_expand_target_and_assets', 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or use --session with --assets.');
+      throw conflict(['--expand-target', '--assets'], 'cannot_combine_expand_target_and_assets', 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or use --session with --assets.');
     }
     if (options['--mode'] !== undefined && options['--mode'] !== 'expand') {
-      return conflict(['--expand-target', `--mode ${options['--mode']}`], 'expand_target_conflicts_with_mode', 'Omit --mode (or pass --mode expand) when using --expand-target.');
+      throw conflict(['--expand-target', `--mode ${options['--mode']}`], 'expand_target_conflicts_with_mode', 'Omit --mode (or pass --mode expand) when using --expand-target.');
     }
   }
   if (options['--artifact-digest'] !== undefined && !/^sha256:[0-9a-f]{64}$/.test(options['--artifact-digest'])) {
-    return badArg('--artifact-digest', options['--artifact-digest'], 'invalid_artifact_digest', '--artifact-digest must be a lowercase sha256:<64-hex-chars> digest.');
+    throw badArg('--artifact-digest', options['--artifact-digest'], 'invalid_artifact_digest', '--artifact-digest must be a lowercase sha256:<64-hex-chars> digest.');
   }
   if (((command === 'init' && options['--with-suite'] !== true) || command === 'compile' || command === 'source-open') && options['--output'] !== undefined && !options['--output'].endsWith('.json')) {
-    return badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command} --output\` requires a path ending in ".json".`);
+    throw badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command} --output\` requires a path ending in ".json".`);
   }
   if (command === 'export-draft' && (!options['--output'] || !options['--output'].endsWith('.json'))) {
-    return badArg('--output', options['--output'], 'invalid_output_extension', '`kdna export-draft` requires --output <path.json> ending in ".json".');
+    throw badArg('--output', options['--output'], 'invalid_output_extension', '`kdna export-draft` requires --output <path.json> ending in ".json".');
   }
   if (command === 'draft-patch') {
     if (options['--in-place'] === true && options['--output'] !== undefined) {
-      return conflict(['--in-place', '--output'], 'cannot_combine_in_place_and_output', 'Pass either `--in-place` or `--output <next.json>`, not both.');
+      throw conflict(['--in-place', '--output'], 'cannot_combine_in_place_and_output', 'Pass either `--in-place` or `--output <next.json>`, not both.');
     }
     const isDryRun = options['--dry-run'] === true;
     if (!isDryRun) {
       if (options['--in-place'] !== true) {
         if (!options['--output'] || !options['--output'].endsWith('.json')) {
-          return badArg('--output', options['--output'], 'invalid_output_extension', '`kdna draft-patch` requires `--output <path.json>` (ending in ".json"), `--in-place`, or `--dry-run`.');
+          throw badArg('--output', options['--output'], 'invalid_output_extension', '`kdna draft-patch` requires `--output <path.json>` (ending in ".json"), `--in-place`, or `--dry-run`.');
         }
       } else if (!file || !file.endsWith('.json')) {
-        return badArg(null, file, 'invalid_output_extension', '`kdna draft-patch --in-place` requires a target draft path ending in ".json".');
+        throw badArg(null, file, 'invalid_output_extension', '`kdna draft-patch --in-place` requires a target draft path ending in ".json".');
       }
     } else {
       if (options['--output'] !== undefined && !options['--output'].endsWith('.json')) {
-        return badArg('--output', options['--output'], 'invalid_output_extension', '`kdna draft-patch --output` requires a path ending in ".json".');
+        throw badArg('--output', options['--output'], 'invalid_output_extension', '`kdna draft-patch --output` requires a path ending in ".json".');
       }
       if (options['--in-place'] === true && (!file || !file.endsWith('.json'))) {
-        return badArg(null, file, 'invalid_output_extension', '`kdna draft-patch --in-place` requires a target draft path ending in ".json".');
+        throw badArg(null, file, 'invalid_output_extension', '`kdna draft-patch --in-place` requires a target draft path ending in ".json".');
       }
     }
     if (!options['--patch'] || !options['--patch'].endsWith('.json')) {
-      return badArg('--patch', options['--patch'], options['--patch'] ? 'invalid_patch_extension' : 'missing_required_flag', '`kdna draft-patch` requires `--patch <patch.json>` ending in ".json".');
+      throw badArg('--patch', options['--patch'], options['--patch'] ? 'invalid_patch_extension' : 'missing_required_flag', '`kdna draft-patch` requires `--patch <patch.json>` ending in ".json".');
     }
     if (options['--max-shrink-pct'] !== undefined) {
       const rawPct = String(options['--max-shrink-pct']).trim();
       const numPct = Number(rawPct);
       if (rawPct === '' || !Number.isFinite(numPct) || numPct < 0 || numPct > 100) {
-        return badArg('--max-shrink-pct', options['--max-shrink-pct'], 'invalid_max_shrink_pct', '--max-shrink-pct must be a finite number from 0 through 100.');
+        throw badArg('--max-shrink-pct', options['--max-shrink-pct'], 'invalid_max_shrink_pct', '--max-shrink-pct must be a finite number from 0 through 100.');
       }
     }
   }
   if (command === 'triage-apply') {
     if (!options['--decisions']) {
-      return badArg('--decisions', undefined, 'missing_required_flag', '`kdna triage-apply` requires `--decisions <triage.json>`.');
+      throw badArg('--decisions', undefined, 'missing_required_flag', '`kdna triage-apply` requires `--decisions <triage.json>`.');
     }
     if (options['--output'] !== undefined && !options['--output'].endsWith('.json')) {
-      return badArg('--output', options['--output'], 'invalid_output_extension', '`kdna triage-apply --output` requires a path ending in ".json".');
+      throw badArg('--output', options['--output'], 'invalid_output_extension', '`kdna triage-apply --output` requires a path ending in ".json".');
     }
     if (options['--emit-patch'] !== true && options['--dry-run'] !== true && !options['--output']) {
-      return badArg('--output', undefined, 'missing_required_flag', '`kdna triage-apply` requires `--output <out.json>` (or pass `--emit-patch` / `--dry-run`).');
+      throw badArg('--output', undefined, 'missing_required_flag', '`kdna triage-apply` requires `--output <out.json>` (or pass `--emit-patch` / `--dry-run`).');
     }
   }
   if (command === 'diff') {
     if (options['--structural-parity'] === true && options['--git-external-diff'] === true) {
-      return conflict(['--structural-parity', '--git-external-diff'], 'cannot_combine_structural_parity_and_git_external_diff', 'Pass either `--structural-parity` or `--git-external-diff`, not both.');
+      throw conflict(['--structural-parity', '--git-external-diff'], 'cannot_combine_structural_parity_and_git_external_diff', 'Pass either `--structural-parity` or `--git-external-diff`, not both.');
     }
     if (options['--audit-regression'] === true && options['--structural-parity'] === true) {
-      return conflict(['--audit-regression', '--structural-parity'], 'audit_regression_conflicts_with_structural_parity', 'Pass either `--audit-regression` or `--structural-parity`, not both.');
+      throw conflict(['--audit-regression', '--structural-parity'], 'audit_regression_conflicts_with_structural_parity', 'Pass either `--audit-regression` or `--structural-parity`, not both.');
     }
     if (options['--audit-regression'] === true && options['--compact'] === true) {
-      return conflict(['--audit-regression', '--compact'], 'audit_regression_conflicts_with_compact', 'Pass either `--audit-regression` or `--compact`, not both.');
+      throw conflict(['--audit-regression', '--compact'], 'audit_regression_conflicts_with_compact', 'Pass either `--audit-regression` or `--compact`, not both.');
     }
     if (options['--audit-regression'] === true && options['--git-external-diff'] === true) {
-      return conflict(['--audit-regression', '--git-external-diff'], 'audit_regression_conflicts_with_git_external_diff', 'Pass either `--audit-regression` or `--git-external-diff`, not both.');
+      throw conflict(['--audit-regression', '--git-external-diff'], 'audit_regression_conflicts_with_git_external_diff', 'Pass either `--audit-regression` or `--git-external-diff`, not both.');
     }
     if (options['--fail-on-regression'] === true && options['--audit-regression'] !== true) {
-      return badArg('--fail-on-regression', undefined, 'fail_on_regression_requires_audit_regression', 'Pass `--audit-regression` together with `--fail-on-regression`.');
+      throw badArg('--fail-on-regression', undefined, 'fail_on_regression_requires_audit_regression', 'Pass `--audit-regression` together with `--fail-on-regression`.');
     }
     if (options['--compact'] === true && options['--verbose'] === true) {
-      return conflict(['--compact', '--verbose'], 'compact_conflicts_with_verbose', 'Use `--compact` for lean semantic JSON output, OR `--verbose` for full verbose output; do not combine both.');
+      throw conflict(['--compact', '--verbose'], 'compact_conflicts_with_verbose', 'Use `--compact` for lean semantic JSON output, OR `--verbose` for full verbose output; do not combine both.');
     }
     if (options['--compact'] === true && options['--git-external-diff'] === true) {
-      return conflict(['--compact', '--git-external-diff'], 'compact_conflicts_with_git_external_diff', '`--compact` only applies to JSON `kdna diff`, not `--git-external-diff`.');
+      throw conflict(['--compact', '--git-external-diff'], 'compact_conflicts_with_git_external_diff', '`--compact` only applies to JSON `kdna diff`, not `--git-external-diff`.');
     }
     if (options['--compact'] === true && options['--structural-parity'] === true) {
-      return conflict(['--compact', '--structural-parity'], 'compact_conflicts_with_structural_parity', 'Pass either `--compact` or `--structural-parity`, not both.');
+      throw conflict(['--compact', '--structural-parity'], 'compact_conflicts_with_structural_parity', 'Pass either `--compact` or `--structural-parity`, not both.');
     }
   }
   if (command === 'lint') {
     if (options['--closure'] && options['--no-closure']) {
-      return conflict(['--closure', '--no-closure'], 'conflicting_closure_flags', 'Pass either --closure or --no-closure, not both.');
+      throw conflict(['--closure', '--no-closure'], 'conflicting_closure_flags', 'Pass either --closure or --no-closure, not both.');
     }
     if (options['--fail-on'] !== undefined && !['error', 'system', 'advisory'].includes(options['--fail-on'])) {
-      return badArg('--fail-on', options['--fail-on'], 'invalid_fail_on', 'Allowed --fail-on values: error, system, advisory.');
+      throw badArg('--fail-on', options['--fail-on'], 'invalid_fail_on', 'Allowed --fail-on values: error, system, advisory.');
     }
     if (options['--format-only'] === true && options['--require-craft-clean'] === true) {
-      return fail('KDNA_LINT_FORMAT_ONLY_NOT_CRAFT_CLEAN', {
+      throw fail('KDNA_LINT_FORMAT_ONLY_NOT_CRAFT_CLEAN', {
         flags: ['--format-only', '--require-craft-clean'],
         reason: 'format_only_skips_craft_checked',
         hint: '`--format-only` skips CRAFT_CHECKED; omit `--format-only` to require craft-clean verification.',
       });
     }
     if (options['--format-only'] === true && options['--fail-on'] === 'advisory') {
-      return fail('KDNA_LINT_FORMAT_ONLY_NOT_CRAFT_CLEAN', {
+      throw fail('KDNA_LINT_FORMAT_ONLY_NOT_CRAFT_CLEAN', {
         flags: ['--format-only', '--fail-on advisory'],
         reason: 'format_only_skips_craft_checked',
         hint: '`--format-only` skips CRAFT_CHECKED; omit `--format-only` when gating on craft/advisory quality.',
@@ -1970,36 +1970,36 @@ function parse(argv, stdoutIsTTY = false) {
     }
     if ((options['--as-of'] !== undefined || options['--stale-after-days'] !== undefined) && options['--staleness'] !== true) {
       const f = options['--as-of'] !== undefined ? '--as-of' : '--stale-after-days';
-      return badArg(f, options[f], 'staleness_flag_requires_staleness', `Pass --staleness when specifying ${f}.`);
+      throw badArg(f, options[f], 'staleness_flag_requires_staleness', `Pass --staleness when specifying ${f}.`);
     }
     if (options['--as-of'] !== undefined && (!/^\d{4}-\d{2}-\d{2}$/.test(options['--as-of']) || !Number.isFinite(Date.parse(`${options['--as-of']}T00:00:00Z`)))) {
-      return badArg('--as-of', options['--as-of'], 'invalid_as_of_date', '--as-of must be a valid YYYY-MM-DD UTC date.');
+      throw badArg('--as-of', options['--as-of'], 'invalid_as_of_date', '--as-of must be a valid YYYY-MM-DD UTC date.');
     }
     if (options['--stale-after-days'] !== undefined && (!/^(0|[1-9][0-9]*)$/.test(options['--stale-after-days']) || !Number.isSafeInteger(Number(options['--stale-after-days'])))) {
-      return badArg('--stale-after-days', options['--stale-after-days'], 'invalid_stale_after_days', '--stale-after-days must be a non-negative integer.');
+      throw badArg('--stale-after-days', options['--stale-after-days'], 'invalid_stale_after_days', '--stale-after-days must be a non-negative integer.');
     }
   }
   if ((command.startsWith('source-') || command === 'convert') && !/^sha256:[0-9a-f]{64}$/.test(options['--expected-a'] || '')) {
-    return badArg('--expected-a', options['--expected-a'], 'invalid_expected_a', '--expected-a must be a lowercase sha256:<64-hex-chars> digest.');
+    throw badArg('--expected-a', options['--expected-a'], 'invalid_expected_a', '--expected-a must be a lowercase sha256:<64-hex-chars> digest.');
   }
   if (command === 'source-pack' && !options['--edits']) {
-    return badArg('--edits', undefined, 'missing_required_flag', '`kdna source-pack` requires `--edits <edits.json>`.');
+    throw badArg('--edits', undefined, 'missing_required_flag', '`kdna source-pack` requires `--edits <edits.json>`.');
   }
   if ((command === 'source-pack' || command === 'convert') && (!options['--output'] || !options['--output'].endsWith('.kdna'))) {
-    return badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command}\` requires --output <path.kdna> ending in ".kdna".`);
+    throw badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command}\` requires --output <path.kdna> ending in ".kdna".`);
   }
   if (options['--section'] !== undefined) {
     if (options['--section'].trim() === '') {
-      return badArg('--section', options['--section'], 'empty_section_id', '--section must be a non-empty section id, number, or title.');
+      throw badArg('--section', options['--section'], 'empty_section_id', '--section must be a non-empty section id, number, or title.');
     }
     if (options['--judgment-id'] !== undefined) {
-      return conflict(['--section', '--judgment-id'], 'cannot_combine_section_and_judgment_id', 'Select either by --section or by --judgment-id, not both.');
+      throw conflict(['--section', '--judgment-id'], 'cannot_combine_section_and_judgment_id', 'Select either by --section or by --judgment-id, not both.');
     }
     if (options['--assets'] !== undefined && options['--artifact-digest'] === undefined) {
-      return conflict(['--section', '--assets'], 'cannot_combine_section_and_assets', 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or use --session with --assets.');
+      throw conflict(['--section', '--assets'], 'cannot_combine_section_and_assets', 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or use --session with --assets.');
     }
     if (options['--mode'] !== undefined && options['--mode'] !== 'exact_selection') {
-      return conflict(['--section', `--mode ${options['--mode']}`], 'section_requires_exact_selection', 'Omit --mode or pass --mode exact_selection when using --section.');
+      throw conflict(['--section', `--mode ${options['--mode']}`], 'section_requires_exact_selection', 'Omit --mode or pass --mode exact_selection when using --section.');
     }
   }
   // A session carries one ReadRequest per line, so a CLI-level request option may
@@ -2007,22 +2007,22 @@ function parse(argv, stdoutIsTTY = false) {
   // --password-prompt is refused with --session because --session owns stdin.
   if (options['--session']) {
     if (options['--password-prompt'] === true) {
-      return conflict(['--session', '--password-prompt'], 'session_owns_stdin', 'Use --password-env, --password-keychain, --password-cmd, --password-file, or --password-fd with --session.');
+      throw conflict(['--session', '--password-prompt'], 'session_owns_stdin', 'Use --password-env, --password-keychain, --password-cmd, --password-file, or --password-fd with --session.');
     }
     if (options['--all'] === true) {
-      return badArg('--all', undefined, 'flag_not_allowed_with_session', '--all cannot be combined with --session; send per-request fields on stdin instead.');
+      throw badArg('--all', undefined, 'flag_not_allowed_with_session', '--all cannot be combined with --session; send per-request fields on stdin instead.');
     }
     if (options['--include-examples'] === true) {
-      return badArg('--include-examples', undefined, 'flag_not_allowed_with_session', '--include-examples cannot be combined with --session; pass `"include_examples": true` in per-request JSON or use one-shot `--mode exact_selection --include-examples`.');
+      throw badArg('--include-examples', undefined, 'flag_not_allowed_with_session', '--include-examples cannot be combined with --session; pass `"include_examples": true` in per-request JSON or use one-shot `--mode exact_selection --include-examples`.');
     }
     const disallowedInSession = Object.keys(options).find(k => !['--view', '--view-accept', '--format', '--assets', '--budget-strategy', '--max-inline-brake-hops', '--password-fd', '--password-file', '--password-env', '--password-keychain', '--password-cmd', '--slot-index'].includes(k) && valued.has(k));
     if (disallowedInSession) {
-      return badArg(disallowedInSession, options[disallowedInSession], 'flag_not_allowed_with_session', `${disallowedInSession} cannot be combined with --session; send per-request fields on stdin instead.`);
+      throw badArg(disallowedInSession, options[disallowedInSession], 'flag_not_allowed_with_session', `${disallowedInSession} cannot be combined with --session; send per-request fields on stdin instead.`);
     }
   } else if (command === 'read') {
     if (options['--budget'] !== undefined) {
       if (!/^(0|[1-9][0-9]*)$/.test(options['--budget']) || !Number.isSafeInteger(Number(options['--budget']))) {
-        return badArg('--budget', options['--budget'], 'invalid_budget', '--budget must be a non-negative integer byte count.');
+        throw badArg('--budget', options['--budget'], 'invalid_budget', '--budget must be a non-negative integer byte count.');
       }
     }
     const hasExpandTarget = options['--expand-target'] !== undefined;
@@ -2031,21 +2031,21 @@ function parse(argv, stdoutIsTTY = false) {
     const effectiveMode = options['--mode'] ?? (hasExpandTarget ? 'expand' : ((hasSection || hasAll) ? 'exact_selection' : 'catalog'));
     if (options['--include-examples'] === true) {
       if (effectiveMode !== 'exact_selection') {
-        return badArg('--include-examples', options['--mode'] ?? effectiveMode, 'include_examples_requires_exact_selection', '`--include-examples` is only allowed with `--mode exact_selection` (or `--section` / `--all`).');
+        throw badArg('--include-examples', options['--mode'] ?? effectiveMode, 'include_examples_requires_exact_selection', '`--include-examples` is only allowed with `--mode exact_selection` (or `--section` / `--all`).');
       }
       if (options['--view'] !== undefined && options['--view'] !== 'body') {
-        return badArg('--include-examples', options['--view'], 'include_examples_requires_body_view', '`--include-examples` only applies to `--view body`.');
+        throw badArg('--include-examples', options['--view'], 'include_examples_requires_body_view', '`--include-examples` only applies to `--view body`.');
       }
     }
     if (['whole_asset', 'catalog', 'overview'].includes(effectiveMode)) {
       const badSelFlag = ['--asset-id', '--asset-version', '--judgment-id'].find(k => options[k] !== undefined);
       if (badSelFlag) {
-        return badArg(badSelFlag, options[badSelFlag], 'selection_flag_not_allowed_for_mode', `${badSelFlag} only applies to --mode exact_selection.`);
+        throw badArg(badSelFlag, options[badSelFlag], 'selection_flag_not_allowed_for_mode', `${badSelFlag} only applies to --mode exact_selection.`);
       }
     }
     if (effectiveMode === 'exact_selection') {
       if (options['--judgment-id'] === undefined && !hasSection && !hasAll) {
-        return badArg(
+        throw badArg(
           '--judgment-id',
           undefined,
           'exact_selection_requires_judgment_id',
@@ -2055,15 +2055,15 @@ function parse(argv, stdoutIsTTY = false) {
       if (options['--judgment-id'] !== undefined) {
         const jids = options['--judgment-id'].split(',');
         if (jids.some(id => id === '')) {
-          return badArg('--judgment-id', options['--judgment-id'], 'empty_judgment_id', 'Provide one or more non-empty judgment IDs from `kdna read <file> --mode catalog`.');
+          throw badArg('--judgment-id', options['--judgment-id'], 'empty_judgment_id', 'Provide one or more non-empty judgment IDs from `kdna read <file> --mode catalog`.');
         }
         if (new Set(jids).size !== jids.length) {
-          return badArg('--judgment-id', options['--judgment-id'], 'duplicate_judgment_id', 'List each judgment ID at most once.');
+          throw badArg('--judgment-id', options['--judgment-id'], 'duplicate_judgment_id', 'List each judgment ID at most once.');
         }
       }
     }
     if (effectiveMode === 'expand' && !hasExpandTarget) {
-      return badArg(
+      throw badArg(
         '--mode',
         'expand',
         'expand_requires_target_or_session',
