@@ -629,7 +629,7 @@ test('kdna read --max-inline-brake-hops folds >=2-hop transitive brakes on dense
     assert.equal(badHops.code, 2);
 
     const readPkg = require('@aikdna/kdna-read/package.json');
-    assert.equal(readPkg.version, '0.15.1');
+    assert.equal(readPkg.version, '0.15.2');
 
     // One-shot --compact --max-inline-brake-hops 1 (Read 0.14.0)
     const folded = await invoke([

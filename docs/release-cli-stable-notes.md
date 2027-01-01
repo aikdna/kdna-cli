@@ -1,5 +1,11 @@
 # Stable CLI change notes
 
+## CLI 0.49.2
+
+- Binds exact live companion packages `@aikdna/kdna-core@0.39.2` and `@aikdna/kdna-read@0.15.2` (`composeMultiAssetCatalog`, `MULTI_CATALOG_CONTRACT`, recursive deep volatile stripping, `compact: false` parity, and OS username/path sanitization without mutating Container `0.6.0` bytes).
+- Ships `F-10` unified multi-asset catalog and overview reading (`kdna read <f1> <f2> ... --allow-read --mode catalog|overview [--compact]` and `--assets`) with array-backed positional files (comma-safe), recursive volatile-key stripping across success and partial-failure slots (`>= 99%` cross-turn prompt-cache prefix sharing), safe basename path sanitization, cross-asset F-01 `multi_asset_safety_gate` + `artifact_digest` in JSON and `--format human`, and `--asset-id` Step-2 routing with duplicate deduplication, password-error preservation, and `available_asset_versions` diagnostics.
+- Adds `F-09` non-blocking advisory `KDNA_CRAFT_SCOPE_EXCLUDES_SAFETY_BRAKE` (`severity: warning`, `stage: advisory`) in `src/lint-core.js` with `O(n)` concept-scoped positive-brake handling, Chinese troubleshooting verb and negated exclusion exemptions, ASCII sentence splitting, and `--allow-read` redaction.
+
 ## CLI 0.49.1
 
 - Binds exact live companion packages `@aikdna/kdna-core@0.39.1` and `@aikdna/kdna-read@0.15.1` (`CATALOG_WHEN_CJK_WEIGHT = 0.5` for 24 CJK chars per 12-unit `when` window, plus F-01/F-02 `catalog_routing_summary` machine routing invariants without mutating human `asset.scope` or Container `0.6.0` bytes).

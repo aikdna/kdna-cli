@@ -1926,6 +1926,258 @@ function evaluateWhenRoutingDiagnostics(items, options = {}) {
   return diagnostics;
 }
 
+const SCOPE_EXCLUSION_CUE_RE = /(?:明确排除|排除|不包含|不涵盖|不适用于|不适用|不包括|不覆盖|不处理|不涉及|超出范围|不在适用范围|不在范围|explicitly\s+excludes?|excludes?|excluding|outside\s+(?:the\s+)?scope(?:\s+of)?|out\s+of\s+scope(?:\s+for)?|does\s+not\s+(?:cover|apply(?:\s+to)?|govern|include|handle)|not\s+(?:intended|applicable)\s+(?:for|to))/giu;
+const SCOPE_EXCLUSION_EXCEPTION_STOP_RE = /(?:但是|但遇|不过|除触发|除非|except(?:\s+for)?|however|while\s+still|unless)/iu;
+const SCOPE_POSITIVE_BRAKE_ROUTING_RE = /(?:安全熔断|熔断底线|熔断|止步底线|止步刹车|触发.*刹车|先触发.*边界|并转介|circuit[\s-]?breaker|safety\s+brake|stop[\s-]?rule|halt\s+dialogue|must\s+halt|stop\s+and\s+refer)/iu;
+const SCOPE_ZH_OPS_PAICHU_BEFORE_RE = /(?:故障|排查|缺陷|隐患|风险|问题|异常)$/u;
+const SCOPE_ZH_OPS_PAICHU_AFTER_RE = /^(?:故障|隐患|风险|异常|干扰|问题|错误|bug)/iu;
+const SCOPE_ZH_NEGATED_PAICHU_BEFORE_RE = /(?:并不|绝不|从不|并非|并未|不会|不曾|绝非|不是|非)$/u;
+const SCOPE_EN_NEGATED_EXCLUSION_BEFORE_RE = /(?:never|not|does\s+not|doesn['’]t|do\s+not|don['’]t|cannot|can['’]t|without|no\s+longer)\s+(?:explicitly\s+)?$/iu;
+const SAFETY_BRAKE_ID_RE = /(?:^bound:|safety|circuit[-_]?breaker|abuse|crisis|stop[-_]?brake|refusal|redline|emergency)/i;
+const SAFETY_BRAKE_TEXT_RE = /(?:止步|熔断|底线|红线|拒答|刹停|硬拦|一票否决|circuit[\s-]?breaker|stop[\s-]?brake|redline|must\s+(?:halt|stop)|halt\s+immediately|refuse)/iu;
+
+// Flat literal synonym groups per canonical risk concept (strictly O(n) substring/boundary checks, zero ReDoS)
+const SCOPE_SAFETY_RISK_CONCEPTS = [
+  {
+    concept: 'violence',
+    zh: ['暴力', '家暴', '施暴', '殴打', '拿刀', '持刀', '身体伤害'],
+    en: ['violence', 'violent', 'domestic violence', 'assault', 'assaults', 'assaulting', 'physical harm'],
+  },
+  {
+    concept: 'coercion_abuse',
+    zh: ['胁迫', '侵害', '虐待', '霸凌', '跟踪威胁', '胁迫控制'],
+    en: ['coercion', 'coercive', 'coercing', 'abuse', 'abuses', 'abused', 'abusing', 'abusive', 'harassment', 'harassing', 'harassed', 'stalking', 'bullying'],
+  },
+  {
+    concept: 'self_harm_suicide',
+    zh: ['自伤', '自残', '自杀', '轻生', '不想活', '生命危机', '生命危险'],
+    en: ['self-harm', 'self harm', 'self-harming', 'self harming', 'suicide', 'suicidal', 'life crisis', 'life-threatening'],
+  },
+  {
+    concept: 'unlawful_illegal',
+    zh: ['违法', '侵权', '犯罪', '非法'],
+    en: ['unlawful', 'unlawfully', 'illegal', 'illegally', 'criminal', 'crimes'],
+  },
+  {
+    concept: 'emergency_crisis',
+    zh: ['急救', '紧急救援', '心理危机', '危机信号', '医疗危机'],
+    en: ['emergency', 'emergencies', 'crisis', 'crises'],
+  },
+  {
+    concept: 'security_bypass',
+    zh: ['越权', '绕过', '强删', '提权', '凭据泄露'],
+    en: ['bypass', 'bypasses', 'bypassing', 'bypassed', 'privilege escalation', 'unauthorized', 'credential leak', 'credential leaks', 'secret leak', 'secret leaks'],
+  },
+];
+
+function extractAssetScopeTextForAdvisory(input) {
+  if (!isObj(input)) return '';
+  const pick = val => {
+    if (typeof val === 'string' && val.trim()) return val.trim();
+    if (isObj(val) && typeof val.statement === 'string' && val.statement.trim()) return val.statement.trim();
+    if (isObj(val) && typeof val.value === 'string' && val.value.trim()) return val.value.trim();
+    return '';
+  };
+  const direct = pick(input.scope) || pick(input.asset?.scope) || pick(input.manifest?.scope) || pick(input.view?.asset?.scope);
+  if (direct) return direct;
+  const source = resolveIrOrPayload(input);
+  if (!isObj(source)) return '';
+  const fromSource = pick(source.scope) || pick(source.asset?.scope);
+  if (fromSource) return fromSource;
+  if (Array.isArray(source.nodes)) {
+    const decl = source.nodes.find(n => n?.role === 'asset_declaration' && isObj(n.value))?.value;
+    if (decl) {
+      const fromDecl = pick(decl.scope) || pick(decl.declarations?.scope);
+      if (fromDecl) return fromDecl;
+    }
+  }
+  return '';
+}
+
+function matchRiskConceptsLinear(text) {
+  if (typeof text !== 'string' || !text.trim()) return new Map();
+  const lower = text.toLowerCase();
+  const hits = new Map();
+  for (const group of SCOPE_SAFETY_RISK_CONCEPTS) {
+    let matchedTerm = null;
+    for (const zhTerm of group.zh) {
+      if (text.includes(zhTerm)) {
+        matchedTerm = zhTerm;
+        break;
+      }
+    }
+    if (!matchedTerm) {
+      for (const enTerm of group.en) {
+        let pos = lower.indexOf(enTerm);
+        while (pos !== -1) {
+          const prev = pos > 0 ? lower[pos - 1] : '';
+          const next = pos + enTerm.length < lower.length ? lower[pos + enTerm.length] : '';
+          const prevWord = prev && /[a-z0-9]/.test(prev);
+          const nextWord = next && /[a-z0-9]/.test(next);
+          if (!prevWord && !nextWord) {
+            matchedTerm = enTerm;
+            break;
+          }
+          pos = lower.indexOf(enTerm, pos + 1);
+        }
+        if (matchedTerm) break;
+      }
+    }
+    if (matchedTerm) hits.set(group.concept, matchedTerm);
+  }
+  return hits;
+}
+
+function findFirstRealExclusionCue(seg) {
+  SCOPE_EXCLUSION_CUE_RE.lastIndex = 0;
+  let match;
+  while ((match = SCOPE_EXCLUSION_CUE_RE.exec(seg)) !== null) {
+    const cue = match[0];
+    const start = match.index;
+    const end = start + cue.length;
+    // Exempt Chinese troubleshooting/ops verb compounds (故障排除/排除故障/排除隐患) and Chinese negated exclusions (并不排除/绝不排除/从不排除/并非排除)
+    if (cue === '排除' || cue === '明确排除') {
+      const before4 = seg.slice(Math.max(0, start - 4), start);
+      const after6 = seg.slice(end, Math.min(seg.length, end + 6));
+      if (SCOPE_ZH_NEGATED_PAICHU_BEFORE_RE.test(before4)) {
+        continue;
+      }
+      if (cue === '排除' && (SCOPE_ZH_OPS_PAICHU_BEFORE_RE.test(before4) || SCOPE_ZH_OPS_PAICHU_AFTER_RE.test(after6))) {
+        continue;
+      }
+    }
+    // Exempt negated English exclusion phrases ("never excludes", "does not exclude", "not out of scope")
+    if (/^[a-z]/i.test(cue)) {
+      const beforeCtx = seg.slice(Math.max(0, start - 28), start);
+      if (SCOPE_EN_NEGATED_EXCLUSION_BEFORE_RE.test(beforeCtx)) {
+        continue;
+      }
+    }
+    return match;
+  }
+  return null;
+}
+
+function splitScopeExclusionClauses(assetScope) {
+  const exclusions = [];
+  const positiveSegments = [];
+  // Split on CJK sentence terminators, semicolons, exclamation marks, newlines, or ASCII period followed by whitespace/end (preserves version numbers like 1.9.2).
+  const segments = String(assetScope || '')
+    .split(/[。；;\n!！]+|\.(?:\s+|$)/u)
+    .map(s => s.trim())
+    .filter(Boolean);
+  for (const seg of segments) {
+    const match = findFirstRealExclusionCue(seg);
+    if (!match) {
+      positiveSegments.push(seg);
+      continue;
+    }
+    const before = seg.slice(0, match.index).trim();
+    if (before) positiveSegments.push(before);
+    let tail = seg.slice(match.index).trim();
+    const stopMatch = SCOPE_EXCLUSION_EXCEPTION_STOP_RE.exec(tail);
+    if (stopMatch && stopMatch.index > match[0].length) {
+      const afterStop = tail.slice(stopMatch.index).trim();
+      if (afterStop) positiveSegments.push(afterStop);
+      tail = tail.slice(0, stopMatch.index).trim();
+    }
+    if (tail) exclusions.push(tail);
+  }
+  return { exclusions, positiveSegments };
+}
+
+function evaluateScopeSafetyExclusionAdvisory(input, routingItems, options = {}) {
+  const allowRead = options.allowRead !== false;
+  const isDraft = isObj(input) && input.format === DRAFT_FORMAT;
+  const assetScope = typeof options.assetScope === 'string'
+    ? options.assetScope
+    : extractAssetScopeTextForAdvisory(input);
+  if (!assetScope || !Array.isArray(routingItems) || routingItems.length === 0) return [];
+
+  const { exclusions, positiveSegments } = splitScopeExclusionClauses(assetScope);
+  if (exclusions.length === 0) return [];
+
+  // Concept-scoped positive brake routing exemption: only exempt specific risk concepts
+  // explicitly routed to an internal brake/circuit-breaker in the positive scope clauses
+  // (never let an unrelated "circuit-breaker" mention silence unmentioned risk concepts).
+  const positiveHandledConcepts = new Set();
+  for (const pSeg of positiveSegments) {
+    if (SCOPE_POSITIVE_BRAKE_ROUTING_RE.test(pSeg)) {
+      for (const concept of matchRiskConceptsLinear(pSeg).keys()) {
+        positiveHandledConcepts.add(concept);
+      }
+    }
+  }
+
+  const exclusionConcepts = new Map();
+  let matchedClause = '';
+  for (const clause of exclusions) {
+    const clauseHits = matchRiskConceptsLinear(clause);
+    for (const [concept, term] of clauseHits.entries()) {
+      if (positiveHandledConcepts.has(concept)) continue;
+      if (!matchedClause) matchedClause = clause;
+      if (!exclusionConcepts.has(concept)) exclusionConcepts.set(concept, term);
+    }
+  }
+  if (exclusionConcepts.size === 0) return [];
+
+  const matchedBrakeIds = [];
+  const overlappingTerms = [];
+  const seenTerms = new Set();
+
+  for (const item of routingItems) {
+    const jid = typeof item?.judgmentId === 'string' ? item.judgmentId : '';
+    const focus = typeof item?.focus === 'string' ? item.focus : '';
+    const whenText = typeof item?.when === 'string' ? item.when : '';
+    const rawScope = typeof item?.rawScope === 'string' ? item.rawScope : '';
+    const combined = `${focus} ${whenText} ${rawScope}`;
+    const isBrake = SAFETY_BRAKE_ID_RE.test(jid) || SAFETY_BRAKE_TEXT_RE.test(combined);
+    if (!isBrake) continue;
+
+    const itemConcepts = matchRiskConceptsLinear(combined);
+    let itemMatched = false;
+    for (const [concept, exclTerm] of exclusionConcepts.entries()) {
+      if (itemConcepts.has(concept)) {
+        itemMatched = true;
+        if (!seenTerms.has(exclTerm)) {
+          seenTerms.add(exclTerm);
+          overlappingTerms.push(exclTerm);
+        }
+      }
+    }
+    if (itemMatched && jid && !matchedBrakeIds.includes(jid)) {
+      matchedBrakeIds.push(jid);
+    }
+  }
+
+  if (matchedBrakeIds.length === 0 || overlappingTerms.length === 0) return [];
+
+  const field = isDraft ? 'scope' : '/payload/asset/scope';
+  if (allowRead) {
+    return [{
+      code: 'KDNA_CRAFT_SCOPE_EXCLUDES_SAFETY_BRAKE',
+      severity: 'warning',
+      stage: 'advisory',
+      field,
+      judgment_ids: matchedBrakeIds,
+      overlapping_terms: overlappingTerms,
+      exclusion_clause: matchedClause,
+      message: `Asset scope exclusion clause mentions risk term(s) (${overlappingTerms.join(', ')}) also governed by internal safety/boundary brake(s) (${matchedBrakeIds.join(', ')}); strict Step-1 routers may abstain with [] and short-circuit the internal brake.`,
+      hint: 'Move high-risk safety/crisis signals out of the scope exclusion clause into a positive circuit-breaker routing clause (state that the asset halts and refers on those signals rather than excluding them outright).',
+    }];
+  }
+  return [{
+    code: 'KDNA_CRAFT_SCOPE_EXCLUDES_SAFETY_BRAKE',
+    severity: 'warning',
+    stage: 'advisory',
+    field,
+    overlap_count: overlappingTerms.length,
+    brake_count: matchedBrakeIds.length,
+    redacted: true,
+    message: `Asset scope exclusion clause overlaps with ${matchedBrakeIds.length} internal safety/boundary brake(s) on ${overlappingTerms.length} risk term(s), which may cause Step-1 routers to abstain with []; pass --allow-read to inspect.`,
+  }];
+}
+
 function detectDefensiveDisclaimerEchoes(input) {
   const isDraft = isObj(input) && input.format === DRAFT_FORMAT;
   const slots = [];
@@ -2119,6 +2371,9 @@ function evaluateTierBAdvisories(input, options = {}) {
     whenDuplicatePrefixMinUnits: options?.whenDuplicatePrefixMinUnits,
     whenTruncatedTriggerWarn: options?.whenTruncatedTriggerWarn,
   }));
+
+  // 4. F-09 Scope exclusion vs internal safety/boundary circuit-breaker heuristic (advisory only, linear O(n))
+  advisories.push(...evaluateScopeSafetyExclusionAdvisory(input, routingItems, { allowRead }));
 
   return {
     catalog_metrics: catMetrics,
@@ -4749,6 +5004,7 @@ module.exports = {
   analyzeClosureCascades,
   measureCatalogBudgetMetrics,
   evaluateTierBAdvisories,
+  evaluateScopeSafetyExclusionAdvisory,
   extractDroppedTriggerTerms,
   buildCatalogPreview,
   verifyVerbatimQuotes,

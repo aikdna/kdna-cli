@@ -2493,6 +2493,10 @@ function renderMultiCatalog(result, options = {}) {
   const assets = Array.isArray(result.assets) ? result.assets : [];
   const out = [`Read: ${result.status ?? 'ready'} (multi-asset catalog, ${assets.length} asset${assets.length === 1 ? '' : 's'})`];
   out.push(wrap(REALITY_PRECEDENCE_HEADER, '', WIDTH, wrapOpts));
+  const multiGate = result.routing_summary?.routing_guidance?.multi_asset_safety_gate;
+  if (typeof multiGate === 'string' && multiGate) {
+    out.push(wrap('Multi-asset routing gate: ' + multiGate, '', WIDTH, wrapOpts));
+  }
   for (let i = 0; i < assets.length; i++) {
     const item = assets[i];
     out.push('');
@@ -2503,6 +2507,9 @@ function renderMultiCatalog(result, options = {}) {
     const label = assetLine(item.asset, { judgmentCount: Array.isArray(item.catalog) ? item.catalog.length : undefined });
     out.push(`[${i + 1}] ${label ?? item.file ?? '?'}`);
     if (item.file) out.push(`  File: ${item.file}`);
+    if (typeof item.artifact_digest === 'string' && item.artifact_digest) {
+      out.push(`  Artifact digest: ${item.artifact_digest}`);
+    }
     if (typeof item.highest_question === 'string' && item.highest_question) {
       out.push(wrap('Highest question: ' + item.highest_question, '  ', WIDTH, wrapOpts));
     }
@@ -2623,6 +2630,9 @@ function renderMultiOverview(result, options = {}) {
     out.push('');
     if (item.overview) {
       out.push(`[${i + 1}] ${item.file ?? item.asset?.asset_id ?? '?'}`);
+      if (typeof item.artifact_digest === 'string' && item.artifact_digest) {
+        out.push(`  Artifact digest: ${item.artifact_digest}`);
+      }
       out.push(renderOverview(item, { ...options, includeRealityHeader: false }).trimEnd().split('\n').map(l => '  ' + l).join('\n'));
     } else {
       out.push(`[${i + 1}] ${item.file ?? '?'}: ${item.status ?? 'rejected'}${item.code ? ' ' + item.code : ''}`);
