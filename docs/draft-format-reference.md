@@ -142,7 +142,7 @@ kdna export-draft work.kdna --output work.draft.json --allow-source
 kdna draft-patch work.draft.json --patch update.patch.json --output work-next.draft.json
 ```
 
-`--patch` accepts either a `kdna.draft-patch/1` object or a validated RFC-0023 Track A `kdna.proposal/1.0.0` envelope (`agent_suggested`, `auto_apply_allowed: false`, compiled by `kdna proposal-pack`):
+`--patch` accepts either a `kdna.draft-patch/1` object or a validated RFC-0023 non-destructive `kdna.proposal/1.0.0` envelope (`agent_suggested`, `auto_apply_allowed: false`, compiled by `kdna proposal-pack`):
 
 - **Top-level metadata & version updates:** `version`, `judgment_version`, `timestamp`, `summary`, `revision`, `asset`, plus optional replacement of `scope`, `highest_question`, `boundaries`, `exceptions`, `misuse`, `worldview`, `value_order`, `sources`, `sections`, `relationships`.
 - **Judgment operations (`operations[]` or `add` / `update` / `withdraw` / `remove`):**

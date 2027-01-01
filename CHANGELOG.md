@@ -3,24 +3,24 @@
 ## 0.49.2
 
 - Binds exact live companion packages `@aikdna/kdna-core@0.39.2` and `@aikdna/kdna-read@0.15.2` (`composeMultiAssetCatalog`, `MULTI_CATALOG_CONTRACT`, recursive deep volatile stripping, `compact: false` parity, and OS username/path sanitization without mutating Container `0.6.0` bytes).
-- Add `F-10` unified multi-asset catalog and overview reading (`kdna read <f1> <f2> ... --allow-read --mode catalog|overview [--compact]` and `--assets`): stores positional files as an array (supporting filenames containing commas), recursively strips inner `request_id`/`snapshot_id`/`handle_id`/`control.correlation.request_id` across both success and partial-failure slots (`>= 99%` cross-turn prompt-cache prefix sharing), sanitizes absolute host paths to safe basenames, emits cross-asset F-01 `multi_asset_safety_gate` and `artifact_digest` in JSON and `--format human`, and supports ergonomic `--asset-id` Step-2 routing with duplicate-file deduplication, password-error preservation, and `available_asset_versions` diagnostics.
-- Add `F-09` non-blocking advisory `KDNA_CRAFT_SCOPE_EXCLUDES_SAFETY_BRAKE` (`severity: warning`, `stage: advisory`) in `src/lint-core.js` with `O(n)` concept-scoped positive-brake handling, Chinese troubleshooting verb exemptions (`故障排除`/`排除故障`), negated English exclusion exemptions, ASCII sentence splitting, and `--allow-read` redaction.
+- Add unified multi-asset catalog and overview reading (`kdna read <f1> <f2> ... --allow-read --mode catalog|overview [--compact]` and `--assets`): stores positional files as an array (supporting filenames containing commas), recursively strips inner `request_id`/`snapshot_id`/`handle_id`/`control.correlation.request_id` across both success and partial-failure slots (`>= 99%` cross-turn prompt-cache prefix sharing), sanitizes absolute host paths to safe basenames, emits cross-asset safety-brake `multi_asset_safety_gate` and `artifact_digest` in JSON and `--format human`, and supports ergonomic `--asset-id` Step-2 routing with duplicate-file deduplication, password-error preservation, and `available_asset_versions` diagnostics.
+- Add non-blocking advisory `KDNA_CRAFT_SCOPE_EXCLUDES_SAFETY_BRAKE` (`severity: warning`, `stage: advisory`) in `src/lint-core.js` with `O(n)` concept-scoped positive-brake handling, Chinese troubleshooting verb exemptions (`故障排除`/`排除故障`), negated English exclusion exemptions, ASCII sentence splitting, and `--allow-read` redaction.
 
 ## 0.49.1
 
-- Binds exact live companion packages `@aikdna/kdna-core@0.39.1` and `@aikdna/kdna-read@0.15.1` (`CATALOG_WHEN_CJK_WEIGHT = 0.5` / 24 CJK chars per 12-unit `when` window, and F-01/F-02 `catalog_routing_summary` machine routing invariants without mutating human `asset.scope` or Container `0.6.0` bytes).
+- Binds exact live companion packages `@aikdna/kdna-core@0.39.1` and `@aikdna/kdna-read@0.15.1` (`CATALOG_WHEN_CJK_WEIGHT = 0.5` / 24 CJK chars per 12-unit `when` window, and safety-brake abstention / zero-selection `catalog_routing_summary` machine routing invariants without mutating human `asset.scope` or Container `0.6.0` bytes).
 - Updates `schema/quality-contract.json` (`when_cjk_char_weight: 0.5`) and `src/lint-core.js` to keep `kdna lint --catalog-preview` 100% byte-identical with `kdna read --mode catalog --compact` (reducing ZH Whitepaper `2.2.2` catalog `when` truncations from `44/44` to `4/44` with calibrated ZH catalog budget accounting).
 - Fixes false-positive craft lint triggers on real assets via ReDoS-free `O(n)` quoted-span detection (`findQuotedSpans`): skips short quoted puns (`“的的不休”` / `“的的”`) and quoted counter-example jargon (`「严禁」` / `「用户」`) while retaining real body enforcement, and narrows `domain_register_jargon_heshi` to support/audit phrasing so natural Chinese verbs (`单凭对话无法核实身份`) pass cleanly.
 
 ## 0.49.0
 
 - Binds exact live companion packages `@aikdna/kdna-core@0.39.0` and `@aikdna/kdna-read@0.15.0` (default RFC-0024 Tier-1 `deflate-raw` plaintext Container `0.6.0` framing with `--uncompressed` / `--compression none` opt-out, SHA-256-verified plaintext local read-only index cache, `64 MiB` aggregate decoded ceiling / `100k` collection bounds, and `schema/quality-contract.json` `1.1.0`).
-- Ships Phase 1A R4 offline authoring tools: `kdna lint --catalog-preview` (with Tier B `KDNA_CRAFT_WHEN_TRUNCATED_TRIGGER` / `KDNA_CRAFT_WHEN_DUPLICATE_PREFIX` advisories and `9===9` `IMPLEMENTED_CRAFT_RULE_IDS` parity lock), `kdna review --stage-a` / `--diff-against` (`kdna.review.stage-a/1`, `kdna.review.diff/1`, encrypted baseline support, ZH `Intl.Segmenter` `dropped_terms` tokenization), `kdna draft-patch` `kdna.draft-patch/1.1` (`--dry-run` and G1–G5 `KDNA_PATCH_REGRESSION_GUARD`), `kdna diff --audit-regression [--fail-on-regression]`, `kdna triage-apply`, and `kdna init --with-suite [--bilingual]`.
-- Ships super-user ergonomics (`U1-1..U1-4`): SemVer 2.0.0 prerelease suffix support in draft/export/extract-trace (still fail-closed in `kdna hub-manifest`), possessive/contraction-safe `--trace-check` quoted literals and mixed-polarity compound-sentence handling with exact triggering field reporting, and documented `exact_selection --compact` `shared:worldview` deferral contract.
+- Ships offline authoring and review tools: `kdna lint --catalog-preview` (with Tier B `KDNA_CRAFT_WHEN_TRUNCATED_TRIGGER` / `KDNA_CRAFT_WHEN_DUPLICATE_PREFIX` advisories and `9===9` `IMPLEMENTED_CRAFT_RULE_IDS` parity lock), `kdna review --stage-a` / `--diff-against` (`kdna.review.stage-a/1`, `kdna.review.diff/1`, encrypted baseline support, ZH `Intl.Segmenter` `dropped_terms` tokenization), `kdna draft-patch` `kdna.draft-patch/1.1` (`--dry-run` and five-rule `KDNA_PATCH_REGRESSION_GUARD`), `kdna diff --audit-regression [--fail-on-regression]`, `kdna triage-apply`, and `kdna init --with-suite [--bilingual]`.
+- Ships authoring and trace-check ergonomics: SemVer 2.0.0 prerelease suffix support in draft/export/extract-trace (still fail-closed in `kdna hub-manifest`), possessive/contraction-safe `--trace-check` quoted literals and mixed-polarity compound-sentence handling with exact triggering field reporting, and documented `exact_selection --compact` `shared:worldview` deferral contract.
 
 ## 0.48.1
 
-- Binds exact live companion packages `@aikdna/kdna-core@0.38.1` and `@aikdna/kdna-read@0.14.1` (7×–14.8× faster cold reads via eliminated uncompressed STORED frame syscall loops, profiled lossless read-path speedups, EN catalog `when` cue word weighting, `24 MiB` Read ceiling, `Symbol.for` shared side-channel WeakMaps, and C1/C2/C3 slimmed `exact_selection` with monotonic degrade floors).
+- Binds exact live companion packages `@aikdna/kdna-core@0.38.1` and `@aikdna/kdna-read@0.14.1` (7×–14.8× faster cold reads via eliminated uncompressed STORED frame syscall loops, profiled lossless read-path speedups, EN catalog `when` cue word weighting, `24 MiB` Read ceiling, `Symbol.for` shared side-channel WeakMaps, and slimmed `exact_selection` with monotonic degrade floors).
 - Moves volatile `request_id` and `snapshot_id` to the JSON tail and bottom `human` footer for prompt-cache prefix stability (zero degrade drift), emits explicit `truncated` / `omitted_fields` / conditional `full_read_hint`, adds `--include-examples` on `exact_selection`, and aligns `source-input`, `protect`, and `resolve` to the unified `16 MiB` single-file / `24 MiB` total ceiling with fail-closed ZIP pre-scanner hardening.
 - Upgrades `kdna lint` (calibrated `--closure` byte estimation, 1-hop hub & 2–3 ID joint blast-radius warnings, `top_amplifying_edges`, boundary/placeholder & `highest_question_form` craft gates, and `--trace-check` negation/contrastive fixes), upgrades `kdna test --suite` to `kdna.test-suite/1.1` with ReDoS-safe regex guards and `budget_assertions`, adds `kdna diff --compact` and `--structural-parity`, and fixes Quickstart `--all` scope docs.
 
@@ -75,7 +75,7 @@
 - Binds Core `0.37.16` and Read `0.13.10` under the pre-`1.0` 3-package exact-pin atomic lockstep policy (`@aikdna/kdna-core`, `@aikdna/kdna-read`, `@aikdna/kdna-cli` until `1.0` ABI stabilization).
 - Adds atomic live activation and rollback (`kdna activate <candidate.kdna> --target <live.kdna>` and `kdna activate --restore <archived.kdna> --target <live.kdna>`): enforces exclusive `<target>.lock` (`KDNA_ACTIVATE_LOCKED`), pre-switch `--expect-a <sha256:...>` verification (`KDNA_ACTIVATE_EXPECT_MISMATCH`), `asset_uid`/`asset_id` lineage verification (`KDNA_ACTIVATE_LINEAGE_MISMATCH`), SemVer monotonicity (`KDNA_ACTIVATE_VERSION_NOT_MONOTONIC`, with `--allow-same-version`), candidate/target Core admission and `system_warnings` + semantic `diff_summary` / `affected_by_change`, immutable `0o400` content-addressed backups in `--archive-dir` (default `<dirname(target)>/.kdna-archive/`), and atomic same-filesystem `fs.rename` swap across plaintext and password-protected assets (including passphrase rotation via `--left-password-*` / `--right-password-*`).
 - Adds opt-in transitive brake hop-folding (`kdna read --max-inline-brake-hops <int>` and `--session` `max_inline_brake_hops`) delegating to `@aikdna/kdna-read/compact-view`, keeping `0`-hop selected judgments and `<= N`-hop direct `conflict`/`qualify` brakes inline while folding `>= (N+1)`-hop transitive closures into explicit `folded_transitive_judgments` stubs (excluding folded stubs from `loaded_judgment_ids` until expanded) across JSON and `--format human`.
-- Exports pure-JS zero-`node:*` `@aikdna/kdna-cli/sidecars` (`validateAttributionTrace`, `validateProposalEnvelope`, `compileProposalsFromAttribution`) and adds `kdna attribution-check <attribution.json> [--receipt <read.json>]`, `kdna proposal-check <proposal.json>`, and `kdna proposal-pack --from-attribution <attribution.json> [--receipt <...>] --output <file.json|dir>` (`0o600`), plus direct `kdna.proposal/1.0.0` (`RFC-0023` Track A `agent_suggested`, `auto_apply_allowed: false`, zero `confirmation_record`) application in `kdna draft-patch --patch <proposal.json>`.
+- Exports pure-JS zero-`node:*` `@aikdna/kdna-cli/sidecars` (`validateAttributionTrace`, `validateProposalEnvelope`, `compileProposalsFromAttribution`) and adds `kdna attribution-check <attribution.json> [--receipt <read.json>]`, `kdna proposal-check <proposal.json>`, and `kdna proposal-pack --from-attribution <attribution.json> [--receipt <...>] --output <file.json|dir>` (`0o600`), plus direct `kdna.proposal/1.0.0` (`RFC-0023` non-destructive `agent_suggested`, `auto_apply_allowed: false`, zero `confirmation_record`) application in `kdna draft-patch --patch <proposal.json>`.
 
 ## 0.47.6
 
@@ -124,7 +124,7 @@
 ## 0.46.0 (2026-11-25)
 
 - Fix `kdna read --format human` and `kdna review` to resolve and render Core `0.6.0` conditional exceptions (`when` condition statements plus `waive` and `replace_limit` replacement boundaries at both asset and judgment levels) alongside explicit open/undecided (`answer_kind: "other"` / `answer_other`) and rule (`form: "rule"` / `formation_rule` + linked conditions) markers.
-- Extend `kdna.draft/1` (backward-compatibly keeping minimal drafts unchanged) with optional `creator` (always emitting both `manifest.creator` and `payload.attributions`), `worldview`, `value_order`, `sources` / `source_refs`, `sections` (`extension:reading-sections`), `relationships`, asset- and judgment-level `exceptions` / `misuse`, `form: "rule"` with dynamic `asset_capability`, `answer_kind: "other"` + `answer_other`, cross-domain `init --example` diversity, K22-respecting advisories (`vague_or_short_focus`, `unbounded_absolutism`, `isolated_multi_judgment`, `research_provenance_mismatch`), and typo hints.
+- Extend `kdna.draft/1` (backward-compatibly keeping minimal drafts unchanged) with optional `creator` (always emitting both `manifest.creator` and `payload.attributions`), `worldview`, `value_order`, `sources` / `source_refs`, `sections` (`extension:reading-sections`), `relationships`, asset- and judgment-level `exceptions` / `misuse`, `form: "rule"` with dynamic `asset_capability`, `answer_kind: "other"` + `answer_other`, cross-domain `init --example` diversity, non-endorsement craft advisories (`vague_or_short_focus`, `unbounded_absolutism`, `isolated_multi_judgment`, `research_provenance_mismatch`), and typo hints.
 - Upgrade cross-platform encrypted `.kdna` workflows with `--password-env <var>`, hidden TTY `--password-prompt` (confirmed twice on `protect`, fail-closed on non-TTY), an explicit `plaintext_metadata_notice` on `protect`, pre-unlock `kdna inspect --metadata`, and rotated-passphrase `kdna diff --left-password-* / --right-password-*`.
 - Preserve `manifest.representation_metadata` in `kdna source-pack` from the verified original container when omitted in edits.
 
@@ -168,7 +168,7 @@
   while preserving 100% admission and read compatibility for legacy Chinese
   `method_roles` and rendering localized Chinese/English labels in `--format human`.
 - Change omitted `method` default in `kdna.draft/1` from `'feeling'` to
-  `'other'` (`KT-028`) with explicit `OtherDefinition` and required `other`
+  `'other'` with explicit `OtherDefinition` and required `other`
   components so unstated methods are never silently assumed to be personal feeling.
 - Add `kdna unprotect <protected.kdna> --output <plain.kdna> (--password-fd | --password-file)`
   to decrypt password-protected `0.6.0` containers back to unprotected `0.6.0`
@@ -789,7 +789,7 @@ The v1 CLI was emitting a "KDNA v1 format is deprecated and will reach
 end-of-life in 9-12 months. Please migrate to KDNA v2." warning on every
 `validate`, `plan-load`, `load`, `inspect`, and `unpack` call against any
 v1 asset. There is no KDNA v2 product. The v1 format is stable. The warning
-was introduced in v0.28.17 (Story 5) without any basis and has been removed.
+was introduced in v0.28.17 without any basis and has been removed.
 
 - **`kdna validate`** — no longer emits spurious v1 deprecation warning
 - **`kdna plan-load`** — no longer emits spurious v1 deprecation warning
@@ -799,10 +799,7 @@ was introduced in v0.28.17 (Story 5) without any basis and has been removed.
 
 ## v0.28.29 (2026-06-28)
 
-Story 21 — Watermarking (Section 13.8 encryption/authorization
-sprint plan, the last story in the 8-sprint plan). **This
-closes Section 13** — the encryption/authorization layer is
-now fully delivered.
+Watermarking (Section 13.8 encryption/authorization layer).
 
 - **Payload-level watermarking** — `licensed` and `remote`
   assets now carry a watermark that binds the projection to
@@ -826,9 +823,9 @@ now fully delivered.
   invocation via `crypto.randomBytes(32)` and never persisted.
   Different CLI invocations produce different HMACs for the same
   consumer/asset. A leaked HMAC cannot be replayed because the
-  verifier needs the same key. This is the same trust model as
-  Story 19 (per-author key, no central authority) and the
-  brief's "不将水印密钥提交到仓库" requirement.
+  verifier needs the same key. This uses the same decentralized trust
+  model (per-author key, no central authority) and keeps all watermark
+  keys strictly out of the repository.
 - **Content-neutral** — the watermark never claims "official",
   "trusted", "verified", or "recommended". It is a
   traceability primitive, not a trust claim.
@@ -857,9 +854,9 @@ now fully delivered.
 
 ## v0.28.28 (2026-06-28)
 
-Story 20 — Revocation state machine (Section 13
-encryption/authorization). The author can revoke their own
-signature; consumers see the revocation state on verify.
+Revocation state machine (Section 13 encryption/authorization).
+The author can revoke their own signature; consumers see the
+revocation state on verify.
 
 - **`kdna revoke <asset>`** — author revokes their own
   signature. Writes a signed JSON revocation record to
@@ -877,9 +874,8 @@ signature; consumers see the revocation state on verify.
   current .ed25519.sig, `verify` returns `status: 'revoked'`
   with **exit code 4** (new). The CLI prints the revocation
   reason (if any), the revoked_at timestamp, and the
-  revocation file path. Same trust-language discipline as
-  Story 19: never says "official", "trusted", "verified", or
-  "recommended".
+  revocation file path. Follows the same trust-language discipline:
+  never says "official", "trusted", "verified", or "recommended".
 - **`kdna verify` no-key path surfaces revocations** —
   without `--key`, exit code stays at 2 (the
   no-trust-claim signal) but the output now lists the
@@ -898,22 +894,21 @@ sigRecord.public_key_hex` and rejects cross-key
   status. `--json` for machine-readable output.
 - **Cross-implementation revocation check** — revocation
   uses the same 32-byte raw Ed25519 public key format as
-  Story 19 signature records. A future implementation in
+  detached signature records. A future implementation in
   any language can verify a revocation by importing the
   raw 32 bytes, wrapping in SPKI DER, and calling its
   Ed25519 verifier.
-- **Reuses Story 19 primitives** — `loadAssetForSigning`,
+- **Reuses signing primitives** — `loadAssetForSigning`,
   `rawPublicKey`, `fingerprint`, `crypto.sign`,
   `crypto.verify`. No new npm dependencies. No modifications
   to the encrypt/decrypt path.
-- **Exit code summary** (Story 19 + Story 20):
+- **Exit code summary**:
   - `0` valid (signature verifies, no revocation)
   - `1` invalid (signature wrong OR asset modified)
   - `2` no key (informational; CLI just printed signer
     pubkey + optional revocation note)
   - `3` error (file not found, key unparseable, etc.)
-  - `4` revoked (Story 20: signature is valid but author
-    revoked it)
+  - `4` revoked (signature is valid but author revoked it)
 - **9 new tests** in `tests/story20-revocation.test.js`
   covering the 7 acceptance criteria (revoke, --reason,
   no-sig, --force, exit 4 on verify, exit 2 on no-key,
@@ -925,15 +920,14 @@ sigRecord.public_key_hex` and rejects cross-key
 
 ## v0.28.27 (2026-06-28)
 
-Story 19 — kdna sign / verify + Ed25519 identity keys (Section 13
-encryption/authorization, identity layer). **This is the complete
-identity layer — no further centralization steps after this.**
+`kdna sign` / `verify` + Ed25519 identity keys (Section 13
+encryption/authorization, identity layer).
 
 - **Identity path migration** — the canonical identity path is now
   `~/.kdna/keys/ed25519.{key,pub}` (mode 0600 on the private key).
-  The pre-Story-19 path `~/.kdna/identity/kdna.{key,pub}` still
+  The earlier path `~/.kdna/identity/kdna.{key,pub}` still
   works through the legacy `signature.js` helper for backward
-  compat (Story 20+ consumers should use the new path).
+  compatibility.
 - **`kdna identity show`** now prints the public key in **three
   encodings**: PEM (file path), hex (32-byte raw), and base64
   (32-byte raw). The raw 32-byte form is what consumers compare
@@ -978,8 +972,7 @@ SHA-256(payload.kdnab) || SHA-256(checksums.json))`. The
 
 ## v0.28.26 (2026-06-28)
 
-Story 13 — Trust levels + deprecation (RFC #148 v2.x Phase 3, last story
-in Phase 3).
+Trust levels and deprecation support (RFC #148).
 
 - **`trust_level` on bundle components** — each entry in a Bundle
   manifest's `components[]` can now declare `trust_level: "community" |
@@ -1030,7 +1023,7 @@ in Phase 3).
 
 ## v0.28.25 (2026-06-28)
 
-Story 12 — Asset inheritance (RFC #148 v2.x Phase 3).
+Asset inheritance (RFC #148).
 
 - **Updated to `@aikdna/kdna-core@0.15.9`** which adds:
   - `extends` field to `manifest.schema.json` (string or `{name, version}` object)
@@ -1045,7 +1038,7 @@ Story 12 — Asset inheritance (RFC #148 v2.x Phase 3).
 - **6 new tests** in `tests/story12-asset-inheritance.test.js`. Total: **93/93 pass**.
 - No breaking changes.
 
-Story 11 — RAG namespace isolation (RFC #148 v2.x Phase 3).
+RAG namespace isolation (RFC #148).
 
 - **Updated to `@aikdna/kdna-core@0.15.8`** which adds `rag_namespace` to
   each entry in `resolved_dependencies` and `rag_isolation_policy` to Bundle
@@ -1060,7 +1053,7 @@ Story 11 — RAG namespace isolation (RFC #148 v2.x Phase 3).
 - **5 new tests** in `tests/story11-rag-namespace.test.js`. Total: **87/87 pass**.
 - No breaking changes to existing load output (additive fields only).
 
-Story 10 — audit log (RFC #148 v2.x Phase 3).
+Audit log (RFC #148).
 
 - **`~/.kdna/audit.jsonl`**: every `kdna load` invocation now appends a
   structured JSON line recording `event_type`, `asset_path`, `asset_id`,
@@ -1081,11 +1074,11 @@ Story 10 — audit log (RFC #148 v2.x Phase 3).
 - **No breaking changes** to existing `kdna history` (without `--audit`)
   or daily trace file behavior.
 
-Story 9 — validate conflict warnings (RFC #148 v2.0).
+Bundle conflict warnings (RFC #148).
 
 - **`kdna validate <bundle.json> --bundle`** now runs per-card-type conflict
-  static analysis as defined in `docs/CONFLICT_RESOLUTION.md` (Story 4).
-  Replaces the Story 3 INFO stub with real analysis.
+  static analysis as defined in `docs/CONFLICT_RESOLUTION.md`.
+  Replaces the initial INFO stub with real analysis.
 - **New module**: `src/cmds/conflict-analysis.js` — `analyseConflicts()`,
   `extractCards()`, `loadPayload()`.
 - **Covered card types**: term (ERROR on same-term/different-definition),
@@ -1093,7 +1086,7 @@ Story 9 — validate conflict warnings (RFC #148 v2.0).
   misunderstanding wrong/correct (WARNING), stance same-text (WARNING),
   framework name/steps (WARNING), self_check same-question (WARNING),
   scenario id (INFO), risk mitigation (INFO).
-- **Conflict report shape** unchanged from Story 3: `{ conflict_type,
+- **Conflict report shape** unchanged: `{ conflict_type,
 severity, component_a, component_b, card_type, card_id_a, card_id_b,
 conflicting_field, resolution, winning_component, note }`.
 - **Exit code**: 0 when `bundle_valid=true`; 1 when `errors[]` is non-empty
@@ -1103,7 +1096,7 @@ conflicting_field, resolution, winning_component, note }`.
   Total suite: **75/75 pass**.
 - **No breaking changes** to existing `validate --bundle` output shape.
 
-Story 8 — context budget reporting (RFC #148 v2.0).
+Context budget reporting (RFC #148).
 
 - **`context_budget` field in the predecessor bundle profile schema**: Bundle manifests may
   now declare `context_budget.max_tokens`, `context_budget.strategy`
@@ -1130,7 +1123,7 @@ Registration of bundle validation tests in the default test harness.
 
 ## v0.28.19 (2026-06-28)
 
-Story 6 — dependencies runtime. Integrates two-tier package store resolution and topological loading for multi-domain composition.
+Dependencies runtime. Integrates two-tier package store resolution and topological loading for multi-domain composition.
 
 - **Dependencies Resolution Callback**: Passed a robust `resolveAssetCallback` from CLI to Core during validation, planning, and authorization loops.
 - **Topological Plan surfacing**: Surfaced resolved transitive dependencies list in the planning output of `kdna plan-load`.
@@ -1138,7 +1131,7 @@ Story 6 — dependencies runtime. Integrates two-tier package store resolution a
 
 ## v0.28.18 (2026-06-28)
 
-KDNA v2 Bundle payload type and V1 deprecation start — RFC #148 Story 5.
+Bundle payload type and format deprecation notice (RFC #148).
 
 - **V2 Format Support**: Added support for KDNA v2 containers and the predecessor manifest discriminator with value `"2.0"`, plus the `"bundle"` `asset_type`.
 - **V1 Deprecation Window**: Commenced 9-12 month deprecation window for KDNA v1 format, emitting soft deprecation warnings on standard error during validation, loading, inspection, and unpacking.
@@ -1146,7 +1139,7 @@ KDNA v2 Bundle payload type and V1 deprecation start — RFC #148 Story 5.
 
 ## v0.28.16 (2026-06-28)
 
-`validate <bundle.json> --bundle` stub — RFC #148 Story 3.
+Initial `validate <bundle.json> --bundle` command (RFC #148).
 
 - **New command**: `kdna validate <bundle.json> --bundle` validates a
   `kdna.bundle.json` manifest. Checks `bundle_format`,
@@ -1159,7 +1152,7 @@ KDNA v2 Bundle payload type and V1 deprecation start — RFC #148 Story 5.
   shipped in v0 of kdna — PR #149).
 - **Conflict analysis stub**: returns `conflicts: { error_count: 0,
 warning_count: 0, info_count: 1 }` with a single INFO entry
-  noting that Story 9 will fill in per-card-type conflict analysis.
+  noting that per-card-type conflict analysis will follow in a later release.
 - **`--verbose` flag**: includes the full per-component `_validation`
   object in the component entries.
 - **Help text**: `kdna help validate` now lists the `--bundle` form.
@@ -1169,7 +1162,7 @@ warning_count: 0, info_count: 1 }` with a single INFO entry
 - **No breaking changes** to existing `kdna validate <file.kdna>` or
   `kdna validate <path> --runtime` paths.
 
-Phase 11 audit follow-up. Closes 3 issues filed against the
+Audit follow-up closing 3 issues filed against the
 kdna-cli repo (#66, #67) plus a documentation note for #68 (which
 was already fixed in the prior 0.8.3 release on the studio-cli
 side).
@@ -1187,7 +1180,7 @@ side).
 
 ## v0.28.11 (2026-06-28)
 
-Phase 10 audit follow-up. Closes 5 issues filed against the
+Audit follow-up closing 5 issues filed against the
 kdna-studio-cli repo (#61, #62, #63, #64, #65) plus the cross-repo
 #52 (P0 — hardcoded `password: undefined` in `agent.js` cmdLoad
 that made kdna-loader unable to decrypt any password-protected
