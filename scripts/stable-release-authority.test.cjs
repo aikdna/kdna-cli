@@ -9,7 +9,7 @@ const trusted = require('./release-tools/core-release-authority.js');
 const publisher = require('./stable-release-publisher.cjs');
 const COMMIT = 'a'.repeat(40), TREE = 'b'.repeat(40), BASE = 'c'.repeat(40);
 const configuration = {
-  channel: 'stable', version: '0.39.0', base_commit: BASE,
+  channel: 'stable', version: '0.39.1', base_commit: BASE,
   companions: [
     {name: '@aikdna/kdna-core', version: '0.37.3', sha256: 'd'.repeat(64)},
     {name: '@aikdna/kdna-read', version: '0.12.0', sha256: 'e'.repeat(64)},
@@ -17,7 +17,7 @@ const configuration = {
 };
 const authority = createAuthority(configuration);
 test('release-path manifest validation refuses the pinned candidate coordinate; only the source-host check may opt in', () => {
-  const pinned = {name: '@aikdna/kdna-cli', version: '0.39.0',
+  const pinned = {name: '@aikdna/kdna-cli', version: '0.39.1',
     dependencies: {'@aikdna/kdna-core': 'file:vendor/aikdna-kdna-core-0.37.3.tgz', '@aikdna/kdna-read': '0.12.0'}};
   // Default (release-path) contexts keep the strict registry-only rule: the
   // pinned candidate coordinate is refused even though the source-host source
@@ -32,21 +32,21 @@ test('release-path manifest validation refuses the pinned candidate coordinate; 
   );
 });
 function fixture() {
-  const pkg = {name: '@aikdna/kdna-cli', version: '0.39.0',
+  const pkg = {name: '@aikdna/kdna-cli', version: '0.39.1',
     files: authority.SOURCE_FILES.filter(file => file !== 'package.json'),
     bin: {kdna: 'src/cli.js'}, dependencies: {'@aikdna/kdna-core': '0.37.3', '@aikdna/kdna-read': '0.12.0'}};
-  const notes = '## CLI 0.39.0\n\nExact stable native source and independently approved companion bytes.';
+  const notes = '## CLI 0.39.1\n\nExact stable native source and independently approved companion bytes.';
   const approval = {schema: 'kdna.stable-release-approval/1', unit: 'cli', repository: 'aikdna/kdna-cli',
     source_commit: COMMIT, source_tree: TREE, base_commit: BASE, version: pkg.version,
     dist_tag: 'latest', artifact_sha256: 'f'.repeat(64), notes_sha256: trusted.sha256(Buffer.from(notes)),
     companions: configuration.companions.map(peer => ({...peer, integrity: 'sha512-' + Buffer.alloc(64).toString('base64'), shasum: COMMIT, gitHead: COMMIT}))};
   const event = {action: 'published', repository: {full_name: 'aikdna/kdna-cli'},
     release: {id: 7, published_at: '2026-10-11T00:00:00Z', draft: false, prerelease: false,
-      tag_name: '0.39.0', target_commitish: COMMIT, html_url: 'https://github.com/aikdna/kdna-cli/releases/tag/0.39.0',
+      tag_name: '0.39.1', target_commitish: COMMIT, html_url: 'https://github.com/aikdna/kdna-cli/releases/tag/0.39.1',
       body: notes + '\n\n```kdna-stable-release\n' + JSON.stringify(approval, null, 2) + '\n```'}};
   return {unit: 'cli', pkg, notes, approval, event,
     env: {GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'aikdna/kdna-cli', GITHUB_SERVER_URL: 'https://github.com',
-      GITHUB_EVENT_NAME: 'release', GITHUB_REF: 'refs/tags/0.39.0', GITHUB_REF_TYPE: 'tag', GITHUB_REF_NAME: '0.39.0', GITHUB_SHA: COMMIT},
+      GITHUB_EVENT_NAME: 'release', GITHUB_REF: 'refs/tags/0.39.1', GITHUB_REF_TYPE: 'tag', GITHUB_REF_NAME: '0.39.1', GITHUB_SHA: COMMIT},
     observation: {commit: COMMIT, tree: TREE, tagCommit: COMMIT, clean: true, mainContainsSource: true, dco: true, baseCommit: BASE}};
 }
 function rebuildBody(f) {
@@ -90,14 +90,14 @@ test('companion registry metadata without gitHead is accepted only when approved
 test('stable channel requires its own exact non-prerelease event and approval', () => {
   const f = fixture();
   const context = authority.validateContext(f);
-  assert.equal(context.tag, '0.39.0');
+  assert.equal(context.tag, '0.39.1');
   assert.equal(context.authorization, 'published-stable-release-event');
   for (const change of [
     f => f.event.release.prerelease = true,
     f => f.event.release.draft = true,
     f => f.event.action = 'edited',
     f => f.event.repository.full_name = 'other/kdna-cli',
-    f => f.event.release.tag_name = 'preview/cli/0.39.0',
+    f => f.event.release.tag_name = 'preview/cli/0.39.1',
     f => f.event.release.target_commitish = BASE,
     f => f.env.GITHUB_ACTIONS = 'false',
     f => f.env.GITHUB_REF = 'refs/heads/main',
@@ -117,14 +117,14 @@ test('stable channel requires its own exact non-prerelease event and approval', 
   }
 });
 test('stable coordinates reject RC aliases and leave other dist-tags unchanged', () => {
-  for (const version of ['0.39.0-rc.native-sections.3', 'v0.39.0', '00.39.0', '0.39', '0.39.9007199254740992'])
+  for (const version of ['0.39.1-rc.native-sections.3', 'v0.39.1', '00.39.1', '0.39', '0.39.9007199254740992'])
     assert.throws(() => createAuthority({...configuration, version}));
-  const before = {latest: '0.36.1', 'native-preview': '0.39.0-rc.native-sections.3'};
-  assert.equal(authority.validateChannel({...before, latest: '0.39.0'}, before, '0.39.0', true).latest_unchanged, false);
-  assert.equal(authority.validateChannel(before, before, '0.39.0', false).latest_unchanged, true);
-  assert.throws(() => authority.validateChannel(before, before, '0.39.0', true));
-  assert.throws(() => authority.validateChannel({...before, latest: '0.39.0'}, before, '0.39.0', false));
-  assert.throws(() => authority.validateChannel({...before, latest: '0.39.0', 'native-preview': '0.39.0'}, before, '0.39.0', true));
+  const before = {latest: '0.36.1', 'native-preview': '0.39.1-rc.native-sections.3'};
+  assert.equal(authority.validateChannel({...before, latest: '0.39.1'}, before, '0.39.1', true).latest_unchanged, false);
+  assert.equal(authority.validateChannel(before, before, '0.39.1', false).latest_unchanged, true);
+  assert.throws(() => authority.validateChannel(before, before, '0.39.1', true));
+  assert.throws(() => authority.validateChannel({...before, latest: '0.39.1'}, before, '0.39.1', false));
+  assert.throws(() => authority.validateChannel({...before, latest: '0.39.1', 'native-preview': '0.39.1'}, before, '0.39.1', true));
 });
 test('stable publish failures expose policy observations without provider bodies', () => {
   const sentinel = 'synthetic-provider-body-and-secret';
@@ -136,7 +136,7 @@ test('stable publish failures expose policy observations without provider bodies
       result: {status: 1, signal: null, error: {message: sentinel}, stdout: sentinel, stderr: sentinel},
       token: sentinel,
       invocation: {command: '/synthetic/node', prefixArgs: ['/synthetic/npm-cli.js']},
-      expected: {name: '@aikdna/kdna-cli', version: '0.39.0'},
+      expected: {name: '@aikdna/kdna-cli', version: '0.39.1'},
       decision: {decision: 'publish', shouldPublish: true},
       distTagsBefore: {stdout: JSON.stringify({latest: '0.36.1'})},
     });
@@ -170,19 +170,19 @@ test('stable publisher passes only exact retained bytes and stable identity to t
   try {
     const artifactPath = path.join(directory, 'artifact.tgz'), manifestPath = path.join(directory, 'manifest.json');
     const bytes = Buffer.from('retained fixture bytes');
-    fs.writeFileSync(artifactPath, bytes);fs.writeFileSync(manifestPath, JSON.stringify({name: '@aikdna/kdna-cli', version: '0.49.0', gitHead: COMMIT}));
+    fs.writeFileSync(artifactPath, bytes);fs.writeFileSync(manifestPath, JSON.stringify({name: '@aikdna/kdna-cli', version: '0.49.1', gitHead: COMMIT}));
     let calls = 0;
     const options = {libraryPath: path.join(directory, 'audited-library.js'), artifactPath, manifestPath,
       artifactSha256: trusted.sha256(bytes), token: 'synthetic-token',
       library: {async publish(manifest, actual, settings) {
-        calls++; assert.equal(manifest.version, '0.49.0'); assert.deepEqual(actual, bytes);
+        calls++; assert.equal(manifest.version, '0.49.1'); assert.deepEqual(actual, bytes);
         assert.equal(settings.defaultTag, 'latest');assert.equal(settings.provenance, true);
       }}};
     assert.equal(await publisher.publishVerified(options), true);assert.equal(calls, 1);
     await assert.rejects(publisher.publishVerified({...options, artifactSha256: '0'.repeat(64)}));
     fs.writeFileSync(manifestPath, JSON.stringify({name: '@aikdna/kdna-cli', version: '0.47.3', gitHead: COMMIT}));
     await assert.rejects(publisher.publishVerified(options));assert.equal(calls, 1);
-    fs.writeFileSync(manifestPath, JSON.stringify({name: '@aikdna/kdna-cli', version: '0.39.0-rc.native-sections.3', gitHead: COMMIT}));
+    fs.writeFileSync(manifestPath, JSON.stringify({name: '@aikdna/kdna-cli', version: '0.39.1-rc.native-sections.3', gitHead: COMMIT}));
     await assert.rejects(publisher.publishVerified(options));assert.equal(calls, 1);
   } finally {fs.rmSync(directory, {recursive: true, force: true});}
 });

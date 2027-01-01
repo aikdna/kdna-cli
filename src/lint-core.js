@@ -1124,6 +1124,13 @@ function analyzeClosureCascades(input, options = {}) {
 const CATALOG_WHEN_MAX_UNITS_TIER_B = Number.isInteger(QUALITY_CONTRACT?.catalog_routing?.when_max_weighted_units)
   ? QUALITY_CONTRACT.catalog_routing.when_max_weighted_units
   : 12;
+const CATALOG_WHEN_CJK_WEIGHT = (
+  typeof QUALITY_CONTRACT?.catalog_routing?.when_cjk_char_weight === 'number' &&
+  Number.isFinite(QUALITY_CONTRACT.catalog_routing.when_cjk_char_weight) &&
+  QUALITY_CONTRACT.catalog_routing.when_cjk_char_weight > 0
+)
+  ? QUALITY_CONTRACT.catalog_routing.when_cjk_char_weight
+  : 0.5;
 const WHEN_TRUNCATED_TRIGGER_WARN = QUALITY_CONTRACT?.catalog_routing?.when_truncated_trigger_warn !== false;
 const WHEN_DUPLICATE_PREFIX_MIN_UNITS = Number.isInteger(QUALITY_CONTRACT?.catalog_routing?.when_duplicate_prefix_min_units)
   ? QUALITY_CONTRACT.catalog_routing.when_duplicate_prefix_min_units
@@ -1133,35 +1140,256 @@ const WORD_SEGMENTER_ZH = typeof Intl === 'object' && typeof Intl.Segmenter === 
   ? new Intl.Segmenter('zh', { granularity: 'word' })
   : null;
 
+const WORD_SEGMENTER_EN = typeof Intl === 'object' && typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter('en', { granularity: 'word' })
+  : null;
+
 const GRAPHEME_SEGMENTER_EN = typeof Intl === 'object' && typeof Intl.Segmenter === 'function'
   ? new Intl.Segmenter('en', { granularity: 'grapheme' })
   : null;
 
 const WHEN_CUE_TRAILING_PUNCT = new Set(['；', '。', '！', '？', ';', ',', '.', '—', '–', '、', '，', ':', '!', '?', '-']);
+const WHEN_CUE_OPEN_BRACKETS = new Set([...'“‘「『《（([']);
+const WHEN_CUE_OPEN_TO_CLOSE = new Map([['“', '”'], ['‘', '’'], ['「', '」'], ['『', '』'], ['《', '》'], ['（', '）'], ['(', ')'], ['[', ']']]);
+const WHEN_CUE_ASYM_CLOSE = new Set(WHEN_CUE_OPEN_TO_CLOSE.values());
+const WHEN_CUE_DANGLING_ZH = new Set([...'的或与及并是在向对为']);
+const WHEN_CUE_DANGLING_EN = new Set([
+  'of', 'to', 'for', 'with', 'and', 'or', 'in', 'on', 'at', 'by', 'from', 'as',
+  'a', 'an', 'the', 'into', 'onto', 'about', 'without', 'under', 'over',
+  'between', 'through', 'across', 'that', 'which', 'when', 'while', 'if',
+  'is', 'are', 'was', 'were', 'be', 'not', 'nor', 'but', 'so', 'than',
+  'per', 'via', 'after', 'before', 'during', 'within', 'against',
+  'whether', 'whose', 'who', 'whom', 'where', 'how', 'why', 'what',
+  'your', 'their', 'our', 'its', 'my', 'his', 'her', 'this', 'these', 'those', 'such',
+  'both', 'either', 'neither', 'can', 'could', 'will', 'would', 'shall', 'should',
+  'may', 'might', 'must', 'do', 'does', 'did', 'has', 'have', 'had', 'been', 'being',
+]);
+const WHEN_CUE_CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+function isAsciiAlnumChar(ch) {
+  return Boolean(ch) && ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'));
+}
+
+function isWhitespaceCharSimple(ch) {
+  return Boolean(ch) && (ch <= ' ' || /\s/u.test(ch));
+}
+
+function isWhenPunctOrWs(ch) {
+  return WHEN_CUE_TRAILING_PUNCT.has(ch) || isWhitespaceCharSimple(ch);
+}
 
 function stripTrailingWhenCuePunctuation(str) {
   let end = str.length;
-  while (end > 0 && WHEN_CUE_TRAILING_PUNCT.has(str[end - 1])) {
+  while (end > 0 && isWhenPunctOrWs(str[end - 1])) {
     end -= 1;
   }
   return str.slice(0, end).trim();
 }
 
-function clipWhenCueForTierB(rawText, maxUnits = CATALOG_WHEN_MAX_UNITS_TIER_B, focus = null) {
-  const s = String(rawText || '').trim().replace(/\s+/gu, ' ');
-  if (!s) return '';
-  if (typeof focus === 'string' && focus.trim() && s === focus.trim().replace(/\s+/gu, ' ')) return '';
-  if (weightedFocusUnits(s) <= maxUnits) return s;
-  const chars = [...s];
-  let out = '';
-  for (const ch of chars) {
-    const next = out + ch;
-    if (weightedFocusUnits(next) > maxUnits) break;
-    out = next;
+function catalogWhenWeightedUnits(text) {
+  const normalized = String(text || '').normalize('NFC');
+  const graphemes = GRAPHEME_SEGMENTER_EN
+    ? Array.from(GRAPHEME_SEGMENTER_EN.segment(normalized), s => s.segment)
+    : [...normalized];
+  let units = 0;
+  let inAsciiWord = false;
+  for (let i = 0; i < graphemes.length; i++) {
+    const g = graphemes[i];
+    if (!/[^\p{White_Space}\p{Default_Ignorable_Code_Point}\p{Control}\p{Punctuation}\p{Symbol}]/u.test(g)) {
+      if (inAsciiWord && (g === '.' || g === '_' || g === '-' || g === "'" || g === '’')) {
+        const next = graphemes[i + 1];
+        if (!next || !/^[A-Za-z0-9]$/.test(next)) inAsciiWord = false;
+      } else {
+        inAsciiWord = false;
+      }
+      continue;
+    }
+    const stripped = g.replace(/[\p{Default_Ignorable_Code_Point}\p{Mark}]/gu, '');
+    if (/^[A-Za-z0-9]+$/.test(stripped)) {
+      if (!inAsciiWord) {
+        units += 1;
+        inAsciiWord = true;
+      }
+      continue;
+    }
+    if (WHEN_CUE_CJK_RE.test(stripped)) {
+      inAsciiWord = false;
+      units += CATALOG_WHEN_CJK_WEIGHT;
+      continue;
+    }
+    if (/^[\p{Letter}\p{Number}]/u.test(stripped)) {
+      inAsciiWord = false;
+      units += 1;
+      continue;
+    }
+    inAsciiWord = false;
   }
-  const trimmed = stripTrailingWhenCuePunctuation(out.trim());
-  const base = trimmed || out.trim();
-  return base ? `${base}…` : '';
+  return units;
+}
+
+function tokenizeWhenCue(text, isCjk) {
+  const segmenter = isCjk ? WORD_SEGMENTER_ZH : WORD_SEGMENTER_EN;
+  const raw = segmenter
+    ? [...segmenter.segment(text)].map(p => p.segment)
+    : (text.match(/[A-Za-z0-9]+(?:[._\-'’][A-Za-z0-9]+)*|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|\s+|./gu) || []);
+  const isWordStart = tok => tok.length > 0 && isAsciiAlnumChar(tok[0]) && !WHEN_CUE_CJK_RE.test(tok);
+  const isWordEnd = tok => tok.length > 0 && isAsciiAlnumChar(tok[tok.length - 1]) && !WHEN_CUE_CJK_RE.test(tok);
+  const merged = [];
+  for (let i = 0; i < raw.length; i++) {
+    const cur = raw[i];
+    if (cur === '.' && i + 1 < raw.length && isWordStart(raw[i + 1])) {
+      const prev = merged.length > 0 ? merged[merged.length - 1] : '';
+      const prevLast = prev ? prev[prev.length - 1] : '';
+      if (!prev || isWhitespaceCharSimple(prevLast) || WHEN_CUE_OPEN_BRACKETS.has(prevLast) || prevLast === '"' || prevLast === "'") {
+        merged.push(cur + raw[i + 1]);
+        i++;
+        continue;
+      }
+    }
+    if (
+      merged.length > 0 &&
+      (cur === '-' || cur === '_' || cur === '.' || cur === "'" || cur === '’') &&
+      i + 1 < raw.length &&
+      isWordEnd(merged[merged.length - 1]) &&
+      isWordStart(raw[i + 1])
+    ) {
+      merged[merged.length - 1] += cur + raw[i + 1];
+      i++;
+      continue;
+    }
+    merged.push(cur);
+  }
+  return merged;
+}
+
+function countSingleAsciiQuotes(text) {
+  const chars = [...text];
+  let count = 0;
+  for (let i = 0; i < chars.length; i++) {
+    if (chars[i] !== "'") continue;
+    const prev = chars[i - 1] || '';
+    const next = chars[i + 1] || '';
+    if (isAsciiAlnumChar(prev) && isAsciiAlnumChar(next)) continue;
+    if (count % 2 === 0 && isAsciiAlnumChar(prev) && (!next || isWhitespaceCharSimple(next) || WHEN_CUE_TRAILING_PUNCT.has(next))) continue;
+    count++;
+  }
+  return count;
+}
+
+function stripWhenCueTail(text, isCjk, maxUnits) {
+  const base = stripTrailingWhenCuePunctuation(text);
+  if (!base) return '';
+  const tokens = tokenizeWhenCue(base, isCjk);
+  const minFloor = isCjk ? Math.min(3, Math.max(1.5, maxUnits * 0.25)) : Math.min(3, Math.max(2, Math.floor(maxUnits * 0.25)));
+  let end = tokens.length;
+  let weight = catalogWhenWeightedUnits(base);
+  while (end > 0) {
+    const tok = tokens[end - 1];
+    const current = tokens.slice(0, end).join('');
+    let isPo = false;
+    if (tok === '"') isPo = ([...current].filter(c => c === '"').length % 2) === 1;
+    else if (tok === "'") isPo = (countSingleAsciiQuotes(current) % 2) === 1;
+    else isPo = [...tok].every(ch => isWhenPunctOrWs(ch) || WHEN_CUE_OPEN_BRACKETS.has(ch));
+    const isDw = !isPo && (
+      (isCjk && WHEN_CUE_DANGLING_ZH.has(tok)) ||
+      (/^[A-Za-z]+$/.test(tok) && WHEN_CUE_DANGLING_EN.has(tok.toLowerCase()))
+    );
+    if (!isPo && !isDw) break;
+    const tw = isPo ? 0 : catalogWhenWeightedUnits(tok);
+    if (isDw && weight - tw < minFloor) break;
+    weight -= tw;
+    end--;
+  }
+  return tokens.slice(0, end).join('').trim();
+}
+
+function balanceTruncatedWhenQuotes(text) {
+  let out = text.trimEnd();
+  while (out.length > 0) {
+    const last = out[out.length - 1];
+    if (WHEN_CUE_OPEN_BRACKETS.has(last)) { out = out.slice(0, -1).trimEnd(); continue; }
+    if (last === '"' && ([...out].filter(c => c === '"').length % 2) === 1) { out = out.slice(0, -1).trimEnd(); continue; }
+    if (last === "'" && (countSingleAsciiQuotes(out) % 2) === 1) { out = out.slice(0, -1).trimEnd(); continue; }
+    break;
+  }
+  out = out.trim();
+  const chars = [...out];
+  const stack = [];
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    const prev = chars[i - 1] || '';
+    const next = chars[i + 1] || '';
+    if (WHEN_CUE_OPEN_TO_CLOSE.has(ch)) {
+      stack.push(WHEN_CUE_OPEN_TO_CLOSE.get(ch));
+    } else if (ch === '’') {
+      if (isAsciiAlnumChar(prev) && isAsciiAlnumChar(next)) continue;
+      const idx = stack.lastIndexOf('’');
+      if (idx !== -1) stack.splice(idx, 1);
+    } else if (WHEN_CUE_ASYM_CLOSE.has(ch)) {
+      const idx = stack.lastIndexOf(ch);
+      if (idx !== -1) stack.splice(idx, 1);
+    } else if (ch === '"') {
+      const idx = stack.lastIndexOf('"');
+      if (idx !== -1) stack.splice(idx, 1);
+      else stack.push('"');
+    } else if (ch === "'") {
+      if (isAsciiAlnumChar(prev) && isAsciiAlnumChar(next)) continue;
+      const idx = stack.lastIndexOf("'");
+      if (idx === -1 && isAsciiAlnumChar(prev) && (!next || isWhitespaceCharSimple(next) || WHEN_CUE_TRAILING_PUNCT.has(next))) continue;
+      if (idx !== -1) stack.splice(idx, 1);
+      else stack.push("'");
+    }
+  }
+  while (stack.length > 0) out += stack.pop();
+  return out;
+}
+
+function clipWhenCueForTierB(rawText, maxUnits = CATALOG_WHEN_MAX_UNITS_TIER_B, focus = null) {
+  const clean = String(rawText || '').trim().replace(/\s+/gu, ' ');
+  if (!clean) return '';
+  if (typeof focus === 'string' && focus.trim() && clean === focus.trim().replace(/\s+/gu, ' ')) return '';
+  const totalWeight = catalogWhenWeightedUnits(clean);
+  if (totalWeight === 0) return '';
+  if (totalWeight <= maxUnits) return clean;
+  const isCjk = WHEN_CUE_CJK_RE.test(clean);
+  const clauses = clean.split(/(?<=[；。！？;—–、，])|(?<=[.,:])(?=\s|$)/u);
+  let out = '';
+  for (const clause of clauses) {
+    const candidate = stripTrailingWhenCuePunctuation(out + clause);
+    if (catalogWhenWeightedUnits(candidate) <= maxUnits) out += clause;
+    else break;
+  }
+  out = stripWhenCueTail(out, isCjk, maxUnits);
+  if (out && catalogWhenWeightedUnits(out) >= Math.min(7, maxUnits * 0.45)) {
+    return `${balanceTruncatedWhenQuotes(out)}…`;
+  }
+  const tokens = tokenizeWhenCue(clean, isCjk);
+  const kept = [];
+  let w = 0;
+  const tokenBudget = isCjk ? Math.max(CATALOG_WHEN_CJK_WEIGHT, maxUnits - CATALOG_WHEN_CJK_WEIGHT) : Math.max(1, maxUnits - 1);
+  for (const tok of tokens) {
+    const tw = catalogWhenWeightedUnits(tok);
+    if (w + tw > tokenBudget) {
+      if (kept.some(t => catalogWhenWeightedUnits(t) > 0)) break;
+      if (isCjk) {
+        let partial = '';
+        for (const ch of [...tok]) {
+          const cw = catalogWhenWeightedUnits(ch);
+          if (w + cw > tokenBudget) break;
+          partial += ch;
+          w += cw;
+        }
+        if (partial) kept.push(partial);
+      } else {
+        kept.push(tok);
+      }
+      break;
+    }
+    kept.push(tok);
+    w += tw;
+  }
+  const acc = stripWhenCueTail(kept.join(''), isCjk, maxUnits);
+  return acc ? `${balanceTruncatedWhenQuotes(acc)}…` : '';
 }
 
 function measureCatalogBudgetMetrics(input, options = {}) {
@@ -1218,7 +1446,7 @@ function measureCatalogBudgetMetrics(input, options = {}) {
   const byte_threshold = language_profile === 'zh' ? 14336 : 8192;
   const unit_threshold = language_profile === 'zh' ? 1800 : 900;
   const exceeds = language_profile === 'zh'
-    ? (utf8_bytes > byte_threshold || weighted_units > unit_threshold)
+    ? ((utf8_bytes > byte_threshold && weighted_units > unit_threshold) || utf8_bytes > 16384)
     : ((utf8_bytes > byte_threshold && weighted_units > unit_threshold) || utf8_bytes > 10240);
 
   return {
@@ -1612,7 +1840,7 @@ function evaluateWhenRoutingDiagnostics(items, options = {}) {
           truncated_tail: trunc.truncated_tail,
           dropped_terms: dropped,
           message: `Catalog routing cue "${item.when}" for "${item.judgmentId}" drops high-signal trigger terms (${dropped.join(', ')}) past the ${maxWhenUnits}-unit ceiling.`,
-          hint: `Front-load trigger terms (${dropped.slice(0, 3).join(', ')}) within the first ${maxWhenUnits} weighted units of ${item.scopeFieldLabel || 'scope'}.`,
+          hint: `Front-load trigger terms (${dropped.slice(0, 3).join(', ')}) within the first ${maxWhenUnits} weighted units (~${Math.round(maxWhenUnits / CATALOG_WHEN_CJK_WEIGHT)} CJK chars / ${maxWhenUnits} English words) of ${item.scopeFieldLabel || 'scope'}.`,
         });
       } else {
         diagnostics.push({
@@ -1634,7 +1862,7 @@ function evaluateWhenRoutingDiagnostics(items, options = {}) {
     if (!item.when || !item.judgmentId) continue;
     const parsed = extractWhenWeightedUnits(item.when);
     if (parsed.units.length === 0) continue;
-    const whenUnits = weightedFocusUnits(item.when);
+    const whenUnits = catalogWhenWeightedUnits(item.when);
     const exactNorm = parsed.units.map(u => u.norm).join('');
     if (!exactNorm) continue;
     const bucketKey = (parsed.units.length >= duplicatePrefixMinUnits && whenUnits <= maxWhenUnits)
@@ -3880,6 +4108,106 @@ function stripLeadingQuotes(text) {
   return String(text || '').replace(/^[\s"'“”‘’「」『』《》*`>-]+/u, '').trim();
 }
 
+const QUOTE_OPEN_TO_CLOSE = new Map([
+  ['“', '”'],
+  ['‘', '’'],
+  ['「', '」'],
+  ['『', '』'],
+  ['《', '》'],
+]);
+
+function findQuotedSpans(text) {
+  const s = String(text || '');
+  const spans = [];
+  const stack = [];
+  const symOpen = new Map();
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const prev = i > 0 ? s[i - 1] : '';
+    const next = i + 1 < s.length ? s[i + 1] : '';
+    if (QUOTE_OPEN_TO_CLOSE.has(ch)) {
+      stack.push({ close: QUOTE_OPEN_TO_CLOSE.get(ch), openIdx: i });
+      continue;
+    }
+    if (ch === '”' || ch === '’' || ch === '」' || ch === '』' || ch === '》') {
+      if (ch === '’' && isAsciiAlnumChar(prev) && isAsciiAlnumChar(next)) continue;
+      for (let k = stack.length - 1; k >= 0; k--) {
+        if (stack[k].close === ch) {
+          spans.push({ open: stack[k].openIdx, close: i, innerLen: i - stack[k].openIdx - 1 });
+          stack.splice(k, 1);
+          break;
+        }
+      }
+      continue;
+    }
+    if (ch === '"' || ch === '`' || ch === "'") {
+      if (ch === "'" && isAsciiAlnumChar(prev) && isAsciiAlnumChar(next)) continue;
+      if (symOpen.has(ch)) {
+        const openIdx = symOpen.get(ch);
+        symOpen.delete(ch);
+        spans.push({ open: openIdx, close: i, innerLen: i - openIdx - 1 });
+      } else {
+        symOpen.set(ch, i);
+      }
+    }
+  }
+  return spans;
+}
+
+function findEnclosingQuoteSpan(spans, start, end, maxInnerLen = Infinity) {
+  let best = null;
+  for (const sp of spans) {
+    if (sp.open < start && end <= sp.close && sp.innerLen <= maxInnerLen) {
+      if (!best || sp.innerLen < best.innerLen) best = sp;
+    }
+  }
+  return best;
+}
+
+const COUNTER_EXAMPLE_LEFT_ZH_RE = /(?:不要|别|避免|切忌|不宜|不应|动辄|称为|称作|叫做|甩出|扔出|贴上|写成|说成|改成|把|像|诸如|比如|例如|而非|不是|去掉|删掉|取代|换成|少用|禁用)/u;
+const COUNTER_EXAMPLE_RIGHT_ZH_RE = /(?:之类的|一类|这种|这类|式的|官话|术语|套话|腔调|标签|字眼|字样|词汇|词|改|换)/u;
+const COUNTER_EXAMPLE_LEFT_EN_RE = /\b(?:avoid|never|don't|do not|stop|instead of|rather than|not|calling|labeling|labelling|referring to|treating|example|such as|like|quoted?)\b/i;
+const COUNTER_EXAMPLE_RIGHT_EN_RE = /\b(?:jargon|wording|label|term|tone|phrasing|cliche|cliché|boilerplate)\b/i;
+
+const HESHI_SUPPORT_AFTER_RE = /^(?:工单|订单|账单|账号|账户|资质|权限|用户信息|客户信息|客户|数据|日志|流水|凭证|参数|配置|记录|材料|所有细节|全部细节|每一项|各项|清单|无误|后处理|后反馈|后回复|如下|情况如下|结果如下|完毕|通过)/u;
+const HESHI_SUPPORT_BEFORE_RE = /(?:请先|先予|予以|加以|进行|提交|等待|待|完成|逐条|逐项|反复|急着)$/u;
+const HESHI_NATURAL_AFTER_RE = /^(?:事实|真相|真伪|真假|身份|来源|客观事实|真实情况|对方|一下|清楚|是否|情况)/u;
+
+function isQuotedCounterExample(text, spans, start, end) {
+  const span = findEnclosingQuoteSpan(spans, start, end, 20);
+  if (!span) return false;
+  const rawLeft = text.slice(Math.max(0, span.open - 24), span.open);
+  const leftParts = rawLeft.split(/[。！？!?\n]/u);
+  const leftClause = leftParts[leftParts.length - 1] || '';
+  const rawRight = text.slice(span.close + 1, Math.min(text.length, span.close + 1 + 16));
+  const rightClause = rawRight.split(/[。！？!?\n]/u)[0] || '';
+  if (COUNTER_EXAMPLE_LEFT_ZH_RE.test(leftClause) || COUNTER_EXAMPLE_RIGHT_ZH_RE.test(rightClause)) return true;
+  if (COUNTER_EXAMPLE_LEFT_EN_RE.test(leftClause) || COUNTER_EXAMPLE_RIGHT_EN_RE.test(rightClause)) return true;
+  return false;
+}
+
+function countRegisterJargonMatches(text, termRe, spans, { heshiContextOnly = false } = {}) {
+  const s = String(text || '');
+  const flags = termRe.flags.includes('g') ? termRe.flags : `${termRe.flags}g`;
+  const re = new RegExp(termRe.source, flags);
+  let count = 0;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const start = m.index;
+    const end = start + m[0].length;
+    if (isQuotedCounterExample(s, spans, start, end)) continue;
+    if (heshiContextOnly) {
+      const before = s.slice(Math.max(0, start - 8), start);
+      const after = s.slice(end, Math.min(s.length, end + 12));
+      const isSupportAfter = HESHI_SUPPORT_AFTER_RE.test(after);
+      const isSupportBefore = HESHI_SUPPORT_BEFORE_RE.test(before) && !HESHI_NATURAL_AFTER_RE.test(after);
+      if (!isSupportAfter && !isSupportBefore) continue;
+    }
+    count += 1;
+  }
+  return count;
+}
+
 function detectQuestionTypoOrRepeat(text) {
   const raw = String(text || '').normalize('NFC');
   if (!raw.trim()) return null;
@@ -3892,16 +4220,26 @@ function detectQuestionTypoOrRepeat(text) {
   const em = REPEAT_EN_PHRASE_RE.exec(raw);
   if (em) return { reason: 'repeated_phrase', snippet: em[0].slice(0, 48) };
   const scrubbed = raw.replace(LEGIT_AABB_RE, '□');
-  const tm = EXPLICIT_TYPO_PAIR_RE.exec(scrubbed);
-  if (tm) return { reason: 'duplicate_char_typo', snippet: scrubbed.slice(Math.max(0, tm.index - 4), tm.index + 6) };
+  const scrubbedSpans = findQuotedSpans(scrubbed);
+  const explicitRe = new RegExp(EXPLICIT_TYPO_PAIR_RE.source, 'gu');
+  let tm;
+  while ((tm = explicitRe.exec(scrubbed)) !== null) {
+    if (findEnclosingQuoteSpan(scrubbedSpans, tm.index, tm.index + tm[0].length, 12)) continue;
+    return { reason: 'duplicate_char_typo', snippet: scrubbed.slice(Math.max(0, tm.index - 4), tm.index + 6) };
+  }
   if (WORD_SEGMENTER_ZH) {
-    const tokens = [...WORD_SEGMENTER_ZH.segment(scrubbed)].map(p => p.segment);
-    for (let i = 0; i < tokens.length; i++) {
-      const tok = tokens[i];
+    const segs = [...WORD_SEGMENTER_ZH.segment(scrubbed)];
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      const tok = seg.segment;
       if (/^([\p{Script=Han}])\1$/u.test(tok) && NEVER_REPEAT_FUNCTION_HAN.has(tok[0])) {
+        if (findEnclosingQuoteSpan(scrubbedSpans, seg.index, seg.index + tok.length, 12)) continue;
         return { reason: 'duplicate_char_typo', snippet: tok };
       }
-      if (i > 0 && /^[\p{Script=Han}]$/u.test(tok) && tok === tokens[i - 1] && NEVER_REPEAT_FUNCTION_HAN.has(tok)) {
+      if (i > 0 && /^[\p{Script=Han}]$/u.test(tok) && tok === segs[i - 1].segment && NEVER_REPEAT_FUNCTION_HAN.has(tok)) {
+        const pairStart = segs[i - 1].index;
+        const pairEnd = seg.index + tok.length;
+        if (findEnclosingQuoteSpan(scrubbedSpans, pairStart, pairEnd, 12)) continue;
         return { reason: 'duplicate_char_typo', snippet: tok + tok };
       }
     }
@@ -4317,10 +4655,11 @@ function evaluateCraftChecks(input, options = {}) {
     }
     if (isSoftNonTechDomain && !seenJargonFields.has(entry.field)) {
       seenJargonFields.add(entry.field);
-      yonghuCount += (entry.text.match(/用户/g) || []).length;
-      yanjinCount += (entry.text.match(/严禁/g) || []).length;
-      heshiCount += (entry.text.match(/核实/g) || []).length;
-      enUserCount += (entry.text.match(/\busers?\b/gi) || []).length;
+      const entrySpans = findQuotedSpans(entry.text);
+      yonghuCount += countRegisterJargonMatches(entry.text, /用户/g, entrySpans);
+      yanjinCount += countRegisterJargonMatches(entry.text, /严禁/g, entrySpans);
+      heshiCount += countRegisterJargonMatches(entry.text, /核实/g, entrySpans, { heshiContextOnly: true });
+      enUserCount += countRegisterJargonMatches(entry.text, /\busers?\b/gi, entrySpans);
     }
   }
   if (isSoftNonTechDomain && yonghuCount >= 2) {
@@ -4445,5 +4784,8 @@ module.exports = {
   AFTER_LABEL_RE,
   computeAdvisories,
   weightedFocusUnits,
+  catalogWhenWeightedUnits,
+  clipWhenCueForTierB,
+  CATALOG_WHEN_CJK_WEIGHT,
   FOCUS_WEIGHTED_UNIT_LIMIT,
 };

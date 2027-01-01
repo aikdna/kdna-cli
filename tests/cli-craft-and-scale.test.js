@@ -766,14 +766,14 @@ function rewriteStoredZipEntry(zipBytes, entryName, replacementBytes) {
 test('bundled Core 0.38.0 + Read 0.14.0 live contracts: catalog_overview, deferred_summary, preserved closure constraints, doctor tuple, and pre-schema LOADER_VERSION_UNSUPPORTED', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdna-live-contracts-'));
   try {
-    // 1. Doctor reports exact 0.49.0 / 0.39.0 / 0.15.0 tuple as ok
+    // 1. Doctor reports exact 0.49.1 / 0.39.1 / 0.15.1 tuple as ok
     const docRes = runCli(['doctor']);
     assert.equal(docRes.status, 0, docRes.stdout + docRes.stderr);
     const doc = JSON.parse(docRes.stdout);
     assert.equal(doc.status, 'ok');
-    assert.equal(doc.packages.cli.version, '0.49.0');
-    assert.equal(doc.packages.core.version, '0.39.0');
-    assert.equal(doc.packages.read.version, '0.15.0');
+    assert.equal(doc.packages.cli.version, '0.49.1');
+    assert.equal(doc.packages.core.version, '0.39.1');
+    assert.equal(doc.packages.read.version, '0.15.1');
 
     // Create a rich asset via real CLI
     const draftPath = path.join(dir, 'live.draft.json');
@@ -826,7 +826,7 @@ test('bundled Core 0.38.0 + Read 0.14.0 live contracts: catalog_overview, deferr
     const valCode = valFutureJson.code ?? valFutureJson.reason ?? valFutureJson.diagnostics?.[0]?.code;
     assert.equal(valCode, 'LOADER_VERSION_UNSUPPORTED', JSON.stringify(valFutureJson));
     assert.match(valFuture.stdout, /99\.0\.0/);
-    assert.match(valFuture.stdout, /0\.39\.0/);
+    assert.match(valFuture.stdout, /0\.39\.1/);
 
     const readFuture = runCli(['read', futureAssetPath, '--mode', 'catalog', '--allow-read']);
     assert.equal(readFuture.status, 1);
@@ -1002,7 +1002,7 @@ test('release hygiene: changelog completeness gate passes on live repo and block
   assert.ok(live.documented.has('0.47.11'));
   assert.ok(live.documented.has('0.47.12'));
   assert.ok(live.documented.has('0.48.0'));
-  assert.ok(live.documented.has('0.49.0'));
+  assert.ok(live.documented.has('0.49.1'));
 
   // Negative control: undocumented tag fails
   const missing = checkChangelog({ root: repoRoot, tags: ['0.46.0', '0.99.0'] });
