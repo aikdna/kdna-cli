@@ -1052,6 +1052,7 @@ const COMMAND_HELP = {
     '  omits the asset index/handles. Use catalog then exact_selection for each judgment,',
     '  or one session request with multiple judgment_ids, when the task needs the bodies.',
     '  --view full shows what is inline and deferred.',
+    'kdna read <a.kdna> <b.kdna> [...] --mode catalog [--compact] --allow-read',
     'kdna read --assets <a.kdna,b.kdna> [--mode catalog|overview|exact_selection | --session]',
     '  [--artifact-digest <sha256:...>] [--judgment-id <id[,id...]>] [--section <id>] [--all] [--expand-target <kind>:<id>]',
     '  [--budget-strategy strict|degrade] [--format json|human] [--compact]',
@@ -1327,6 +1328,7 @@ function parse(argv, stdoutIsTTY = false) {
   const arrayValued = new Set(['--layer', '--hard-floor', '--git', '--input', '--pr-comments', '--redlines']);
   const gitExtDiffRequested = command === 'diff' && rest.includes('--git-external-diff');
   const gitExtPositionals = [];
+  const extraReadFiles = [];
   let file, second;
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
@@ -1356,6 +1358,8 @@ function parse(argv, stdoutIsTTY = false) {
       throw badArg(arg, undefined, 'unknown_flag', typoHint ? `${typoHint} Run \`kdna ${command} --help\`.` : `Flag "${arg}" is not recognized. Run \`kdna ${command} --help\`.`);
     } else if (gitExtDiffRequested) {
       gitExtPositionals.push(arg);
+    } else if (command === 'read' && file !== undefined) {
+      extraReadFiles.push(arg);
     } else if (file !== undefined && !(command === 'diff' && second === undefined)) {
       throw badArg(null, arg, 'unexpected_positional_argument', `Command "${command}" does not accept extra positional argument "${arg}".`);
     } else if (file === undefined) {
@@ -1371,8 +1375,18 @@ function parse(argv, stdoutIsTTY = false) {
     file = gitExtPositionals[1];
     second = gitExtPositionals[4];
   }
+  let multiAssetFiles = null;
+  if (command === 'read' && extraReadFiles.length > 0) {
+    if (options['--assets'] !== undefined) {
+      throw conflict(['--assets', file], 'cannot_combine_positional_file_and_assets', 'Use either positional <asset.kdna> files or --assets <a.kdna,b.kdna>, not both.');
+    }
+    multiAssetFiles = [file, ...extraReadFiles];
+    file = undefined;
+  } else if (command === 'read' && options['--assets'] !== undefined) {
+    multiAssetFiles = options['--assets'].split(',').map(p => p.trim());
+  }
   const draftCreate = command === 'create' && options['--draft'] !== undefined;
-  const multiAssetRead = command === 'read' && options['--assets'] !== undefined;
+  const multiAssetRead = command === 'read' && Array.isArray(multiAssetFiles);
   const restoreActivate = command === 'activate' && options['--restore'] !== undefined;
   const fromAttrPack = command === 'proposal-pack' && options['--from-attribution'] !== undefined;
   if (command === 'doctor') {
@@ -1502,6 +1516,14 @@ function parse(argv, stdoutIsTTY = false) {
   }
   if (gitExtDiffRequested) {
     options._gitExtDiffArgs = gitExtPositionals;
+  }
+  if (Array.isArray(multiAssetFiles)) {
+    for (const p of multiAssetFiles) {
+      if (typeof p === 'string' && p.includes('\0')) {
+        throw badArg('--assets', p, 'invalid_file_path', 'File path argument must not contain null bytes.');
+      }
+    }
+    options._assetFiles = multiAssetFiles;
   }
   const pathOptions = [
     '--output', '--target', '--restore', '--archive-dir', '--draft', '--patch', '--decisions', '--edits',
@@ -1850,7 +1872,7 @@ function parse(argv, stdoutIsTTY = false) {
       if (options['--mode'] !== undefined && options['--mode'] !== 'exact_selection') {
         throw badArg('--all', options['--mode'], 'all_conflicts_with_mode', 'Omit --mode (or pass --mode exact_selection) when using --all.');
       }
-      if (options['--assets'] !== undefined && options['--artifact-digest'] === undefined) {
+      if (Array.isArray(options._assetFiles) && options['--artifact-digest'] === undefined && options['--asset-id'] === undefined) {
         throw badArg('--all', undefined, 'all_requires_artifact_digest_with_assets', 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or run `kdna read <file.kdna> --all`.');
       }
     }
@@ -1862,7 +1884,7 @@ function parse(argv, stdoutIsTTY = false) {
     if (options['--judgment-id'] !== undefined || options['--section'] !== undefined) {
       throw conflict(['--expand-target', options['--judgment-id'] !== undefined ? '--judgment-id' : '--section'], 'cannot_combine_expand_target_and_selection', 'Use either --expand-target or --judgment-id / --section, not both.');
     }
-    if (options['--assets'] !== undefined && options['--artifact-digest'] === undefined) {
+    if (Array.isArray(options._assetFiles) && options['--artifact-digest'] === undefined && options['--asset-id'] === undefined) {
       throw conflict(['--expand-target', '--assets'], 'cannot_combine_expand_target_and_assets', 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or use --session with --assets.');
     }
     if (options['--mode'] !== undefined && options['--mode'] !== 'expand') {
@@ -1995,7 +2017,7 @@ function parse(argv, stdoutIsTTY = false) {
     if (options['--judgment-id'] !== undefined) {
       throw conflict(['--section', '--judgment-id'], 'cannot_combine_section_and_judgment_id', 'Select either by --section or by --judgment-id, not both.');
     }
-    if (options['--assets'] !== undefined && options['--artifact-digest'] === undefined) {
+    if (Array.isArray(options._assetFiles) && options['--artifact-digest'] === undefined && options['--asset-id'] === undefined) {
       throw conflict(['--section', '--assets'], 'cannot_combine_section_and_assets', 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or use --session with --assets.');
     }
     if (options['--mode'] !== undefined && options['--mode'] !== 'exact_selection') {
@@ -6521,19 +6543,115 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     if (typeof fromEnv === 'string' && fromEnv.length > 0) return fromEnv;
     return null;
   };
-  if (options['--assets'] !== undefined) {
-    const assetFiles = options['--assets'].split(',').map(p => p.trim());
-    if (assetFiles.length === 0 || assetFiles.some(p => p === '')) {
-      return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--assets', value: options['--assets'], reason: 'empty_asset_path', hint: 'Provide comma-separated or repeated regular .kdna file paths.' }, { human: humanOutput, commandName: 'read', noWrap });
+  const computeSafeFileLabels = (rawPaths) => {
+    const SENSITIVE_SINGLE_ROOTS = new Set([
+      'tmp', 'var', 'root', 'etc', 'opt', 'usr', 'system', 'library', 'volumes', 'mnt', 'proc', 'sys', 'dev',
+    ]);
+    const isAbsOrHost = (raw) => {
+      if (typeof raw !== 'string' || raw.length === 0) return false;
+      return path.isAbsolute(raw) || raw.startsWith('/') || raw.startsWith('\\') || raw.startsWith('~') || /^[A-Za-z]:[\\/]/.test(raw);
+    };
+    const extractParts = (raw) => {
+      const slashed = raw.replaceAll('\\', '/');
+      let end = slashed.length;
+      while (end > 0 && slashed.charCodeAt(end - 1) === 47) end -= 1;
+      const norm = slashed.slice(0, end);
+      const rawParts = norm.split('/').filter(Boolean);
+      const parts = rawParts.filter((p, idx) => !(idx === 0 && /^[A-Za-z]:$/u.test(p)));
+      if (parts.length === 0) return { norm, basename: raw, safeDirs: [] };
+      const basename = parts[parts.length - 1];
+      let start = 0;
+      if (parts[0].startsWith('~')) {
+        start = 1;
+      } else {
+        if (parts[start]?.toLowerCase() === 'private' && parts.length - start > 1) start += 1;
+        const head = parts[start]?.toLowerCase();
+        if (head === 'users' || head === 'home' || head === 'documents and settings') {
+          start += 2;
+        } else if (head === 'var' && parts[start + 1]?.toLowerCase() === 'folders') {
+          start += 2;
+          let skipped = 0;
+          while (start < parts.length - 1 && skipped < 3) {
+            const cur = parts[start];
+            start += 1;
+            skipped += 1;
+            if (cur === 'T' || cur === 'C' || cur === '0') break;
+          }
+        } else if (head === 'var' && parts[start + 1]?.toLowerCase() === 'tmp') {
+          start += 2;
+        } else if (SENSITIVE_SINGLE_ROOTS.has(head)) {
+          start += 1;
+        }
+      }
+      const dirEnd = parts.length - 1;
+      return { norm, basename, safeDirs: start < dirEnd ? parts.slice(start, dirEnd) : [] };
+    };
+    const labels = [];
+    const absEntries = [];
+    for (let i = 0; i < rawPaths.length; i++) {
+      const raw = rawPaths[i];
+      if (!isAbsOrHost(raw)) {
+        labels.push(raw);
+        continue;
+      }
+      const { norm, basename, safeDirs } = extractParts(raw);
+      labels.push(basename);
+      absEntries.push({ idx: i, norm, basename, safeDirs });
     }
+    if (absEntries.length === 0) return labels;
+    for (let step = 1; step <= 4; step++) {
+      const byLabel = new Map();
+      for (const e of absEntries) {
+        const lbl = labels[e.idx];
+        if (!byLabel.has(lbl)) byLabel.set(lbl, []);
+        byLabel.get(lbl).push(e);
+      }
+      let progressed = false;
+      for (const group of byLabel.values()) {
+        if (new Set(group.map(e => e.norm)).size <= 1) continue;
+        for (const e of group) {
+          if (e.safeDirs.length >= step) {
+            labels[e.idx] = [...e.safeDirs.slice(-step), e.basename].join('/');
+            progressed = true;
+          }
+        }
+      }
+      if (!progressed) break;
+    }
+    const finalByLabel = new Map();
+    for (const e of absEntries) {
+      const lbl = labels[e.idx];
+      if (!finalByLabel.has(lbl)) finalByLabel.set(lbl, []);
+      finalByLabel.get(lbl).push(e);
+    }
+    for (const [lbl, group] of finalByLabel.entries()) {
+      const distinctNorms = [];
+      for (const e of group) {
+        if (!distinctNorms.includes(e.norm)) distinctNorms.push(e.norm);
+      }
+      if (distinctNorms.length <= 1) continue;
+      for (const e of group) {
+        labels[e.idx] = `${lbl}#${distinctNorms.indexOf(e.norm) + 1}`;
+      }
+    }
+    return labels;
+  };
+
+  if (Array.isArray(options._assetFiles)) {
+    const assetFiles = options._assetFiles;
+    if (assetFiles.length === 0 || assetFiles.some(p => typeof p !== 'string' || p.trim() === '')) {
+      return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--assets', value: options['--assets'] ?? '', reason: 'empty_asset_path', hint: 'Provide comma-separated or repeated regular .kdna file paths.' }, { human: humanOutput, commandName: 'read', noWrap });
+    }
+    const safeFileLabels = computeSafeFileLabels(assetFiles);
     // Load helper for one explicit file path (strictly regular file via whole()).
-    const loadAssetSlot = async (assetPath) => {
+    const loadAssetSlot = async (assetPath, displayFile) => {
       const adm = await whole(assetPath, 'whole_asset');
-      if (adm.status !== 'accepted') return { file: assetPath, error: adm };
+      if (adm.status !== 'accepted') return { file: assetPath, displayFile, error: adm };
       const slotView = adm.protectedAdmission ? adm.protectedAdmission.view : inspectWholeSectionSnapshot(adm.snapshot);
-      if (!slotView) return { file: assetPath, error: { status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' } };
+      if (!slotView) return { file: assetPath, displayFile, error: { status: 'rejected', reason: 'READ_SNAPSHOT_UNATTESTED' } };
       const slot = {
         file: assetPath,
+        displayFile,
         snapshot: adm.protectedAdmission ? null : adm.snapshot,
         protectedAdmission: adm.protectedAdmission ?? null,
         view: slotView,
@@ -6589,37 +6707,67 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       return { code: projectionFailure ? 2 : (ok ? 0 : 1), result: proj, raw: rawResult };
     };
 
+    const VOLATILE_KEYS_BASE = new Set(['request_id', 'snapshot_id', 'snapshot_ids', 'precedence_notice', 'decision_id', 'operation_id', 'host_epoch']);
+    const stripVolatileDeep = (value, { stripHandles = false } = {}, extracted = { snapshotId: null }) => {
+      if (Array.isArray(value)) {
+        return {
+          cleaned: value.map(item => stripVolatileDeep(item, { stripHandles }, extracted).cleaned),
+          snapshotId: extracted.snapshotId,
+        };
+      }
+      if (!value || typeof value !== 'object') return { cleaned: value, snapshotId: extracted.snapshotId };
+      if (!extracted.snapshotId && typeof value.snapshot_id === 'string' && value.snapshot_id) {
+        extracted.snapshotId = value.snapshot_id;
+      }
+      const cleaned = {};
+      for (const [k, v] of Object.entries(value)) {
+        if (VOLATILE_KEYS_BASE.has(k) || (stripHandles && k === 'handle_id')) continue;
+        cleaned[k] = stripVolatileDeep(v, { stripHandles }, extracted).cleaned;
+      }
+      return { cleaned, snapshotId: extracted.snapshotId };
+    };
+
     const buildBatchOverview = async (slots, budgetBytes, budgetStrategy, includeHandles) => {
       const items = [];
+      const snapshotIds = [];
       let anyFailed = false;
       const rawBudget = budgetBytes > 0 ? Math.max(budgetBytes, RAW_PROJECTED_CEILING) : 0;
       for (const slot of slots) {
         if (slot.error) {
           anyFailed = true;
-          items.push({ file: slot.file, ...slot.error });
+          const cleanErr = stripVolatileDeep(slot.error, { stripHandles: true }).cleaned;
+          items.push({ file: slot.displayFile, ...cleanErr });
+          snapshotIds.push(null);
           continue;
         }
         const res = await runSlotRead(slot, { request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: rawBudget, mode: 'whole_asset', selection: null, handle: null });
         if (res.code !== 0) {
           anyFailed = true;
-          items.push({ file: slot.file, status: 'rejected', ...res.result });
+          const cleanRes = stripVolatileDeep(res.result, { stripHandles: true }).cleaned;
+          items.push({ file: slot.displayFile, status: 'rejected', ...cleanRes });
+          snapshotIds.push(null);
           continue;
         }
         try {
           const ov = compactView.projectAssetOverview(res.raw, {
             ...(budgetBytes > 0 ? { maxBytes: budgetBytes } : {}),
             budgetStrategy: budgetStrategy === 'degrade' ? 'degrade' : 'reject',
-            includeHandles,
+            includeHandles: false,
           });
           const observedDigest = slot.artifactDigest ?? artifactDigestOf(slot.view, res.raw);
           if (observedDigest && !slot.artifactDigest) slot.artifactDigest = observedDigest;
           const ovDecorated = view === 'body'
             ? attachTruncationMetadata(ov, { mode: 'overview', rawResult: res.raw, viewObj: slot.view, isOverview: true })
             : ov;
-          items.push({ file: slot.file, ...(observedDigest ? { artifact_digest: observedDigest } : {}), ...ovDecorated });
+          const { cleaned: ovStatic, snapshotId: ovSnap } = stripVolatileDeep(ovDecorated, { stripHandles: true });
+          const resolvedSnap = ovSnap ?? res.raw?.envelope?.snapshot_id ?? slot.view?.snapshot_id ?? null;
+          snapshotIds.push(resolvedSnap);
+          items.push({ file: slot.displayFile, ...(observedDigest ? { artifact_digest: observedDigest } : {}), ...ovStatic });
         } catch (err) {
           anyFailed = true;
-          items.push({ file: slot.file, ...buildProjectedBudgetRejection(err, budgetBytes, budgetStrategy, 'overview') });
+          const cleanErr = stripVolatileDeep(buildProjectedBudgetRejection(err, budgetBytes, budgetStrategy, 'overview'), { stripHandles: true }).cleaned;
+          items.push({ file: slot.displayFile, ...cleanErr });
+          snapshotIds.push(null);
         }
       }
       const batchOmitted = [...new Set(items.flatMap(it => Array.isArray(it?.omitted_fields) ? it.omitted_fields : []))].sort();
@@ -6638,6 +6786,8 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             ...(batchTruncated ? { full_read_hint: 'Increase --budget or inspect individual assets with --mode exact_selection / --expand-target.' } : {}),
           } : {}),
           action_authorized: false,
+          request_id: 'cli:' + randomUUID(),
+          snapshot_ids: snapshotIds,
         },
       };
     };
@@ -6695,26 +6845,61 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       return projectedBudgetExceeded ? Math.max(expRes.code, 1) : expRes.code;
     };
 
-    const buildBatchCatalog = async (slots, budgetBytes) => {
+    const MULTI_ASSET_SAFETY_GATE = compactView?.MULTI_ASSET_SAFETY_GATE
+      ?? 'Before returning selected_ids: [] across bound assets, scan every asset\'s catalog[] and catalog_routing_summary.asset_boundaries for safety, boundary, refusal, stop, or circuit-breaker entries; route any triggered safety entry by (asset_id, judgment_id) — plus artifact_digest when multiple bound assets share the same asset_id — instead of returning [].';
+    const DEFAULT_ABSTAIN_SAFETY_GATE = compactView?.CATALOG_ROUTING_GUIDANCE?.abstain_safety_gate
+      ?? 'Before returning selected_ids: [], scan catalog[] for safety, boundary, refusal, stop, or circuit-breaker entries; route any triggered safety entry instead of returning [].';
+    const DEFAULT_ZERO_SELECTION_STATES = Array.isArray(compactView?.CATALOG_ROUTING_GUIDANCE?.zero_selection_states)
+      ? [...compactView.CATALOG_ROUTING_GUIDANCE.zero_selection_states]
+      : ['out_of_domain', 'asset_metadata_only'];
+
+    const sanitizeStaticDeferredSummary = (summary) => {
+      if (!summary || typeof summary !== 'object') return summary;
+      const copy = { ...summary };
+      if (Array.isArray(copy.items)) {
+        copy.items = copy.items.map(it => {
+          if (!it || typeof it !== 'object') return it;
+          const cleanItem = { ...it };
+          delete cleanItem.handle_id;
+          return cleanItem;
+        });
+      }
+      return copy;
+    };
+
+    const buildBatchCatalog = async (slots, budgetBytes, { compact = false } = {}) => {
       const items = [];
+      const snapshotIds = [];
       let anyFailed = false;
+      let readyAssets = 0;
+      let totalJudgments = 0;
+      let totalConflicts = 0;
+      let totalQualifies = 0;
+      let totalBoundaries = 0;
+      let totalExceptions = 0;
+      const assetBoundariesSummary = [];
+
       for (const slot of slots) {
         if (slot.error) {
           anyFailed = true;
-          items.push({ file: slot.file, ...slot.error });
+          const cleanErr = stripVolatileDeep(slot.error, { stripHandles: true }).cleaned;
+          items.push({ file: slot.displayFile, ...cleanErr });
+          snapshotIds.push(null);
           continue;
         }
         const res = await runSlotRead(slot, { request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: budgetBytes, mode: 'catalog', selection: null, handle: null });
         if (res.code !== 0) {
           anyFailed = true;
-          items.push({ file: slot.file, status: 'rejected', ...res.result });
+          const cleanRes = stripVolatileDeep(res.result, { stripHandles: true }).cleaned;
+          items.push({ file: slot.displayFile, status: 'rejected', ...cleanRes });
+          snapshotIds.push(null);
           continue;
         }
         const ctx = buildReadRenderContext(res.raw, slot.view);
         const content = res.result?.content ?? res.result?.envelope?.content ?? {};
         let compactCat = null;
         if (compactView && typeof compactView.compactReadResult === 'function') {
-          try { compactCat = compactView.compactReadResult(res.result, { context: ctx }); } catch { compactCat = null; }
+          try { compactCat = compactView.compactReadResult(res.result, { includeHandles: false, envelope: res.raw?.envelope, context: ctx }); } catch { compactCat = null; }
         }
         const hintMap = ctx.catalogRoutingHints ?? (compactView && typeof compactView.getCatalogRoutingHints === 'function' ? compactView.getCatalogRoutingHints(res.result) : null);
         const catalogRows = Array.isArray(compactCat?.catalog) && compactCat.catalog.length
@@ -6730,39 +6915,81 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           }) : []);
         const routingSummary = compactCat?.catalog_routing_summary ?? content.catalog_routing_summary ?? ctx.catalogRoutingSummary ?? null;
         const assetMeta = {
-          ...(slot.view.asset ?? {}),
+          ...(compactCat?.asset ?? slot.view.asset ?? {}),
           ...(ctx.displayName ? { display_name: ctx.displayName } : {}),
         };
         const observedDigest = slot.artifactDigest ?? artifactDigestOf(slot.view, res.raw);
         if (observedDigest && !slot.artifactDigest) slot.artifactDigest = observedDigest;
+        const resolvedSnap = compactCat?.snapshot_id ?? res.result?.snapshot_id ?? res.raw?.envelope?.snapshot_id ?? slot.view?.snapshot_id ?? null;
+        snapshotIds.push(resolvedSnap);
+        readyAssets++;
+
+        totalJudgments += Number.isSafeInteger(routingSummary?.counts?.judgments) ? routingSummary.counts.judgments : catalogRows.length;
+        totalConflicts += Number.isSafeInteger(routingSummary?.counts?.conflict) ? routingSummary.counts.conflict : catalogRows.filter(r => r?.has_conflict === true).length;
+        totalQualifies += Number.isSafeInteger(routingSummary?.counts?.qualify) ? routingSummary.counts.qualify : catalogRows.filter(r => r?.has_qualify === true).length;
+        totalBoundaries += Number.isSafeInteger(routingSummary?.counts?.boundary) ? routingSummary.counts.boundary : catalogRows.filter(r => r?.has_boundary === true).length;
+        totalExceptions += Number.isSafeInteger(routingSummary?.counts?.exception) ? routingSummary.counts.exception : catalogRows.filter(r => r?.has_exception === true).length;
+        if (Array.isArray(routingSummary?.asset_boundaries) && routingSummary.asset_boundaries.length) {
+          assetBoundariesSummary.push({
+            ...(assetMeta.asset_id ? { asset_id: assetMeta.asset_id } : {}),
+            ...(observedDigest ? { artifact_digest: observedDigest } : {}),
+            boundaries: [...routingSummary.asset_boundaries],
+          });
+        }
+
+        // Prefix-cache invariant (F-10): zero request_id, snapshot_id, precedence_notice, or random handle_ids inside assets[]!
         items.push({
-          file: slot.file,
+          file: slot.displayFile,
           status: res.result?.status ?? res.result?.envelope?.status ?? 'catalog_only',
           asset: assetMeta,
           ...(observedDigest ? { artifact_digest: observedDigest } : {}),
           ...(ctx.highestQuestion ? { highest_question: ctx.highestQuestion } : {}),
+          ...(Array.isArray(compactCat?.value_order) && compactCat.value_order.length ? { value_order: compactCat.value_order } : {}),
           ...(ctx.sections?.length ? { sections: ctx.sections } : {}),
           ...(routingSummary ? { catalog_routing_summary: routingSummary } : {}),
           catalog: catalogRows,
-          ...(ctx.deferredSummary ? { deferred_summary: ctx.deferredSummary } : {}),
+          ...(compact
+            ? (compactCat?.deferred_counts ? { deferred_counts: compactCat.deferred_counts } : {})
+            : (ctx.deferredSummary ? { deferred_summary: sanitizeStaticDeferredSummary(ctx.deferredSummary) } : {})),
         });
       }
       const batchCatOmitted = items.some(it => it?.deferred_summary?.truncated === true) ? ['deferred_summary.items'] : [];
       const batchCatTruncated = batchCatOmitted.length > 0;
+      const crossAssetRoutingSummary = {
+        total_assets: items.length,
+        ready_assets: readyAssets,
+        counts: {
+          judgments: totalJudgments,
+          conflict: totalConflicts,
+          qualify: totalQualifies,
+          boundary: totalBoundaries,
+          exception: totalExceptions,
+        },
+        routing_guidance: {
+          abstain_safety_gate: DEFAULT_ABSTAIN_SAFETY_GATE,
+          multi_asset_safety_gate: MULTI_ASSET_SAFETY_GATE,
+          zero_selection_states: DEFAULT_ZERO_SELECTION_STATES,
+        },
+        ...(assetBoundariesSummary.length ? { asset_boundaries: assetBoundariesSummary } : {}),
+      };
       return {
         code: anyFailed ? 1 : 0,
         payload: {
           ...(view === 'body' ? { precedence_notice: PRECEDENCE_NOTICE } : {}),
           multi_asset: 'kdna.read.multi-catalog/1',
+          ...(compact ? { compact: compactView?.COMPACT_READ_CONTRACT ?? 'kdna.read.compact/1.2.0' } : {}),
           status: anyFailed ? 'partial' : 'ready',
           asset_count: items.length,
           assets: items,
+          routing_summary: crossAssetRoutingSummary,
           ...(view === 'body' ? {
             truncated: batchCatTruncated,
             omitted_fields: batchCatOmitted,
             ...(batchCatTruncated ? { full_read_hint: 'Inspect individual assets with --mode exact_selection or --expand-target.' } : {}),
           } : {}),
           action_authorized: false,
+          request_id: 'cli:' + randomUUID(),
+          snapshot_ids: snapshotIds,
         },
       };
     };
@@ -6770,8 +6997,8 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     if (options['--session']) {
       const slots = [];
       const slotsByAssetId = new Map();
-      for (const p of assetFiles) {
-        const slot = await loadAssetSlot(p);
+      for (let i = 0; i < assetFiles.length; i++) {
+        const slot = await loadAssetSlot(assetFiles[i], safeFileLabels[i]);
         slots.push(slot);
         const aid = !slot.error ? slot.view?.asset?.asset_id : null;
         if (aid) {
@@ -6871,7 +7098,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           const targetAssetId = typeof req.asset_id === 'string' ? req.asset_id : (typeof req.selection?.asset_id === 'string' ? req.selection.asset_id : null);
           if (!targetAssetId && !targetArtifactDigest) {
             if (req.mode === 'catalog') {
-              const batch = await buildBatchCatalog(slots, Number.isSafeInteger(req.budget_bytes) ? req.budget_bytes : 1000000);
+              const batch = await buildBatchCatalog(slots, Number.isSafeInteger(req.budget_bytes) ? req.budget_bytes : 1000000, { compact: Boolean(directives.compact) });
               if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap }) + '\n');
               else await emit(batch.payload);
               code = Math.max(code, batch.code);
@@ -7027,23 +7254,23 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       return code;
     }
 
-    if (options['--artifact-digest'] === undefined) {
+    if (options['--artifact-digest'] === undefined && options['--asset-id'] === undefined) {
       if (options['--judgment-id'] !== undefined) {
-        return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--judgment-id', value: options['--judgment-id'], reason: 'multi_asset_selection_requires_artifact_digest', hint: 'Pass --artifact-digest <sha256:...> to select from one disambiguated asset in --assets, or use --session.' }, { human: humanOutput, commandName: 'read', noWrap });
+        return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--judgment-id', value: options['--judgment-id'], reason: 'multi_asset_selection_requires_artifact_digest', hint: 'Pass --asset-id <id> (or --artifact-digest <sha256:...> when multiple assets share an asset_id) to select from one asset in --assets, pass the individual file path directly, or use --session.' }, { human: humanOutput, commandName: 'read', noWrap });
       }
       const multiMode = options['--mode'] ?? 'catalog';
       if (!['catalog', 'overview'].includes(multiMode)) {
-        return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--mode', value: multiMode, reason: 'multi_asset_oneshot_supports_catalog_only', hint: 'Use `--mode catalog` or `--mode overview` for one-shot multi-asset reads, or pass `--artifact-digest <sha256:...>` / `--session` for selection and expansion.' }, { human: humanOutput, commandName: 'read', noWrap });
+        return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--mode', value: multiMode, reason: 'multi_asset_oneshot_supports_catalog_only', hint: 'Use `--mode catalog` or `--mode overview` for one-shot multi-asset reads, or pass `--asset-id <id>` / `--artifact-digest <sha256:...>` / `--session` for selection and expansion.' }, { human: humanOutput, commandName: 'read', noWrap });
       }
       const multiBudgetText = options['--budget'] ?? '1000000';
       if (!/^(0|[1-9][0-9]*)$/.test(multiBudgetText) || !Number.isSafeInteger(Number(multiBudgetText))) {
         return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--budget', value: multiBudgetText, reason: 'invalid_budget', hint: '--budget must be a non-negative integer byte count.' }, { human: humanOutput, commandName: 'read', noWrap });
       }
       const slots = [];
-      for (const p of assetFiles) slots.push(await loadAssetSlot(p));
+      for (let i = 0; i < assetFiles.length; i++) slots.push(await loadAssetSlot(assetFiles[i], safeFileLabels[i]));
       const batch = multiMode === 'overview'
-        ? await buildBatchOverview(slots, Number(multiBudgetText), defaultBudgetStrategy, true)
-        : await buildBatchCatalog(slots, Number(multiBudgetText));
+        ? await buildBatchOverview(slots, Number(multiBudgetText), defaultBudgetStrategy, false)
+        : await buildBatchCatalog(slots, Number(multiBudgetText), { compact: Boolean(options['--compact']) });
       if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap }) + '\n');
       else await emit(batch.payload);
       return batch.code;
@@ -7051,39 +7278,114 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   }
 
   let activeReadFile = file;
-  if (options['--assets'] !== undefined && options['--artifact-digest'] !== undefined) {
-    const assetFiles = options['--assets'].split(',').map(p => p.trim());
+  if (Array.isArray(options._assetFiles) && (options['--artifact-digest'] !== undefined || options['--asset-id'] !== undefined)) {
+    const assetFiles = options._assetFiles;
+    const safeLabels = computeSafeFileLabels(assetFiles);
     const admittedCandidates = [];
     let firstLoadError = null;
-    for (const candidatePath of assetFiles) {
+    let firstProtectedError = null;
+    for (let idx = 0; idx < assetFiles.length; idx++) {
+      const candidatePath = assetFiles[idx];
       const adm = await whole(candidatePath, 'whole_asset');
       if (adm.status !== 'accepted') {
         if (!firstLoadError) firstLoadError = adm;
+        const isProtectedAdmErr =
+          (typeof adm.code === 'string' && (adm.code.startsWith('KDNA_PASSWORD_') || adm.code.startsWith('PROTECTION_')))
+          || adm.stage === 'protected_admission';
+        if (!firstProtectedError && isProtectedAdmErr) {
+          firstProtectedError = { file: safeLabels[idx], ...adm };
+        }
         continue;
       }
       const cView = adm.protectedAdmission ? adm.protectedAdmission.view : inspectWholeSectionSnapshot(adm.snapshot);
       if (!cView) continue;
       admittedCandidates.push({
         file: candidatePath,
+        displayFile: safeLabels[idx],
         admission: adm,
         view: cView,
         artifactDigest: artifactDigestOf(cView),
       });
     }
-    const matching = admittedCandidates.filter(c => c.artifactDigest === options['--artifact-digest']);
-    if (matching.length === 0) {
-      if (admittedCandidates.length === 0 && firstLoadError) {
-        await emitResult(firstLoadError, renderReadHuman);
+    const dedupeByDigest = (list) => {
+      const seen = new Set();
+      const out = [];
+      for (const c of list) {
+        const key = c.artifactDigest || c.file;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(c);
+      }
+      return out;
+    };
+    let matching = admittedCandidates;
+    let sameIdCandidates = [];
+    if (options['--artifact-digest'] !== undefined) {
+      matching = dedupeByDigest(matching.filter(c => c.artifactDigest === options['--artifact-digest']));
+      if (matching.length === 0) {
+        if (firstProtectedError) {
+          await emitResult(firstProtectedError, renderReadHuman);
+          return 1;
+        }
+        if (admittedCandidates.length === 0 && firstLoadError) {
+          await emitResult(firstLoadError, renderReadHuman);
+          return 1;
+        }
+        await emitResult({
+          status: 'rejected',
+          code: 'KDNA_ASSET_ID_UNKNOWN',
+          requested_artifact_digest: options['--artifact-digest'],
+          available_artifact_digests: [...new Set(admittedCandidates.map(c => c.artifactDigest).filter(Boolean))],
+          action_authorized: false,
+        }, renderReadHuman);
         return 1;
       }
-      await emitResult({
-        status: 'rejected',
-        code: 'KDNA_ASSET_ID_UNKNOWN',
-        requested_artifact_digest: options['--artifact-digest'],
-        available_artifact_digests: [...new Set(admittedCandidates.map(c => c.artifactDigest).filter(Boolean))],
-        action_authorized: false,
-      }, renderReadHuman);
-      return 1;
+    } else if (options['--asset-id'] !== undefined) {
+      sameIdCandidates = dedupeByDigest(matching.filter(c => c.view?.asset?.asset_id === options['--asset-id']));
+      matching = sameIdCandidates;
+      if (options['--asset-version'] !== undefined && matching.length > 0) {
+        matching = matching.filter(c => c.view?.asset?.asset_version === options['--asset-version']);
+      }
+      if (matching.length === 0) {
+        if (sameIdCandidates.length > 0 && options['--asset-version'] !== undefined) {
+          await emitResult({
+            status: 'rejected',
+            code: 'KDNA_ASSET_ID_UNKNOWN',
+            requested_asset_id: options['--asset-id'],
+            requested_asset_version: options['--asset-version'],
+            available_asset_versions: [...new Set(sameIdCandidates.map(c => c.view?.asset?.asset_version).filter(Boolean))],
+            action_authorized: false,
+          }, renderReadHuman);
+          return 1;
+        }
+        if (firstProtectedError) {
+          await emitResult(firstProtectedError, renderReadHuman);
+          return 1;
+        }
+        if (admittedCandidates.length === 0 && firstLoadError) {
+          await emitResult(firstLoadError, renderReadHuman);
+          return 1;
+        }
+        await emitResult({
+          status: 'rejected',
+          code: 'KDNA_ASSET_ID_UNKNOWN',
+          requested_asset_id: options['--asset-id'],
+          available_asset_ids: [...new Set(admittedCandidates.map(c => c.view?.asset?.asset_id).filter(Boolean))],
+          action_authorized: false,
+        }, renderReadHuman);
+        return 1;
+      }
+      if (matching.length > 1) {
+        await emitResult({
+          status: 'rejected',
+          code: 'KDNA_ASSET_AMBIGUOUS',
+          requested_asset_id: options['--asset-id'],
+          available_artifact_digests: [...new Set(matching.map(c => c.artifactDigest).filter(Boolean))],
+          hint: 'Multiple bound assets share this asset_id; pass --artifact-digest <sha256:...> to disambiguate.',
+          action_authorized: false,
+        }, renderReadHuman);
+        return 1;
+      }
     }
     const chosen = matching[0];
     if (options['--asset-id'] !== undefined && chosen.view?.asset?.asset_id !== options['--asset-id']) {
@@ -7091,19 +7393,23 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         status: 'rejected',
         code: 'KDNA_ASSET_ID_UNKNOWN',
         requested_asset_id: options['--asset-id'],
-        requested_artifact_digest: options['--artifact-digest'],
+        ...(options['--artifact-digest'] ? { requested_artifact_digest: options['--artifact-digest'] } : {}),
         observed_asset_id: chosen.view?.asset?.asset_id ?? null,
         action_authorized: false,
       }, renderReadHuman);
       return 1;
     }
     if (options['--asset-version'] !== undefined && chosen.view?.asset?.asset_version !== options['--asset-version']) {
+      const availVersions = [...new Set(
+        (sameIdCandidates.length ? sameIdCandidates : [chosen]).map(c => c.view?.asset?.asset_version).filter(Boolean),
+      )];
       await emitResult({
         status: 'rejected',
         code: 'KDNA_ASSET_ID_UNKNOWN',
         requested_asset_version: options['--asset-version'],
-        requested_artifact_digest: options['--artifact-digest'],
+        ...(options['--artifact-digest'] ? { requested_artifact_digest: options['--artifact-digest'] } : {}),
         observed_asset_version: chosen.view?.asset?.asset_version ?? null,
+        available_asset_versions: availVersions,
         action_authorized: false,
       }, renderReadHuman);
       return 1;
