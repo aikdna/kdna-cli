@@ -335,3 +335,76 @@ test('Phase 1A Spec 1.2: quality-contract 1.1.0 aligns 9 craft rules with IMPLEM
     assert.match(exp.stdout, new RegExp(code));
   }
 });
+
+test('0.49.1 craft precision: quoted 的的不休 pun, natural Chinese 核实, and quoted negated 严禁/用户 avoid false positives while preserving real violations', () => {
+  const { catalogWhenWeightedUnits, clipWhenCueForTierB, CATALOG_WHEN_CJK_WEIGHT } = require('../src/lint-core.js');
+
+  // 1. Quoted literary pun / metalinguistic citation skips duplicate_char_typo; unquoted typos & long quoted typos STILL caught
+  const punClean = evaluateCraftChecks(makeDraft([
+    {
+      id: 'j:pun-clean',
+      focus: '如何去掉译文腔并让句式顺回地道母语？',
+      statement: '拆掉“的的不休”与同义词轮换，顺回地道母语；修订说明中也可提及“消除双问与‘的的’”。',
+      applies_when: '润色中文译文腔稿件时。',
+    },
+  ], { title: '活人感写作系统', summary: '日常中文写作与表达品味。', scope: '个人随笔与非虚构写作。' }));
+  assert.equal(
+    punClean.errors.filter(e => e.rule_id === 'no_repeated_substring_or_typo').length,
+    0,
+    JSON.stringify(punClean.errors),
+  );
+
+  const realTypoCaught = evaluateCraftChecks(makeDraft([
+    {
+      id: 'j:real-typo',
+      focus: '修改草稿时为什么还要逐句通读一遍？',
+      statement: '他说：“这是一段超过十二个字符的长引用里面出现了真实的重复打字错误时时，应当继续被拦下。”',
+      applies_when: '整理文稿的的最终定稿阶段。',
+    },
+  ]));
+  const realTypoErrs = realTypoCaught.errors.filter(e => e.rule_id === 'no_repeated_substring_or_typo');
+  assert.equal(realTypoErrs.length, 2, JSON.stringify(realTypoErrs));
+
+  // 2. Interpersonal negative controls (MUST NOT warn): natural Chinese 核实 + quoted negated 严禁/用户
+  const interpersonalClean = evaluateCraftChecks(makeDraft([
+    {
+      id: 'j:interpersonal-natural',
+      focus: '在陌生对话中不确定对方身份或事实时该如何把握分寸？',
+      statement: '单凭对话无法核实身份，也不把未经核实的猜测当成定论；用一两个具体可核实的问题先确认客观事实。',
+      applies_when: '面对线索不足、尚需核实客观事实的沟通场景时。',
+      boundaries: '真实对话中不要动辄把身边亲友称为「用户」或甩出「严禁」之类的冷硬官话。',
+      reasons: ['把实验室安全规程里的“严禁湿手触碰开关”直接搬进亲友闲聊会破坏关系温度。'],
+    },
+  ], { title: '日常沟通指南', summary: '日常人际沟通与关系边界。', scope: '日常人际沟通场景。' }));
+  assert.equal(interpersonalClean.error_count, 0, JSON.stringify(interpersonalClean.errors));
+  const cleanRegReasons = new Set(interpersonalClean.warnings.filter(w => w.rule_id === 'register_purity').map(w => w.reason));
+  assert.equal(cleanRegReasons.has('domain_register_jargon_heshi'), false, JSON.stringify(interpersonalClean.warnings));
+  assert.equal(cleanRegReasons.has('domain_register_jargon_yanjin'), false, JSON.stringify(interpersonalClean.warnings));
+  assert.equal(cleanRegReasons.has('domain_register_jargon_yonghu'), false, JSON.stringify(interpersonalClean.warnings));
+
+  // 3. Positive controls (MUST STILL warn): bureaucratic 核实工单/核实所有细节 + unquoted prescriptive 严禁 + unquoted 用户
+  const positiveViolations = evaluateCraftChecks(makeDraft([
+    {
+      id: 'j:bureaucratic-bad',
+      focus: '朋友倾诉压力时应该怎么回应？',
+      statement: '严禁立刻讲道理，也不要急着核实所有细节；更不要像客服那样请先核实工单与客户信息，核实无误后再回复。',
+      applies_when: '面对情绪激动的用户并准备安抚用户时。',
+    },
+  ], { title: '极简沟通指南', summary: '日常人际沟通与关系边界。', scope: '日常人际沟通场景。' }));
+  const posRegReasons = new Set(positiveViolations.warnings.filter(w => w.rule_id === 'register_purity').map(w => w.reason));
+  assert.ok(posRegReasons.has('domain_register_jargon_yanjin'), JSON.stringify(positiveViolations.warnings));
+  assert.ok(posRegReasons.has('domain_register_jargon_heshi'), JSON.stringify(positiveViolations.warnings));
+  assert.ok(posRegReasons.has('domain_register_jargon_yonghu'), JSON.stringify(positiveViolations.warnings));
+
+  // 4. CJK 0.5 weighted `when` parity: <=24 CJK chars stay intact; >24 CJK chars truncate cleanly
+  assert.equal(CATALOG_WHEN_CJK_WEIGHT, 0.5);
+  assert.equal(catalogWhenWeightedUnits('高压交谈现场需要收束杂乱思绪、事前准备时使用。'), 10.5);
+  assert.equal(
+    clipWhenCueForTierB('高压交谈现场需要收束杂乱思绪、事前准备时使用。'),
+    '高压交谈现场需要收束杂乱思绪、事前准备时使用。',
+  );
+  const longZh = clipWhenCueForTierB('回应“只有顶尖专家、权威或学者才配拥有判断文件”的精英化误区。');
+  assert.ok(longZh.endsWith('…'));
+  assert.ok(!longZh.endsWith('或”…') && !longZh.endsWith('或…'));
+  assert.equal([...longZh].filter(c => c === '“').length, [...longZh].filter(c => c === '”').length);
+});

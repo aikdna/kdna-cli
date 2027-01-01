@@ -1,5 +1,11 @@
 # Stable CLI change notes
 
+## CLI 0.49.1
+
+- Binds exact live companion packages `@aikdna/kdna-core@0.39.1` and `@aikdna/kdna-read@0.15.1` (`CATALOG_WHEN_CJK_WEIGHT = 0.5` for 24 CJK chars per 12-unit `when` window, plus F-01/F-02 `catalog_routing_summary` machine routing invariants without mutating human `asset.scope` or Container `0.6.0` bytes).
+- Synchronizes `schema/quality-contract.json` (`when_cjk_char_weight: 0.5`) and `src/lint-core.js` so `kdna lint --catalog-preview` stays byte-identical with `kdna read --mode catalog --compact`, reducing ZH Whitepaper `2.2.2` catalog `when` truncations from `44/44` to `4/44` with calibrated ZH catalog budget accounting.
+- Eliminates craft lint false positives using ReDoS-free `O(n)` `findQuotedSpans` (skipping short quoted puns like `“的的不休”` and quoted counter-example jargon like `「严禁」`/`「用户」` while preserving unquoted violation detection) and narrows `domain_register_jargon_heshi` to avoid false positives on natural Chinese verbs (`单凭对话无法核实身份`).
+
 ## CLI 0.49.0
 
 - Binds exact live companion packages `@aikdna/kdna-core@0.39.0` and `@aikdna/kdna-read@0.15.0` (default RFC-0024 Tier-1 `deflate-raw` plaintext Container `0.6.0` framing with `--uncompressed` / `--compression none` opt-out, SHA-256-verified plaintext local read-only index cache, `64 MiB` aggregate decoded ceiling / `100k` collection bounds, and `schema/quality-contract.json` `1.1.0`).
