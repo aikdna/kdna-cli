@@ -2,11 +2,11 @@
 
 # KDNA CLI
 
-**Official CLI (`@aikdna/kdna-cli@0.49.2`) for authoring, extracting traces, linting, pulling, resolving, testing, protecting, and selectively reading `.kdna` judgment works.**
+**Official CLI (`@aikdna/kdna-cli@0.50.0`) for authoring, extracting traces, linting, pulling, resolving, testing, protecting, and selectively reading `.kdna` judgment works.**
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
 [![Container 0.6.0](https://img.shields.io/badge/Container-0.6.0-0ea5e9.svg)](https://github.com/aikdna/kdna)
-[![npm @aikdna/kdna-cli@0.49.2](https://img.shields.io/badge/npm-%40aikdna%2Fkdna--cli%400.49.2-cb3837.svg)](https://www.npmjs.com/package/@aikdna/kdna-cli)
+[![npm @aikdna/kdna-cli@0.50.0](https://img.shields.io/badge/npm-%40aikdna%2Fkdna--cli%400.50.0-cb3837.svg)](https://www.npmjs.com/package/@aikdna/kdna-cli)
 [![Node >=22](https://img.shields.io/badge/Node-%3E%3D22-339933.svg)](https://nodejs.org)
 
 [Website](https://aikdna.com) · [Exemplars & Benchmarks](https://aikdna.com/en/explore/systems) · [Downloads](https://aikdna.com/en/downloads) · [Specifications](https://github.com/aikdna/kdna) · [Skills & MCP](https://github.com/aikdna/kdna-skills) · [KDNA Work](https://github.com/aikdna/kdna-work) · [Reference Works](https://github.com/aikdna/kdna-assets)
@@ -15,7 +15,7 @@
 
 ---
 
-Public, local, and password-protected `.kdna` workflows in `@aikdna/kdna-cli@0.49.2` run offline on **Node.js `>=22`** and **permanently require no online account**.
+Public, local, and password-protected `.kdna` workflows in `@aikdna/kdna-cli@0.50.0` run offline on **Node.js `>=22`** and **permanently require no online account**.
 
 ## 10-Second Quickstart
 
@@ -23,13 +23,13 @@ Pull a verified public `.kdna` work and load only the judgments relevant to your
 
 ```sh
 # 1. Pull an account-free verified public work from KDNA Hub
-npx -y @aikdna/kdna-cli@0.49.2 pull aikdna/code-review-system --lang en --out code-review-system.en.kdna
+npx -y @aikdna/kdna-cli@0.50.0 pull aikdna/code-review-system --lang en --out code-review-system.en.kdna
 
 # 2. Browse the lightweight catalog (human-readable on TTY, JSON when piped)
-npx -y @aikdna/kdna-cli@0.49.2 read code-review-system.en.kdna --mode catalog
+npx -y @aikdna/kdna-cli@0.50.0 read code-review-system.en.kdna --mode catalog
 
 # 3. Read only the judgments needed for the current task (full supporting & brake closure attached)
-npx -y @aikdna/kdna-cli@0.49.2 read code-review-system.en.kdna --mode exact_selection --judgment-id judgment:approve-on-net-code-health-improvement --compact
+npx -y @aikdna/kdna-cli@0.50.0 read code-review-system.en.kdna --mode exact_selection --judgment-id judgment:approve-on-net-code-health-improvement --compact
 ```
 
 Larger reference works like `code-review-system.en.kdna` (22 judgments, `> 32 KiB` full payload) use the two-step `catalog -> exact_selection` flow above. For compact works (`<= 25` judgments and `<= 32 KiB` emitted output, such as the starter `my-judgments.kdna` created below), load every judgment in one step with `kdna read my-judgments.kdna --all` (or pass `--max-all-bytes <bytes>` when you intentionally want a larger single-step read).
@@ -37,7 +37,7 @@ Larger reference works like `code-review-system.en.kdna` (22 judgments, `> 32 Ki
 To install `kdna` globally on `PATH`:
 
 ```sh
-npm install -g @aikdna/kdna-cli@0.49.2
+npm install -g @aikdna/kdna-cli@0.50.0
 ```
 
 ### Everyday Workflows
@@ -69,7 +69,7 @@ To explore a complete reference work, pull or download ***AIKDNA Whitepaper* `2.
 
 ## Operations & Explicit Permissions
 
-Passwords are read only from `--password-env <var>`, `--password-keychain <service[:account]>`, `--password-cmd <cmd>` (direct `execFileSync` with `shell: false`), `--password-prompt` (hidden TTY), `--password-file`, or an inherited descriptor (`--password-fd`, `>=3`)—never from command-line arguments. Every operation requires an explicit file path (zero implicit directory scanning or auto-discovery), and `--allow-read`, `--allow-create`, and `--allow-source` remain permanently accepted as compatibility aliases. Run `kdna --help` for the 8 core commands or `kdna help --all` for all 30 commands:
+Passwords are read only from `--password-env <var>`, `--password-keychain <service[:account]>`, `--password-cmd <cmd>` (direct `execFileSync` with `shell: false`), `--password-prompt` (hidden TTY), `--password-file`, or an inherited descriptor (`--password-fd`, `>=3`)—never from command-line arguments. Every operation requires an explicit file path (zero implicit directory scanning or auto-discovery), and `--allow-read`, `--allow-create`, and `--allow-source` remain permanently accepted as compatibility aliases. Run `kdna --help` for the 8 core commands or `kdna help --all` for all 32 commands:
 
 | Operation | Command | Explicit Permission |
 | --- | --- | --- |
@@ -85,7 +85,7 @@ Passwords are read only from `--password-env <var>`, `--password-keychain <servi
 | Render a one-page author review sheet | `review` | `--allow-read` (plus password source if protected) |
 | Compare two `.kdna` versions | `diff` | Explicit file paths (shared `--password-*` or `--left-password-*` / `--right-password-*`) |
 | Export draft or repack full authored source | `export-draft`, `source-open`, `source-pack` | `--allow-source` (`--allow-read` also accepted on `export-draft`; `--expected-a` on `source-open`/`source-pack`) |
-| Validate delta attribution & pack external proposals | `attribution-check`, `proposal-check`, `proposal-pack` | Explicit JSON paths (`--receipt` optional; `--output` on `proposal-pack` saves `0600` `agent_suggested` sidecars) |
+| Validate delta attribution & author/pack external proposals | `attribution-check`, `proposal-check`, `proposal-pack`, `propose` | Explicit local paths (`--receipt` accepts JSON or `--receipt-out` JSONL; `propose` reads only the unencrypted outer manifest without a passphrase and saves `0600` `agent_suggested` sidecars) |
 | Atomically activate or roll back a live `.kdna` file | `activate` | `--target <live.kdna>` (`--restore` for rollback, `--expect-a` pre-switch guard, `0400` `.kdna-archive/` backup) |
 | Migrate an explicit `0.5.0` public source to `0.6.0` | `convert` | `--allow-source` and exact `--expected-a` SHA-256 |
 
@@ -105,7 +105,9 @@ kdna read asset.kdna --mode catalog --allow-read
 kdna read starter.kdna --all   # compact works only (<= 25 judgments, <= 32 KiB; larger works use catalog -> exact_selection or --max-all-bytes)
 kdna read asset.kdna --mode overview --budget 6000 --budget-strategy degrade --allow-read
 kdna read asset.kdna --mode exact_selection --judgment-id j:one --judgment-id j:two --allow-read --compact
-kdna read asset.kdna --mode exact_selection --judgment-id j:one --max-inline-brake-hops 1 --allow-read --compact
+kdna read asset.kdna --mode exact_selection --judgment-id j:one --max-brake-hops 1 --allow-read --compact
+kdna read asset.kdna --mode catalog --compact --cache-stable --receipt-out ./read-receipts.jsonl
+kdna read a.kdna b.kdna --batch-json ./batch.json --wire-dedup --cache-stable --receipt-out ./read-receipts.jsonl
 kdna read asset.kdna --expand-target example:j:one --allow-read
 kdna read --assets work.zh-CN.kdna,work.en.kdna --artifact-digest 'sha256:<64-lowercase-hex-digits>' --mode exact_selection --judgment-id j:one --allow-read --compact
 kdna read asset.kdna --session --allow-read
@@ -141,8 +143,9 @@ cmdkey /generic:kdna:my-work /user:my-work /pass
 kdna read protected.kdna --all --password-keychain kdna:my-work   # compact works (<= 25 judgments, <= 32 KiB); use --mode catalog / exact_selection for larger works
 
 # Draft export, atomic patching, attribution/proposal sidecars, live activation & Source revision
-kdna attribution-check attribution.json --receipt read.json
-kdna proposal-pack --from-attribution attribution.json --receipt read.json --output proposal.json
+kdna propose --asset asset.kdna --op update --judgment-id j:one --statement "Refined decision rule." --out-dir ./proposals
+kdna attribution-check attribution.json --receipt read-receipts.jsonl
+kdna proposal-pack --from-attribution attribution.json --receipt read-receipts.jsonl --output proposal.json
 kdna proposal-check proposal.json
 kdna export-draft asset.kdna --output exported-draft.json --allow-source
 kdna draft-patch exported-draft.json --patch proposal.json --output revised-draft.json
@@ -161,7 +164,7 @@ kdna convert asset.kdna --expected-a 'sha256:<64-lowercase-hex-digits>' --output
 <details>
 <summary><strong>Behavioral Notes, Password Slots, Compression &amp; Security Guarantees</strong></summary>
 
-- **Version availability (`0.49.2`):** unified multi-asset `catalog`/`overview` reading (`kdna read <f1> <f2> ...`), cross-asset `multi_asset_safety_gate` routing guidance, `--asset-id` Step-2 routing, and non-blocking `KDNA_CRAFT_SCOPE_EXCLUDES_SAFETY_BRAKE` lint advisories ship in `@aikdna/kdna-cli >= 0.49.2` (Core `0.39.2` + Read `0.15.2`); CJK `when` cue weighting (`0.5`), `catalog_routing_summary` safety-brake/zero-selection invariants, and quoted-span craft lint false-positive fixes ship in `@aikdna/kdna-cli >= 0.49.1` (Core `0.39.1` + Read `0.15.1`); default RFC-0024 Tier-1 plaintext compression (`--uncompressed` / `--compression none` opt-out), SHA-256-verified local plaintext index cache, `64 MiB` aggregate decoded ceiling, `kdna lint --catalog-preview`, `kdna review --stage-a` / `--diff-against`, `kdna draft-patch --dry-run` regression guards, `kdna diff --audit-regression`, `kdna triage-apply`, `kdna init --with-suite`, and SemVer 2.0.0 prerelease draft support ship in `@aikdna/kdna-cli >= 0.49.0` (Core `0.39.0` + Read `0.15.0`); faster cold reads, tail-pinned volatile `request_id`/`snapshot_id`, `--include-examples`, and `kdna.test-suite/1.1` ship in `@aikdna/kdna-cli >= 0.48.1` (Core `0.38.1` + Read `0.14.1`); Step-1 `catalog` routing cues (`when`/`section`/brake flags) and blocking `CRAFT_CHECKED` lint gates (`kdna.quality-contract/1`) ship in `@aikdna/kdna-cli >= 0.48.0` (Core `0.38.0` + Read `0.14.0`); `Reality > File` `precedence_notice` JSON parity, `kdna read --all` 32 KiB emitted-payload byte ceiling (`--max-all-bytes` / `KDNA_READ_ALL_TOO_LARGE`), `kdna pull --allow-private-index` (enterprise VPC RFC-1918/ULA HTTPS hubs), Windows PowerShell CLM/WDAC classification on `--password-keychain`, `kdna extract-trace` ChatGPT/Claude/JSONL/Chat-Memo/heading raw-ore ingestion + `kdna.provenance.sources/1.0.0`, and hidden `kdna hub-manifest` (`kdna.hub.entry/1`) ship in `@aikdna/kdna-cli >= 0.47.12` (Core `0.37.18` + Read `0.13.12`); single-step `kdna read --all`, pre-validated `--mode` whitelist, Win32 CJK CredMan decoding, and `extract-trace` noise filtering ship in `@aikdna/kdna-cli >= 0.47.11`; slim default `--help` + `kdna help --all`, zero-friction explicit-path reads/writes with permanent `--allow-*` compatibility aliases, TTY-only human output defaults, and native `--password-keychain` / `--password-cmd` ship in `@aikdna/kdna-cli >= 0.47.10`; `kdna extract-trace`, `kdna lint --trace-check`, `kdna resolve --lock`, `kdna init --template graph`, `kdna git-setup`, and `kdna draft-patch --auto-lineage --in-place` require `@aikdna/kdna-cli >= 0.47.9`; `kdna pull`, `kdna resolve`, `kdna test --suite`, and `create --compression rfc0024-tier0|rfc0024-tier1` require `@aikdna/kdna-cli >= 0.47.8`.
+- **Version availability (`0.50.0`):** cache-stable byte-identical reads (`--cache-stable`), opt-in `0600`/`O_NOFOLLOW` JSONL read receipts (`--receipt-out`, `kdna.read.receipt/1.0.0`), multi-asset batch selection (`--batch-json <file|->`, `kdna.read.multi-selection/1`), lossless wire deduplication (`--wire-dedup`, `kdna.read.wire/2`), Chinese/Arabic `--section` matching + `KDNA_SECTION_EMPTY` guard, `--max-brake-hops`, and cloud-neutral `kdna propose` (metadata-only outer manifest extraction on unprotected and password-protected `.kdna` works) ship in `@aikdna/kdna-cli >= 0.50.0` (Core `0.39.3` + Read `0.16.0`); unified multi-asset `catalog`/`overview` reading (`kdna read <f1> <f2> ...`), cross-asset `multi_asset_safety_gate` routing guidance, `--asset-id` Step-2 routing, and non-blocking `KDNA_CRAFT_SCOPE_EXCLUDES_SAFETY_BRAKE` lint advisories ship in `@aikdna/kdna-cli >= 0.49.2` (Core `0.39.2` + Read `0.15.2`); CJK `when` cue weighting (`0.5`), `catalog_routing_summary` safety-brake/zero-selection invariants, and quoted-span craft lint false-positive fixes ship in `@aikdna/kdna-cli >= 0.49.1` (Core `0.39.1` + Read `0.15.1`); default RFC-0024 Tier-1 plaintext compression (`--uncompressed` / `--compression none` opt-out), SHA-256-verified local plaintext index cache, `64 MiB` aggregate decoded ceiling, `kdna lint --catalog-preview`, `kdna review --stage-a` / `--diff-against`, `kdna draft-patch --dry-run` regression guards, `kdna diff --audit-regression`, `kdna triage-apply`, `kdna init --with-suite`, and SemVer 2.0.0 prerelease draft support ship in `@aikdna/kdna-cli >= 0.49.0` (Core `0.39.0` + Read `0.15.0`); faster cold reads, tail-pinned volatile `request_id`/`snapshot_id`, `--include-examples`, and `kdna.test-suite/1.1` ship in `@aikdna/kdna-cli >= 0.48.1` (Core `0.38.1` + Read `0.14.1`); Step-1 `catalog` routing cues (`when`/`section`/brake flags) and blocking `CRAFT_CHECKED` lint gates (`kdna.quality-contract/1`) ship in `@aikdna/kdna-cli >= 0.48.0` (Core `0.38.0` + Read `0.14.0`); `Reality > File` `precedence_notice` JSON parity, `kdna read --all` 32 KiB emitted-payload byte ceiling (`--max-all-bytes` / `KDNA_READ_ALL_TOO_LARGE`), `kdna pull --allow-private-index` (enterprise VPC RFC-1918/ULA HTTPS hubs), Windows PowerShell CLM/WDAC classification on `--password-keychain`, `kdna extract-trace` ChatGPT/Claude/JSONL/Chat-Memo/heading raw-ore ingestion + `kdna.provenance.sources/1.0.0`, and hidden `kdna hub-manifest` (`kdna.hub.entry/1`) ship in `@aikdna/kdna-cli >= 0.47.12` (Core `0.37.18` + Read `0.13.12`); single-step `kdna read --all`, pre-validated `--mode` whitelist, Win32 CJK CredMan decoding, and `extract-trace` noise filtering ship in `@aikdna/kdna-cli >= 0.47.11`; slim default `--help` + `kdna help --all`, zero-friction explicit-path reads/writes with permanent `--allow-*` compatibility aliases, TTY-only human output defaults, and native `--password-keychain` / `--password-cmd` ship in `@aikdna/kdna-cli >= 0.47.10`; `kdna extract-trace`, `kdna lint --trace-check`, `kdna resolve --lock`, `kdna init --template graph`, `kdna git-setup`, and `kdna draft-patch --auto-lineage --in-place` require `@aikdna/kdna-cli >= 0.47.9`; `kdna pull`, `kdna resolve`, `kdna test --suite`, and `create --compression rfc0024-tier0|rfc0024-tier1` require `@aikdna/kdna-cli >= 0.47.8`.
 - **Multiple password slots:** For a container with multiple password slots, pass `--slot-index` (`0`–`15`, default `0`) alongside the matching passphrase source on `inspect`, `validate`, `read`, `review`, or `unprotect`. For `diff` with separate passphrases, `--left-slot-index` and `--right-slot-index` select the slot on each side.
 - **Authoring drafts (`init`, `validate-input`, `compile`, `export-draft`, `draft-patch`):** `init` generates a `kdna.draft/1` document across four cross-domain modes (`minimal`, `interview`, `works`, `research`) in English (`--lang en`, default) or Chinese (`--lang zh`) using canonical ASCII method-role keys (legacy Chinese role keys remain accepted in drafts and on admission). `kdna.draft/1` supports minimal drafts unchanged as well as optional `creator`, `worldview`, `value_order`, `sources` / `source_refs`, `sections` (`extension:reading-sections`), `relationships`, `exceptions` (`waive` or `replace_boundary`), `misuse`, `form: "rule"` (`formation_rule`), and open/undecided questions (`answer_kind: "other"` + `answer_other`). Omitting `method` on a draft judgment records that absence explicitly via `method.term: "other"`. Pass `--example` for an immediately compilable starter, or omit it for `TODO:` prompts checked before `compile` and `create --draft`. `validate-input` checks drafts, full authored JSON, and `source-open` `.edits` documents. See [`docs/draft-format-reference.md`](./docs/draft-format-reference.md) and [`docs/authoring-field-reference.md`](./docs/authoring-field-reference.md).
 - **Selective reading (`read` & `review`):** `catalog` lists judgment IDs without bodies; `exact_selection` returns the chosen judgments together with their mandatory supporting and qualifying context (`--judgment-id` may repeat or take a comma-separated list; `--all` reads every judgment in catalog order in one step for compact works (`<= 25` judgments and `<= 32 KiB` emitted output), failing closed with `KDNA_READ_ALL_LIMIT_EXCEEDED` above 25 judgments or `KDNA_READ_ALL_TOO_LARGE` above 32 KiB (unless `--max-all-bytes` is passed) to guide two-step `catalog -> exact_selection`; `--compact` trims wrapper envelopes while keeping every safety boundary, conditional exception, reason, example, and relation intact; `--budget` defaults to `1000000` bytes on `catalog` / `exact_selection` and `4000000` bytes on `whole_asset` / `--all`). `kdna review <asset.kdna> --allow-read [--format markdown|human|json] [--output <review.md>]` renders a complete one-page author review sheet for human sign-off. `--format human` renders `inspect`, `validate`, `read`, `review`, `protect`, `unprotect`, and `diff` in clean plain text. See [`docs/consumption-runtime.md`](./docs/consumption-runtime.md).
@@ -194,7 +197,7 @@ const exitCode = await run(['validate', '/absolute/path/asset.kdna'], process.st
 <details>
 <summary><strong>Offline Verification, Companion Bindings &amp; Contract Boundaries</strong></summary>
 
-`@aikdna/kdna-cli@0.49.2` binds to exact companion packages (`@aikdna/kdna-core@0.39.2` and `@aikdna/kdna-read@0.15.2`, container `0.6.0`, recorded in [`public-contract-binding.json`](./public-contract-binding.json)). See [`docs/native-delivery.md`](./docs/native-delivery.md), [`examples/team-update/README.md`](./examples/team-update/README.md), and [`aikdna/kdna` release coordinates](https://github.com/aikdna/kdna/blob/main/docs/release-coordinates.json) for offline host setup:
+`@aikdna/kdna-cli@0.50.0` binds to exact companion packages (`@aikdna/kdna-core@0.39.3` and `@aikdna/kdna-read@0.16.0`, container `0.6.0`, recorded in [`public-contract-binding.json`](./public-contract-binding.json)). See [`docs/native-delivery.md`](./docs/native-delivery.md), [`examples/team-update/README.md`](./examples/team-update/README.md), and [`aikdna/kdna` release coordinates](https://github.com/aikdna/kdna/blob/main/docs/release-coordinates.json) for offline host setup:
 
 ```sh
 npm ci --prefix release-surface/native-offline-host --offline --ignore-scripts --omit=optional --no-audit --no-fund

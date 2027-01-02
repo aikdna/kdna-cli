@@ -1,5 +1,11 @@
 # Stable CLI change notes
 
+## CLI 0.50.0
+
+- Binds exact companion packages `@aikdna/kdna-core@0.39.3` and `@aikdna/kdna-read@0.16.0` (`composeMultiAssetSelection`, `kdna.read.multi-selection/1`, lossless `kdna.read.wire/2`, `cacheStable` byte-identical prompt-cache reads with `catalog_digest`, `compactTrustBadge`, and `sha256JcsDigest` without mutating Container `0.6.0` bytes).
+- Ships `--cache-stable` (100% byte-identical reads across JSON and `--format human`), opt-in `--receipt-out <path>` (`kdna.read.receipt/1.0.0` JSONL with `0600` + `O_NOFOLLOW` symlink refusal), unified multi-asset catalog projection preserving `trust` and `attested.{A,C,E}`, and `src/sidecars.js` `attested.A` + JSONL receipt parity across `attribution-check` and `proposal-pack`.
+- Ships `--batch-json <file|->` multi-asset `exact_selection`, `--wire-dedup` lossless `kdna.read.wire/2` flattening, hardened `--section` (Chinese/Arabic numerals, ordinal fallback, `KDNA_SECTION_EMPTY`, multi-asset disambiguation), `--max-brake-hops` alias, and cloud-neutral `kdna propose` (metadata-only outer manifest extraction on unprotected and password-protected `.kdna` containers, atomic `0700`/`0600` save).
+
 ## CLI 0.49.2
 
 - Binds exact live companion packages `@aikdna/kdna-core@0.39.2` and `@aikdna/kdna-read@0.15.2` (`composeMultiAssetCatalog`, `MULTI_CATALOG_CONTRACT`, recursive deep volatile stripping, `compact: false` parity, and OS username/path sanitization without mutating Container `0.6.0` bytes).

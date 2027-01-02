@@ -225,6 +225,18 @@ const ERROR_CODES = Object.freeze({
     summary: 'The asset does not declare kdna.reading-sections/1 reading sections.',
     next: 'Select judgments with --judgment-id instead, or declare sections[] in the authoring draft.',
   },
+  KDNA_SECTION_EMPTY: {
+    category: 'read',
+    exit_code: 1,
+    summary: 'The matched reading section contains zero judgment IDs present in the admitted asset catalog.',
+    next: 'Inspect `kdna read <file> --mode catalog --format human` and choose a non-empty section or pass --judgment-id directly.',
+  },
+  KDNA_RECEIPT_SYMLINK_REFUSED: {
+    category: 'security',
+    exit_code: 1,
+    summary: 'Refused to append a read receipt through a symlink, symlinked ancestor directory, or non-regular file.',
+    next: 'Point `--receipt-out <path>` at a regular file inside a real (non-symlink) directory.',
+  },
   KDNA_READ_ALL_LIMIT_EXCEEDED: {
     category: 'read',
     exit_code: 1,
@@ -1420,8 +1432,16 @@ const CONFLICT_REASON_NEXT_STEPS = Object.freeze({
   metadata_conflicts_with_password: '`--metadata` reads only the unencrypted outer manifest and takes no password source.',
   compact_conflicts_with_human_format: 'Use `--compact` for lean JSON output, OR `--format human` for human-readable text; do not combine both.',
   cannot_combine_section_and_judgment_id: 'Select either by --section or by --judgment-id, not both.',
-  cannot_combine_section_and_assets: 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or use --session with --assets.',
+  cannot_combine_section_and_assets: 'Pass --asset-id <id> or --artifact-digest <sha256:...> to target one asset in --assets, or use --batch-json / --session with --assets.',
   cannot_combine_expand_target_and_assets: 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or use --session with --assets.',
+  conflicting_max_brake_hops: 'Pass either --max-brake-hops or --max-inline-brake-hops, or give them the same value.',
+  wire_dedup_conflicts_with_human_format: 'Use `--wire-dedup` for lean JSON output, OR `--format human` for human-readable text; do not combine both.',
+  cannot_combine_batch_json_and_session: 'Use either `--batch-json <file|->` for one-shot batch selection OR `--session` for interactive NDJSON, not both.',
+  cannot_combine_batch_json_and_selection: 'Put per-asset `judgment_ids` or `section` inside the `--batch-json` payload instead of passing CLI selection flags.',
+  batch_json_stdin_conflicts_with_password_prompt: 'Use a file path for `--batch-json <file>` or pass a non-interactive `--password-env` / `--password-file` / `--password-fd` source.',
+  cannot_combine_out_dir_and_output: 'Pass either `--out-dir <dir>` or `--output <file.proposal.json>`, not both.',
+  cannot_combine_op_and_ops_json: 'Pass either `--op <add|update|withdraw|remove>` or `--ops-json <file|->`, not both.',
+  cannot_combine_asset_and_positional: 'Pass either `--asset <file.kdna>` or a positional `<file.kdna>`, not both.',
   section_requires_exact_selection: 'Omit --mode or pass --mode exact_selection when using --section.',
   expand_target_conflicts_with_mode: 'Omit --mode (or pass --mode expand) when using --expand-target.',
   cannot_combine_expand_target_and_selection: 'Use either --expand-target or --judgment-id / --section, not both.',
@@ -2290,7 +2310,11 @@ function renderJudgmentEntry(headingPrefix, id, value, reasonsByJudgment, reason
   if (isReduced || markers) {
     const missingBoundaries = value.boundaries === undefined && markers?.boundaries && markers.boundaries !== 'none';
     const missingExceptions = value.exceptions === undefined && markers?.exceptions && markers.exceptions !== 'none';
-    const handleHint = nodeMeta?.handle_id ? ` or expand handle ${nodeMeta.handle_id}` : '';
+    const cacheStable = extra?.cacheStable === true;
+    const targetHint = nodeMeta?.expand_target || (cacheStable && id ? `judgment:${id}` : null);
+    const handleHint = (!cacheStable && nodeMeta?.handle_id)
+      ? ` or expand handle ${nodeMeta.handle_id}`
+      : (targetHint ? ` or --expand-target ${targetHint}` : '');
     if (missingBoundaries || missingExceptions) {
       const omittedList = [
         missingBoundaries ? `boundaries=${markers.boundaries}` : null,
@@ -2376,6 +2400,7 @@ function formatCatalogEntrySuffix(entry, routingSummary) {
   if (entry?.has_conflict === true) tags.push('[conflict]');
   if (entry?.has_qualify === true) tags.push('[qualify]');
   if (entry?.has_exception === true) tags.push('[exception]');
+  if (entry?.has_calibration === true) tags.push('[calibration]');
   if (entry?.has_boundary === true && routingSummary?.all_have_boundary !== true) tags.push('[boundary]');
   if (tags.length) parts.push(tags.join(' '));
   return parts.length ? '  ' + parts.join(' ') : '';
@@ -2388,7 +2413,7 @@ function renderCatalogEntries(catalog, sections, wrapOpts = {}, routingSummary =
     if (routingSummary.all_have_boundary === true) summaryParts.push('all judgments declare boundaries');
     if (isObject(routingSummary.counts)) {
       const c = routingSummary.counts;
-      const countBits = ['conflict', 'qualify', 'exception', 'boundary']
+      const countBits = ['conflict', 'qualify', 'exception', 'calibration', 'boundary']
         .filter(k => Number.isInteger(c[k]) && c[k] > 0 && !(k === 'boundary' && routingSummary.all_have_boundary === true))
         .map(k => `${k}=${c[k]}`);
       if (countBits.length) summaryParts.push(countBits.join(', '));
@@ -2420,8 +2445,9 @@ function renderCatalogEntries(catalog, sections, wrapOpts = {}, routingSummary =
   return out;
 }
 
-function renderDeferredSummaryBlock(deferredSummary, deferredCounts, wrapOpts = {}) {
+function renderDeferredSummaryBlock(deferredSummary, deferredCounts, wrapOpts = {}, renderOpts = {}) {
   const out = [];
+  const cacheStable = renderOpts?.cacheStable === true;
   if (isObject(deferredSummary)) {
     const rawItems = Array.isArray(deferredSummary.items)
       ? deferredSummary.items
@@ -2439,6 +2465,12 @@ function renderDeferredSummaryBlock(deferredSummary, deferredCounts, wrapOpts = 
       const label = item?.display_name && item.display_name !== item.id
         ? `${item.id} (${item.display_name})`
         : (item?.id ?? '?');
+      if (cacheStable || (!item?.handle_id && item?.expand_target)) {
+        const target = typeof item?.expand_target === 'string' && item.expand_target
+          ? item.expand_target
+          : (item?.kind && item?.id ? `${item.kind}:${item.id}` : null);
+        return target ? `${label} [target: ${target}]` : label;
+      }
       return item?.handle_id ? `${label} [${item.handle_id}]` : label;
     };
     if (exampleCount > 0) {
@@ -2490,6 +2522,7 @@ function renderDeferredSummaryBlock(deferredSummary, deferredCounts, wrapOpts = 
 
 function renderMultiCatalog(result, options = {}) {
   const wrapOpts = options?.noWrap ? { noWrap: true } : {};
+  const cacheStable = options?.cacheStable === true;
   const assets = Array.isArray(result.assets) ? result.assets : [];
   const out = [`Read: ${result.status ?? 'ready'} (multi-asset catalog, ${assets.length} asset${assets.length === 1 ? '' : 's'})`];
   out.push(wrap(REALITY_PRECEDENCE_HEADER, '', WIDTH, wrapOpts));
@@ -2516,7 +2549,10 @@ function renderMultiCatalog(result, options = {}) {
     if (Array.isArray(item.catalog)) {
       out.push(...renderCatalogEntries(item.catalog, item.sections ?? [], wrapOpts, item.catalog_routing_summary ?? null).map(l => '  ' + l));
     }
-    out.push(...renderDeferredSummaryBlock(item.deferred_summary, item.deferred_counts, wrapOpts));
+    out.push(...renderDeferredSummaryBlock(item.deferred_summary, item.deferred_counts, wrapOpts, { cacheStable }));
+  }
+  if (typeof result.catalog_digest === 'string' && result.catalog_digest) {
+    out.push('', 'Catalog digest: ' + result.catalog_digest);
   }
   return out.join('\n') + '\n';
 }
@@ -2616,7 +2652,7 @@ function renderOverview(result, options = {}) {
   }
   if (result.truncation_diagnostic) out.push('', ...renderTruncationDiagnosticLine(result.truncation_diagnostic, wrapOpts));
   if (result.attested) out.push('Attested: ' + Object.entries(result.attested).map(([k, v]) => `${k} ${shortDigest(v)}`).join('  '));
-  if (result.request_id) out.push('Request: ' + result.request_id);
+  if (!options?.cacheStable && result.request_id) out.push('Request: ' + result.request_id);
   return out.join('\n') + '\n';
 }
 
@@ -2641,11 +2677,61 @@ function renderMultiOverview(result, options = {}) {
   return out.join('\n') + '\n';
 }
 
+function renderMultiSelection(result, options = {}) {
+  const wrapOpts = options?.noWrap ? { noWrap: true } : {};
+  const cacheStable = options?.cacheStable === true;
+  const assets = Array.isArray(result.assets) ? result.assets : [];
+  const out = [`Read: ${result.status ?? 'ready'} (multi-asset selection, ${assets.length} asset${assets.length === 1 ? '' : 's'})`];
+  out.push(wrap(REALITY_PRECEDENCE_HEADER, '', WIDTH, wrapOpts));
+  if (typeof result.catalog_digest === 'string' && result.catalog_digest) {
+    out.push('Catalog digest: ' + result.catalog_digest);
+  }
+  for (let i = 0; i < assets.length; i++) {
+    const item = assets[i];
+    out.push('');
+    const itemStatus = item?.status ?? 'ready';
+    if (itemStatus !== 'ready' && itemStatus !== 'catalog_only') {
+      out.push(`[${i + 1}] ${item?.file ?? item?.asset_id ?? '?'}: ${itemStatus}${item?.code ? ' ' + item.code : ''}`);
+      if (typeof item?.message === 'string' && item.message) {
+        out.push(wrap(item.message, '  ', WIDTH, wrapOpts));
+      }
+      continue;
+    }
+    const headerId = item.asset?.asset_id ?? item.asset_id ?? item.file ?? '?';
+    const headerVer = item.asset?.asset_version ?? item.asset_version ?? '';
+    const headerLabel = headerVer ? `${headerId}@${headerVer}` : headerId;
+    out.push(`[${i + 1}] ${headerLabel}${item.file ? ` (${item.file})` : ''}`);
+    const digest = item.artifact_digest ?? item.attested?.A;
+    if (typeof digest === 'string' && digest) out.push(`  Artifact digest: ${digest}`);
+    if (typeof item.trust_badge === 'string' && item.trust_badge) out.push(`  Trust: ${item.trust_badge}`);
+    const subCompact = item.compact
+      ? item
+      : {
+          compact: 'kdna.read.compact/1.2.0',
+          status: itemStatus,
+          asset: item.asset ?? { asset_id: item.asset_id, asset_version: item.asset_version },
+          ...item,
+        };
+    out.push(
+      renderRead(subCompact, { ...options, includeRealityHeader: false, cacheStable: true })
+        .trimEnd()
+        .split('\n')
+        .map(l => '  ' + l)
+        .join('\n'),
+    );
+  }
+  if (result.truncation_diagnostic) out.push('', ...renderTruncationDiagnosticLine(result.truncation_diagnostic, wrapOpts));
+  if (!cacheStable && result.request_id) out.push('Request: ' + result.request_id);
+  return out.join('\n') + '\n';
+}
+
 function renderRead(result, options = {}) {
   if (!isObject(result)) return fallback('read: unexpected result', result);
   if (result.multi_asset === 'kdna.read.multi-catalog/1') return renderMultiCatalog(result, options);
   if (result.multi_asset === 'kdna.read.multi-overview/1') return renderMultiOverview(result, options);
+  if (result.multi_asset === 'kdna.read.multi-selection/1') return renderMultiSelection(result, options);
   const wrapOpts = options?.noWrap ? { noWrap: true } : {};
+  const cacheStable = options?.cacheStable === true;
   const ctx = isObject(options?.context) ? options.context : {};
   const n = normalizeRead(result);
   if (n.shape === 'overview') return renderOverview(n.overviewData, options);
@@ -2680,7 +2766,7 @@ function renderRead(result, options = {}) {
   if (asset) out.push('Asset: ' + asset);
   const code = codeOf(result);
   const failed = !['ready', 'catalog_only', 'accepted', 'complete'].includes(n.status);
-  if (!failed && !code) {
+  if (options?.includeRealityHeader !== false && !failed && !code) {
     out.push(wrap(REALITY_PRECEDENCE_HEADER, '', WIDTH, wrapOpts));
   }
   const readNextStep = failed
@@ -2778,20 +2864,22 @@ function renderRead(result, options = {}) {
         }
         if (isObject(j?.body)) {
           out.push(...renderJudgmentEntry('Judgment', j.id, j.body, reasonsByJudgment, reasonsById, examplesByJudgment, compactLangs, conditionsById, {
-            nodeMeta: { state: j.state, handle_id: j.handle_id },
+            nodeMeta: { state: j.state, handle_id: cacheStable ? undefined : j.handle_id, expand_target: j.expand_target },
             qualifiersByTarget,
             focusById,
             wrapOpts,
+            cacheStable,
           }));
         }
       }
       for (const j of related) {
         if (isObject(j?.body)) {
           out.push(...renderJudgmentEntry('Related judgment (closure)', j.id, j.body, reasonsByJudgment, reasonsById, examplesByJudgment, compactLangs, conditionsById, {
-            nodeMeta: { state: j.state, handle_id: j.handle_id },
+            nodeMeta: { state: j.state, handle_id: cacheStable ? undefined : j.handle_id, expand_target: j.expand_target },
             qualifiersByTarget,
             focusById,
             wrapOpts,
+            cacheStable,
           }));
         }
       }
@@ -2804,7 +2892,11 @@ function renderRead(result, options = {}) {
         out.push('', header);
         for (const fj of folded) {
           const hopPart = Number.isInteger(fj.hop) ? (assetUseEnglish ? `hop ${fj.hop}` : `${fj.hop} 跳`) : '';
-          const handlePart = fj.handle_id ? ` [handle: ${fj.handle_id}]` : '';
+          const handlePart = (!cacheStable && fj.handle_id)
+            ? ` [handle: ${fj.handle_id}]`
+            : (fj.expand_target
+              ? ` [target: ${fj.expand_target}]`
+              : (cacheStable && fj.id ? ` [target: judgment:${fj.id}]` : ''));
           const focusPart = fj.focus ? ` — ${fj.focus}` : '';
           out.push(wrap(`- [${fj.id}]${hopPart ? ` (${hopPart})` : ''}${focusPart}${handlePart}`, '  ', WIDTH, wrapOpts));
         }
@@ -2885,18 +2977,20 @@ function renderRead(result, options = {}) {
           lastSecId = sec.id;
         }
         out.push(...renderJudgmentEntry('Judgment', id, node.value, reasonsByJudgment, reasonsById, examplesByJudgment, declLangs, conditionsById, {
-          nodeMeta: { state: node.state, body_delivery: node.body_delivery, handle_id: node.handle_id },
+          nodeMeta: { state: node.state, body_delivery: node.body_delivery, handle_id: cacheStable ? undefined : node.handle_id, expand_target: node.expand_target },
           qualifiersByTarget,
           focusById,
           wrapOpts,
+          cacheStable,
         }));
       }
       for (const { id, node } of closure.relatedJudgments) {
         out.push(...renderJudgmentEntry('Related judgment (closure)', id, node.value, reasonsByJudgment, reasonsById, examplesByJudgment, declLangs, conditionsById, {
-          nodeMeta: { state: node.state, body_delivery: node.body_delivery, handle_id: node.handle_id },
+          nodeMeta: { state: node.state, body_delivery: node.body_delivery, handle_id: cacheStable ? undefined : node.handle_id, expand_target: node.expand_target },
           qualifiersByTarget,
           focusById,
           wrapOpts,
+          cacheStable,
         }));
       }
       out.push(...renderRelationshipsBlock(closure.relationships, wrapOpts));
@@ -2905,13 +2999,13 @@ function renderRead(result, options = {}) {
   }
 
   const deferred = [...(n.omissions ?? []), ...(Array.isArray(n.omitted?.content) ? n.omitted.content.map(field => ({ state: 'omitted_in_view', field })) : [])];
-  if (n.handles?.length) out.push('', `Expansion handles (${n.handles.length}): ` + n.handles.join(', '), '  Use --session with expand mode to fetch deferred content.');
+  if (!cacheStable && n.handles?.length) out.push('', `Expansion handles (${n.handles.length}): ` + n.handles.join(', '), '  Use --session with expand mode to fetch deferred content.');
   const deferredSummary = compactData?.deferred_summary
     ?? content?.deferred_summary
     ?? ctx.deferredSummary
     ?? summarizeDeferredFromIndex(content?.asset_index ?? ctx.assetIndex, content?.expansion_handles ?? ctx.expansionHandles, deliveredExampleIds);
   const deferredCounts = compactData?.deferred_counts ?? overview?.deferred_counts ?? content?.deferred_counts ?? ctx.deferredCounts ?? null;
-  out.push(...renderDeferredSummaryBlock(deferredSummary, deferredCounts, wrapOpts));
+  out.push(...renderDeferredSummaryBlock(deferredSummary, deferredCounts, wrapOpts, { cacheStable }));
   const real = deferred.filter(entry => entry?.state === 'explicitly_omitted' && entry.reason);
   for (const entry of real) out.push(`Deferred: ${entry.field ?? '?'} on ${entry.target ?? '?'} (${entry.reason}${entry.expandable ? ', expandable' : ''})`);
   if (n.omitted?.content?.length) out.push('Omitted from this view: ' + n.omitted.content.join(', ') + ' (use --view raw for everything).');
@@ -2920,7 +3014,7 @@ function renderRead(result, options = {}) {
   if (result.truncation_diagnostic && n.shape !== 'compact') {
     out.push(...renderTruncationDiagnosticLine(result.truncation_diagnostic, wrapOpts));
   }
-  if (n.request_id) out.push('Request: ' + n.request_id);
+  if (!cacheStable && n.request_id) out.push('Request: ' + n.request_id);
   if (failed) {
     out.push(wrap('Next: ' + readNextStep, '', WIDTH, wrapOpts));
   }
@@ -4253,6 +4347,19 @@ function renderProposalPack(result, options = {}) {
   return `Packed ${result.proposal_count ?? files.length} kdna.proposal/1.0.0 envelope(s) (mode 0600, agent_suggested) -> ${files.join(', ')}`;
 }
 
+function renderPropose(result, options = {}) {
+  if (!isObject(result) || result.status !== 'saved') {
+    return renderRejection('propose', result, options).trimEnd();
+  }
+  const ba = result.base_asset ?? {};
+  const out = result.output ?? {};
+  return [
+    `Saved proposal ${result.proposal_id ?? '?'} (${result.schema ?? 'kdna.proposal/1.0.0'}, mode ${out.mode ?? '0600'}, auto_apply_allowed=false) -> ${out.file ?? '?'}`,
+    `  Base asset: ${ba.asset_id ?? '?'}@${ba.asset_version ?? '?'} (${ba.artifact_digest ?? '?'})${result.protected_asset ? ' [protected, metadata-only]' : ''}`,
+    `  Operations: ${result.operation_count ?? 0} | Next: review with \`kdna proposal-check\` and preview with \`kdna draft-patch <draft.json> --patch ${out.file ?? '<proposal.json>'} --dry-run\`.`,
+  ].join('\n');
+}
+
 function renderPull(result, options = {}) {
   if (!isObject(result) || result.status !== 'pulled') {
     return renderRejection('pull', result, options).trimEnd();
@@ -4516,6 +4623,7 @@ function renderActivateHuman(result, options) { return safe(r => renderActivate(
 function renderAttributionCheckHuman(result, options) { return safe(r => renderAttributionCheck(r, options), result, 'attribution-check'); }
 function renderProposalCheckHuman(result, options) { return safe(r => renderProposalCheck(r, options), result, 'proposal-check'); }
 function renderProposalPackHuman(result, options) { return safe(r => renderProposalPack(r, options), result, 'proposal-pack'); }
+function renderProposeHuman(result, options) { return safe(r => renderPropose(r, options), result, 'propose'); }
 function renderPullHuman(result, options) { return safe(r => renderPull(r, options), result, 'pull'); }
 function renderHubManifestHuman(result, options) { return safe(r => renderHubManifest(r, options), result, 'hub-manifest'); }
 function renderTestHuman(result, options) { return safe(r => renderTest(r, options), result, 'test'); }
@@ -4548,6 +4656,7 @@ module.exports = {
   renderAttributionCheckHuman,
   renderProposalCheckHuman,
   renderProposalPackHuman,
+  renderProposeHuman,
   renderPullHuman,
   renderHubManifestHuman,
   renderTestHuman,
