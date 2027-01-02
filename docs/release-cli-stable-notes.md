@@ -1,5 +1,11 @@
 # Stable CLI change notes
 
+## CLI 0.51.0
+
+- Retains exact companion packages `@aikdna/kdna-core@0.39.3` and `@aikdna/kdna-read@0.16.0` (Container `0.6.0`).
+- Ships explicit human-reviewed `kdna proposal-apply <draft.json> --proposal <file.proposal.json>`: read-only `--dry-run` default (zero disk writes), explicit `--apply` (`--output <path>` or `--in-place` with symlink-refused parent/target checks), asset ID and `--expected-digest` / `--base-asset` verification, Unicode Bidi and Unicode Tag (`U+E0000..U+E007F`) stripping with explicit warning, and `--allow-high-risk` guards for `remove`, `withdraw`, multi-operation, and brake/lifecycle edits alongside `draft-patch` regression guards.
+- Hardens `validateProposalEnvelope` and proposal sidecar sanitization with fail-closed nesting-depth bounds (`<= 20`), control-character- and case-normalized rejection of `confirmation_record`, prototype-pollution keys, and duplicate normalized keys using null-prototype objects.
+
 ## CLI 0.50.0
 
 - Binds exact companion packages `@aikdna/kdna-core@0.39.3` and `@aikdna/kdna-read@0.16.0` (`composeMultiAssetSelection`, `kdna.read.multi-selection/1`, lossless `kdna.read.wire/2`, `cacheStable` byte-identical prompt-cache reads with `catalog_digest`, `compactTrustBadge`, and `sha256JcsDigest` without mutating Container `0.6.0` bytes).

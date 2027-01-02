@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.51.0 (2027-01-02)
+
+- Retains exact companion packages `@aikdna/kdna-core@0.39.3` and `@aikdna/kdna-read@0.16.0` (Container `0.6.0`).
+- Adds human-reviewed `kdna proposal-apply <draft.json> --proposal <file.proposal.json>` for safe proposal inspection and adoption: defaults to read-only `--dry-run` preview with zero disk writes; requires explicit `--apply` (`--output <next.draft.json>` or `--in-place`, refusing symlinked parent directories and targets on both routes); verifies `base_asset.asset_id` plus optional `--expected-digest` / `--base-asset` container digests; strips invisible Unicode Bidi and Unicode Tag (`U+E0000..U+E007F`) characters in rendered diff previews with an explicit warning; and blocks high-risk proposals (`remove`, `withdraw`, multi-operation batches, or edits touching brake/lifecycle fields) unless `--allow-high-risk` is explicitly supplied alongside `draft-patch` regression guards (`--allow-shrink`, `--allow-drop-brake`, `--auto-lineage`).
+- Hardens `validateProposalEnvelope` and proposal sidecar sanitization with fail-closed nesting-depth bounds (`<= 20`), control-character- and case-normalized rejection of `confirmation_record`, prototype-pollution keys (`__proto__`, `constructor`, `prototype`), and duplicate normalized keys, using null-prototype objects during sanitization.
+
 ## 0.50.0
 
 - Binds exact companion packages `@aikdna/kdna-core@0.39.3` and `@aikdna/kdna-read@0.16.0` (`composeMultiAssetSelection` / `kdna.read.multi-selection/1`, lossless `kdna.read.wire/2` wire flattening, `cacheStable` 100% byte-identical prompt-cache reads with `catalog_digest`, `compactTrustBadge`, and `sha256JcsDigest` without mutating Container `0.6.0` bytes).
