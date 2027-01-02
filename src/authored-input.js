@@ -498,6 +498,137 @@ async function saveInPlaceAtomic(file, bytes, assertActive = () => {}, options =
   return { cleanup: 'complete', in_place: true };
 }
 
+async function appendReceiptLine(filePath, lineUtf8, assertActive = () => {}, deps = {}) {
+  assertActive();
+  const fsPromises = deps.fsPromises ?? fs;
+  const platform = deps.platform ?? process.platform;
+  if (!isValidPathString(filePath) || filePath.endsWith('/') || filePath.endsWith('\\')) {
+    throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED', reason: 'invalid_receipt_path' });
+  }
+  const normalized = normalizePathForPlatform(filePath, platform);
+  const p = pathModuleFor(platform);
+  const parentDir = p.dirname(normalized);
+  const preDirCheck = await checkDirectoryChainNoSymlinks(parentDir, { platform, fsPromises });
+  if (!preDirCheck.ok) {
+    if (preDirCheck.reason === 'symlink_ancestor') {
+      throw Object.assign(new Error('KDNA_RECEIPT_SYMLINK_REFUSED'), {
+        code: 'KDNA_RECEIPT_SYMLINK_REFUSED',
+        reason: 'symlink_ancestor',
+        detail: preDirCheck,
+      });
+    }
+    throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED', detail: preDirCheck });
+  }
+  try {
+    await fsPromises.mkdir(parentDir, { recursive: true, mode: 0o700 });
+  } catch (err) {
+    throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED', cause: err });
+  }
+  const postDirCheck = await checkDirectoryChainNoSymlinks(parentDir, { platform, fsPromises });
+  if (!postDirCheck.ok) {
+    if (postDirCheck.reason === 'symlink_ancestor') {
+      throw Object.assign(new Error('KDNA_RECEIPT_SYMLINK_REFUSED'), {
+        code: 'KDNA_RECEIPT_SYMLINK_REFUSED',
+        reason: 'symlink_ancestor',
+        detail: postDirCheck,
+      });
+    }
+    throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED', detail: postDirCheck });
+  }
+  let preStat = null;
+  try {
+    preStat = await fsPromises.lstat(normalized);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED', cause: err });
+    }
+  }
+  if (preStat) {
+    if (preStat.isSymbolicLink() || !preStat.isFile()) {
+      throw Object.assign(new Error('KDNA_RECEIPT_SYMLINK_REFUSED'), {
+        code: 'KDNA_RECEIPT_SYMLINK_REFUSED',
+        reason: preStat.isSymbolicLink() ? 'target_is_symlink' : 'target_not_regular_file',
+      });
+    }
+  }
+  const openFlags = deps.openFlags ?? (
+    constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | (constants.O_NOFOLLOW || 0)
+  );
+  let handle = null;
+  try {
+    assertActive();
+    try {
+      handle = await fsPromises.open(normalized, openFlags, 0o600);
+    } catch (openErr) {
+      if (openErr?.code === 'ELOOP' || openErr?.code === 'EMLINK') {
+        throw Object.assign(new Error('KDNA_RECEIPT_SYMLINK_REFUSED'), {
+          code: 'KDNA_RECEIPT_SYMLINK_REFUSED',
+          reason: 'open_nofollow_refused',
+          cause: openErr,
+        });
+      }
+      throw openErr;
+    }
+    assertActive();
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      throw Object.assign(new Error('KDNA_RECEIPT_SYMLINK_REFUSED'), {
+        code: 'KDNA_RECEIPT_SYMLINK_REFUSED',
+        reason: 'opened_not_regular_file',
+      });
+    }
+    if (preStat && preStat.ino !== 0 && stat.ino !== 0 && (preStat.ino !== stat.ino || preStat.dev !== stat.dev)) {
+      throw Object.assign(new Error('KDNA_RECEIPT_SYMLINK_REFUSED'), {
+        code: 'KDNA_RECEIPT_SYMLINK_REFUSED',
+        reason: 'target_identity_changed',
+      });
+    }
+    if (platform !== 'win32') {
+      if (typeof handle.chmod !== 'function') {
+        throw Object.assign(new Error('KDNA_RECEIPT_PERMISSIONS_FAILED'), {
+          code: 'KDNA_SAVE_FAILED',
+          reason: 'receipt_chmod_unavailable',
+        });
+      }
+      try {
+        await handle.chmod(0o600);
+      } catch (chmodErr) {
+        const afterErrStat = await handle.stat().catch(() => stat);
+        if ((afterErrStat.mode & 0o077) !== 0) {
+          throw Object.assign(new Error('KDNA_RECEIPT_PERMISSIONS_FAILED'), {
+            code: 'KDNA_SAVE_FAILED',
+            reason: 'receipt_permissions_too_permissive',
+            cause: chmodErr,
+          });
+        }
+      }
+      const postChmodStat = await handle.stat();
+      if ((postChmodStat.mode & 0o077) !== 0) {
+        throw Object.assign(new Error('KDNA_RECEIPT_PERMISSIONS_FAILED'), {
+          code: 'KDNA_SAVE_FAILED',
+          reason: 'receipt_permissions_too_permissive',
+        });
+      }
+    }
+    const cleanLine = String(lineUtf8 ?? '').replace(/\r?\n$/, '');
+    const payload = Buffer.from(cleanLine + '\n', 'utf8');
+    let offset = 0;
+    while (offset < payload.length) {
+      assertActive();
+      const { bytesWritten } = await handle.write(payload, offset, payload.length - offset);
+      if (!bytesWritten) throw new Error('short_write');
+      offset += bytesWritten;
+    }
+    await handle.sync();
+  } catch (error) {
+    if (error?.code === 'KDNA_RECEIPT_SYMLINK_REFUSED') throw error;
+    throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED', cause: error });
+  } finally {
+    if (handle) await handle.close().catch(() => undefined);
+  }
+  return { file: normalized, mode: '0600' };
+}
+
 module.exports = {
   parseJsonBytes,
   readAuthoredInput,
@@ -505,6 +636,7 @@ module.exports = {
   readBoundedFile,
   saveNewAsset,
   saveInPlaceAtomic,
+  appendReceiptLine,
   isValidPathString,
   normalizePathForPlatform,
   canonicalPathKey,

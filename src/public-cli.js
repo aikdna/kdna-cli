@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { randomUUID, createHash } = require('node:crypto');
-const { parseJsonBytes, readAuthoredInput, readAssetBytes, readBoundedFile, saveNewAsset, saveInPlaceAtomic, checkDirectoryChainNoSymlinks, isValidPathString } = require('./authored-input.js');
+const { parseJsonBytes, readAuthoredInput, readAssetBytes, readBoundedFile, saveNewAsset, saveInPlaceAtomic, appendReceiptLine, checkDirectoryChainNoSymlinks, isValidPathString } = require('./authored-input.js');
 const {
   FORMAT: DRAFT_FORMAT, DRAFT_PATCH_FORMAT_11, INIT_MODES, INIT_TEMPLATES, INIT_LANGS, DUPLICATE_ROLE_FIX_HINT,
   inspectMethodComponents, checkVersionPairAlignment, scaffoldDraft, buildStarterTestSuite, compileDraft,
@@ -16,6 +16,8 @@ const {
   measureCatalogBudgetMetrics, QUALITY_CONTRACT,
 } = require('./lint-core.js');
 const {
+  PROPOSAL_SCHEMA, READ_RECEIPT_SCHEMA, bumpPatchSemver,
+  validateReadReceipt, extractReadReceiptFacts,
   validateAttributionTrace, validateProposalEnvelope, compileProposalsFromAttribution,
 } = require('./sidecars.js');
 const { activateAsset, parseStrictSemver } = require('./activate.js');
@@ -24,7 +26,7 @@ const {
   renderRejectionHuman, renderProtectHuman, renderUnprotectHuman, renderCreateHuman,
   renderCompileHuman, renderDoctorHuman, renderExplainHuman, renderLintHuman,
   renderExportDraftHuman, renderDraftPatchHuman, renderActivateHuman,
-  renderAttributionCheckHuman, renderProposalCheckHuman, renderProposalPackHuman,
+  renderAttributionCheckHuman, renderProposalCheckHuman, renderProposalPackHuman, renderProposeHuman,
   renderPullHuman, renderHubManifestHuman, renderTestHuman, renderResolveHuman, renderGitSetupHuman,
   compactReadResult, buildReviewDocument,
   renderReviewHuman, renderReviewStageAMarkdown, renderReviewStageAHuman,
@@ -150,7 +152,7 @@ function authoringGuidance(input,rejected){
 }
 const commands = new Set([
   'init', 'compile', 'validate-input', 'lint', 'create', 'export-draft', 'draft-patch', 'triage-apply',
-  'activate', 'attribution-check', 'proposal-check', 'proposal-pack',
+  'activate', 'attribution-check', 'proposal-check', 'proposal-pack', 'propose',
   'pull', 'hub-manifest', 'test', 'resolve', 'git-setup', 'extract-trace',
   'protect', 'unprotect', 'diff', 'review', 'source-open', 'source-pack', 'convert',
   'inspect', 'validate', 'read', 'doctor', 'explain', 'plan', 'load',
@@ -211,6 +213,126 @@ function moveVolatileIdsToTail(obj) {
   if (Object.hasOwn(obj, 'request_id')) out.request_id = obj.request_id;
   if (Object.hasOwn(obj, 'snapshot_id')) out.snapshot_id = obj.snapshot_id;
   return out;
+}
+
+const ZH_SECTION_DIGITS = Object.freeze({
+  '一': 1, '二': 2, '三': 3, '四': 4, '五': 5,
+  '六': 6, '七': 7, '八': 8, '九': 9,
+});
+const SECTION_SUFFIX_TOKENS = Object.freeze(['部分', '章', '节', '篇', '回', '条', '、', '.', '．', ':']);
+
+function parseChineseOrdinal1To100(text) {
+  if (!text) return null;
+  if (text === '一百') return 100;
+  if (text.length === 1) {
+    if (text === '十') return 10;
+    return Object.hasOwn(ZH_SECTION_DIGITS, text) ? ZH_SECTION_DIGITS[text] : null;
+  }
+  const tenIdx = text.indexOf('十');
+  if (tenIdx === -1 || text.indexOf('十', tenIdx + 1) !== -1) return null;
+  const tensPart = text.slice(0, tenIdx);
+  const onesPart = text.slice(tenIdx + 1);
+  let tens = 1;
+  if (tensPart.length > 0) {
+    if (tensPart.length !== 1 || !Object.hasOwn(ZH_SECTION_DIGITS, tensPart)) return null;
+    tens = ZH_SECTION_DIGITS[tensPart];
+  }
+  let ones = 0;
+  if (onesPart.length > 0) {
+    if (onesPart.length !== 1 || !Object.hasOwn(ZH_SECTION_DIGITS, onesPart)) return null;
+    ones = ZH_SECTION_DIGITS[onesPart];
+  }
+  const value = tens * 10 + ones;
+  return value >= 1 && value <= 99 ? value : null;
+}
+
+function parseSectionOrdinal(raw) {
+  if (typeof raw !== 'string') return null;
+  let text = raw.trim();
+  if (!text) return null;
+  if (text.startsWith('第') && text.length > 1) text = text.slice(1).trim();
+  let changed = true;
+  while (changed && text.length > 0) {
+    changed = false;
+    for (const suffix of SECTION_SUFFIX_TOKENS) {
+      if (text.endsWith(suffix) && text.length > suffix.length) {
+        text = text.slice(0, text.length - suffix.length).trim();
+        changed = true;
+        break;
+      }
+    }
+  }
+  if (!text) return null;
+  if (/^[0-9]+$/.test(text)) {
+    const n = Number(text);
+    return Number.isSafeInteger(n) && n >= 1 ? n : null;
+  }
+  return parseChineseOrdinal1To100(text);
+}
+
+function resolveSectionTarget(sections, rawTarget) {
+  if (!Array.isArray(sections) || sections.length === 0) return null;
+  const target = String(rawTarget ?? '').trim();
+  if (!target) return null;
+  const exactId = sections.find(s => s?.id === target);
+  if (exactId) return exactId;
+  const exactNum = sections.filter(s => s?.number === target);
+  if (exactNum.length === 1) return exactNum[0];
+  if (exactNum.length > 1) return null;
+  const exactTitle = sections.filter(s => s?.title === target);
+  if (exactTitle.length === 1) return exactTitle[0];
+  if (exactTitle.length > 1) return null;
+  const targetOrdinal = parseSectionOrdinal(target);
+  if (targetOrdinal !== null) {
+    const byNumOrdinal = sections.filter(s => parseSectionOrdinal(s?.number) === targetOrdinal);
+    if (byNumOrdinal.length === 1) return byNumOrdinal[0];
+    if (byNumOrdinal.length > 1) return null;
+    const hasExplicitNumericSections = sections.some(s => parseSectionOrdinal(s?.number) !== null);
+    if (!hasExplicitNumericSections && targetOrdinal >= 1 && targetOrdinal <= sections.length) {
+      return sections[targetOrdinal - 1];
+    }
+  }
+  return null;
+}
+
+function stripCacheStableBody(value) {
+  if (Array.isArray(value)) return value.map(stripCacheStableBody);
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  let hadHandleId = false;
+  for (const [k, v] of Object.entries(value)) {
+    if (k === 'request_id' || k === 'snapshot_id' || k === 'snapshot_ids') continue;
+    if (k === 'handle_id') {
+      hadHandleId = true;
+      continue;
+    }
+    out[k] = stripCacheStableBody(v);
+  }
+  if (hadHandleId && typeof out.expand_target !== 'string') {
+    const targetKind = typeof out.kind === 'string' && out.kind
+      ? out.kind
+      : (typeof out.target?.kind === 'string' && out.target.kind ? out.target.kind : null);
+    const targetId = typeof out.id === 'string' && out.id
+      ? out.id
+      : (typeof out.target?.id === 'string' && out.target.id ? out.target.id : null);
+    if (targetKind && targetId) out.expand_target = `${targetKind}:${targetId}`;
+  }
+  return out;
+}
+
+async function readBoundedStdin(input, limitBytes = 2 * 1024 * 1024, code = 'KDNA_AUTHORED_INPUT_INVALID', assertActive = () => {}) {
+  const parts = [];
+  let total = 0;
+  for await (const chunk of input) {
+    assertActive();
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > limitBytes) {
+      throw Object.assign(new Error(code), { code, reason: 'stdin_over_limit', limit_bytes: limitBytes });
+    }
+    parts.push(buf);
+  }
+  return Buffer.concat(parts, total);
 }
 
 function isDoubleSerializedJsonString(value) {
@@ -565,7 +687,7 @@ function attachTruncationMetadata(obj, { mode, rawResult = null, viewObj = null,
   let full_read_hint = (upstreamHint && (!upstreamHint.includes('--include-examples') || omitted_fields.includes('examples') || effectiveMode === 'catalog'))
     ? upstreamHint
     : buildFullReadHint({ mode: effectiveMode, omittedFields: omitted_fields, obj });
-  if (upstreamHint && omitted_fields.includes('examples') && effectiveMode === 'exact_selection' && !full_read_hint.includes('--include-examples')) {
+  if (obj.wire !== 'kdna.read.wire/2' && upstreamHint && omitted_fields.includes('examples') && effectiveMode === 'exact_selection' && !full_read_hint.includes('--include-examples')) {
     full_read_hint = `${full_read_hint} Pass --include-examples with --mode exact_selection to inline linked examples.`;
   }
   return moveVolatileIdsToTail({
@@ -590,6 +712,13 @@ function convergeDiagnosticBytes(obj, { budgetBytes = undefined, untruncatedByte
     const next = utf8JsonBytes(obj);
     if (next === bytes) break;
     bytes = next;
+  }
+  if (typeof obj.catalog_digest === 'string') {
+    const cv = loadCompactView();
+    if (cv && typeof cv.sha256JcsDigest === 'function') {
+      const { catalog_digest: _prevDigest, ...withoutDigest } = obj;
+      obj.catalog_digest = cv.sha256JcsDigest(withoutDigest);
+    }
   }
   return bytes;
 }
@@ -800,7 +929,7 @@ const independentStates = () => ({ writer: 'not_evaluated', confirmation: 'not_e
 const COMMAND_HELP = {
   help: [
     'kdna help [<command> | --all]',
-    '  Shows the 8-command everyday summary by default, full help for all 31 commands with --all,',
+    '  Shows the 8-command everyday summary by default, full help for all 32 commands with --all,',
     '  or detailed usage for a specific command.',
   ],
   init: [
@@ -917,6 +1046,17 @@ const COMMAND_HELP = {
     '  Deterministically compiles overridden_by_live_fact and gap events from a validated kdna.attribution/1.0.0',
     '  trace into unapplied RFC-0023 Track A kdna.proposal/1.0.0 envelopes (mode 0600).',
   ],
+  propose: [
+    'kdna propose --asset <file.kdna> (--op add|update|withdraw|remove ... | --ops-json <ops.json|->)',
+    '  (--out-dir <dir> | --output <file.proposal.json>) [--summary <text>] [--rationale <text>]',
+    '  [--target-version <ver>] [--trace-id <id>] [--format json|human] [--json] [--no-wrap]',
+    '  Creates a validated, cloud-neutral kdna.proposal/1.0.0 revision sidecar (auto_apply_allowed: false,',
+    '  source_label: "agent_suggested", mode 0600, symlink-refused) from outer manifest metadata alone — works',
+    '  on both public and password-protected 0.6.0 .kdna files without a passphrase.',
+    '  For --op add: pass --judgment-json <file|json> OR --judgment-id/--id + --focus + --statement [--boundary ...].',
+    '  For --op update: pass --judgment-id/--id + (--changes-json <file|json> | --statement/--focus/--applies-when | --append-boundary | --append-reason).',
+    '  For --op withdraw|remove: pass --judgment-id/--id [--reason <text>] [--statement <text>] [--superseded-by <id>].',
+  ],
   'source-open': [
     'kdna source-open <asset.kdna> --expected-a <sha256:...> [--output <edits.json>]',
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>] [--slot-index <0-15>]',
@@ -1010,9 +1150,9 @@ const COMMAND_HELP = {
   ],
   read: [
     'kdna read <asset.kdna> [--mode catalog|overview|whole_asset|exact_selection] [--budget <bytes>]',
-    '  [--budget-strategy strict|degrade] [--max-inline-brake-hops <int>] [--expand-target <kind>:<id>] [--artifact-digest <sha256:...>]',
+    '  [--budget-strategy strict|degrade] [--max-brake-hops <int> | --max-inline-brake-hops <int>] [--expand-target <kind>:<id>] [--artifact-digest <sha256:...>]',
     '  [--asset-id <id> --asset-version <version>] [--judgment-id <id[,id...]>] [--section <id>] [--all] [--max-all-bytes <bytes>] [--include-examples]',
-    '  [--view body|full|raw] [--view-accept <model-view-contract>] [--compact] [--format json|human] [--json] [--no-wrap]',
+    '  [--view body|full|raw] [--view-accept <model-view-contract>] [--compact] [--wire-dedup] [--cache-stable] [--receipt-out <path>] [--format json|human] [--json] [--no-wrap]',
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-prompt | --password-fd <fd> | --password-file <path>]',
     '  [--slot-index <0-15>] Selects the password slot (default 0), including in a session.',
     '  --mode defaults to catalog; overview returns a single-call bounded asset overview (orientation, trust,',
@@ -1025,7 +1165,13 @@ const COMMAND_HELP = {
     '  projection (without repeating full closure handles).',
     '  --judgment-id may repeat or carry a comma-separated list: with exact_selection and no --session the',
     '  asset id/version default to the admitted asset (also for a single id) and several ids are sent as one',
-    '  catalog-ordered selection. --section <id> selects all judgments in a kdna.reading-sections/1 section.',
+    '  catalog-ordered selection. --section <id> selects all judgments in a kdna.reading-sections/1 section',
+    '  (matching section id, localized/Arabic number, title, or 1-based ordinal).',
+    '  --cache-stable emits byte-identical body/compact/overview/human output without volatile request_id,',
+    '  snapshot_id, or random handle IDs (substituting deterministic expand_target pointers and catalog_digest).',
+    '  --receipt-out <path> appends a machine-verifiable kdna.read.receipt/1.0.0 JSONL line (mode 0600, O_NOFOLLOW).',
+    '  --wire-dedup applies lossless kdna.read.wire/2 structural flattening on compact and --batch-json selections',
+    '  while preserving all Tier-0 boundaries, exceptions, misuse, calibration reasons, and decision rules.',
     '  --all reads every judgment in catalog order in one step when the asset has <= 25 judgments AND projected',
     '  output fits within 32 KiB (32,768 bytes default; override with --max-all-bytes <bytes>). Larger assets fail',
     '  closed with KDNA_READ_ALL_LIMIT_EXCEEDED or KDNA_READ_ALL_TOO_LARGE; use catalog then exact_selection instead.',
@@ -1052,18 +1198,19 @@ const COMMAND_HELP = {
     '  omits the asset index/handles. Use catalog then exact_selection for each judgment,',
     '  or one session request with multiple judgment_ids, when the task needs the bodies.',
     '  --view full shows what is inline and deferred.',
-    'kdna read <a.kdna> <b.kdna> [...] --mode catalog [--compact] --allow-read',
-    'kdna read --assets <a.kdna,b.kdna> [--mode catalog|overview|exact_selection | --session]',
+    'kdna read <a.kdna> <b.kdna> [...] --mode catalog [--compact] [--cache-stable] [--receipt-out <path>]',
+    'kdna read --assets <a.kdna,b.kdna> [--mode catalog|overview|exact_selection | --batch-json <file|-> | --session]',
     '  [--artifact-digest <sha256:...>] [--judgment-id <id[,id...]>] [--section <id>] [--all] [--expand-target <kind>:<id>]',
-    '  [--budget-strategy strict|degrade] [--format json|human] [--compact]',
+    '  [--budget-strategy strict|degrade] [--format json|human] [--compact] [--wire-dedup] [--cache-stable] [--receipt-out <path>]',
     '  Reads multiple explicitly listed .kdna files in a single process (no directory scanning); pass',
-    '  --artifact-digest <sha256:...> to disambiguate bilingual/coexisting editions for one-shot selection or expansion.',
-    'kdna read <asset.kdna> --session [--compact] [--budget-strategy strict|degrade]',
+    '  --batch-json <file|-> for multi-asset exact_selection (kdna.read.multi-selection/1), or pass',
+    '  --asset-id <id> / --artifact-digest <sha256:...> to disambiguate one-shot selection or expansion.',
+    'kdna read <asset.kdna> --session [--compact] [--wire-dedup] [--cache-stable] [--receipt-out <path>] [--budget-strategy strict|degrade]',
     '  [--view body|full|raw] [--view-accept <model-view-contract>] [--format json|human] [--no-wrap]',
     '  [--password-env <var> | --password-keychain <spec> | --password-cmd <cmd> | --password-fd <fd> | --password-file <path>]',
     '  Persistent NDJSON session: one JSON request per input line, one result per output line.',
     '  Supports standard ReadRequest lines plus overview (`mode:"overview"`), target-scoped expand',
-    '  (`expand_target:{kind,id}` or `"<kind>:<id>"`), and per-request `compact`, `budget_strategy`, `include_handles`.',
+    '  (`expand_target:{kind,id}` or `"<kind>:<id>"`), and per-request `compact`, `wire_dedup`, `cache_stable`, `budget_strategy`, `include_handles`.',
   ],
   doctor: [
     'kdna doctor [--format json|human] [--json] [--no-wrap]',
@@ -1167,7 +1314,7 @@ const slimHelp = () => [
   '  kdna <command> --help | kdna help <command>   Detailed usage for any command',
   '  kdna --version | -v                           Print CLI version',
   '',
-  'Run "kdna help --all" to see all 31 commands.',
+  'Run "kdna help --all" to see all 32 commands.',
 ].join('\n') + '\n';
 const fullHelp = [
   ...COMMAND_HELP.init,
@@ -1182,6 +1329,7 @@ const fullHelp = [
   ...COMMAND_HELP['attribution-check'],
   ...COMMAND_HELP['proposal-check'],
   ...COMMAND_HELP['proposal-pack'],
+  ...COMMAND_HELP.propose,
   ...COMMAND_HELP.pull,
   ...COMMAND_HELP['hub-manifest'],
   ...COMMAND_HELP.test,
@@ -1293,7 +1441,12 @@ function parse(argv, stdoutIsTTY = false) {
   const options = Object.create(null);
   const valued = new Set([
     '--mode', '--template', '--lang', '--asset-id', '--asset-version', '--judgment-id', '--section', '--assets', '--budget',
-    '--budget-strategy', '--max-inline-brake-hops', '--max-all-bytes', '--expand-target', '--artifact-digest',
+    '--budget-strategy', '--max-inline-brake-hops', '--max-brake-hops', '--max-all-bytes', '--expand-target', '--artifact-digest',
+    '--receipt-out', '--batch-json',
+    '--asset', '--op', '--ops-json', '--out-dir', '--rationale', '--target-version', '--trace-id',
+    '--id', '--focus', '--statement', '--applies-when', '--method', '--judgment-json', '--changes-json',
+    '--boundary', '--append-boundary', '--append-reason', '--reason', '--superseded-by',
+    '--edge-disposition', '--section-disposition', '--value-order-disposition', '--live-fact', '--counterexample',
     '--output', '--expected-a', '--expect-a', '--target', '--archive-dir', '--restore',
     '--receipt', '--from-attribution',
     '--index-url', '--version', '--out', '--dir', '--suite',
@@ -1319,13 +1472,13 @@ function parse(argv, stdoutIsTTY = false) {
     '--global', '--no-gitattributes', '--dry-run', '--git-external-diff', '--structural-parity',
     '--audit-regression', '--fail-on-regression',
     '--json', '--session', '--all', '--include-examples',
-    '--system', '--compact', '--example', '--verbose', '--metadata',
+    '--system', '--compact', '--cache-stable', '--wire-dedup', '--example', '--verbose', '--metadata',
     '--closure', '--no-closure', '--staleness', '--trace-check', '--catalog-preview', '--format-only', '--require-craft-clean',
     '--stage-a',
     '--no-wrap', '--no-checksums', '--list',
     '--password-prompt', '--left-password-prompt', '--right-password-prompt', '--baseline-password-prompt',
   ]);
-  const arrayValued = new Set(['--layer', '--hard-floor', '--git', '--input', '--pr-comments', '--redlines']);
+  const arrayValued = new Set(['--layer', '--hard-floor', '--git', '--input', '--pr-comments', '--redlines', '--boundary', '--append-boundary', '--append-reason']);
   const gitExtDiffRequested = command === 'diff' && rest.includes('--git-external-diff');
   const gitExtPositionals = [];
   const extraReadFiles = [];
@@ -1440,6 +1593,34 @@ function parse(argv, stdoutIsTTY = false) {
     if (file === undefined && !fromAttrPack) {
       throw badArg('--from-attribution', undefined, 'missing_required_flag', '`kdna proposal-pack` requires `--from-attribution <attribution.json>`.');
     }
+  } else if (command === 'propose') {
+    if (file !== undefined && options['--asset'] !== undefined) {
+      throw conflict(['--asset', file], 'cannot_combine_asset_and_positional', 'Pass either `--asset <file.kdna>` or a positional `<file.kdna>`, not both.');
+    }
+    if (file === undefined && options['--asset'] === undefined) {
+      throw badArg('--asset', undefined, 'missing_required_flag', '`kdna propose` requires `--asset <file.kdna>` (or a positional `<file.kdna>`).');
+    }
+    if (options['--op'] !== undefined && options['--ops-json'] !== undefined) {
+      throw conflict(['--op', '--ops-json'], 'cannot_combine_op_and_ops_json', 'Pass either `--op <add|update|withdraw|remove>` or `--ops-json <file|->`, not both.');
+    }
+    if (options['--op'] === undefined && options['--ops-json'] === undefined) {
+      throw badArg('--op', undefined, 'missing_required_flag', '`kdna propose` requires either `--op <add|update|withdraw|remove>` or `--ops-json <ops.json|->`.');
+    }
+    if (options['--op'] !== undefined && !['add', 'update', 'withdraw', 'remove'].includes(options['--op'])) {
+      throw badArg('--op', options['--op'], 'invalid_proposal_op', 'Allowed --op values: add, update, withdraw, remove.');
+    }
+    if (options['--out-dir'] !== undefined && options['--output'] !== undefined) {
+      throw conflict(['--out-dir', '--output'], 'cannot_combine_out_dir_and_output', 'Pass either `--out-dir <dir>` or `--output <file.proposal.json>`, not both.');
+    }
+    if (options['--out-dir'] === undefined && options['--output'] === undefined) {
+      throw badArg('--out-dir', undefined, 'missing_required_flag', '`kdna propose` requires `--out-dir <dir>` or `--output <file.proposal.json>`.');
+    }
+    if (options['--output'] !== undefined && !options['--output'].endsWith('.json')) {
+      throw badArg('--output', options['--output'], 'invalid_output_extension', '`kdna propose --output` requires a path ending in ".json".');
+    }
+    if (options['--id'] !== undefined && options['--judgment-id'] !== undefined && options['--id'] !== options['--judgment-id']) {
+      throw conflict(['--id', '--judgment-id'], 'conflicting_judgment_id', 'Pass either `--id` or `--judgment-id`, or pass the same value.');
+    }
   } else {
     if (multiAssetRead && file !== undefined) {
       throw conflict(['--assets', file], 'cannot_combine_positional_file_and_assets', 'Use either a single positional <asset.kdna> or --assets <a.kdna,b.kdna>, not both.');
@@ -1487,6 +1668,14 @@ function parse(argv, stdoutIsTTY = false) {
     : command === 'attribution-check' ? ['--receipt', '--format', '--no-wrap', '--json']
     : command === 'proposal-check' ? ['--format', '--no-wrap', '--json']
     : command === 'proposal-pack' ? ['--from-attribution', '--receipt', '--output', '--format', '--no-wrap', '--json']
+    : command === 'propose' ? [
+      '--asset', '--op', '--ops-json', '--out-dir', '--output',
+      '--summary', '--rationale', '--target-version', '--trace-id',
+      '--id', '--judgment-id', '--section', '--focus', '--statement', '--applies-when', '--method',
+      '--judgment-json', '--changes-json', '--boundary', '--append-boundary', '--append-reason',
+      '--reason', '--superseded-by', '--edge-disposition', '--section-disposition', '--value-order-disposition',
+      '--live-fact', '--counterexample', '--format', '--no-wrap', '--json',
+    ]
     : command === 'pull' ? ['--index-url', '--allow-private-index', '--version', '--lang', '--out', '--dir', '--force', '--format', '--no-wrap', '--json']
     : command === 'hub-manifest' ? ['--owner', '--slug', '--release-url', '--lang', '--category', '--repo-url', '--license', '--author', '--tags', '--release-state', '--out', '--output', '--now', '--format', '--no-wrap', '--json']
     : command === 'test' ? ['--suite', '--allow-read', '--format', '--no-wrap', '--json', '--slot-index', ...sharedPw]
@@ -1505,7 +1694,7 @@ function parse(argv, stdoutIsTTY = false) {
     : command === 'source-open' ? ['--expected-a', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'source-pack' ? ['--expected-a', '--edits', '--output', '--allow-source', '--json', '--slot-index', ...sharedPw]
     : command === 'convert' ? ['--expected-a', '--output', '--allow-source', '--json']
-    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--all', '--max-all-bytes', '--include-examples', '--assets', '--artifact-digest', '--budget', '--budget-strategy', '--max-inline-brake-hops', '--expand-target', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', '--slot-index', ...sharedPw]
+    : command === 'read' ? ['--mode', '--asset-id', '--asset-version', '--judgment-id', '--section', '--all', '--max-all-bytes', '--include-examples', '--assets', '--artifact-digest', '--budget', '--budget-strategy', '--max-inline-brake-hops', '--max-brake-hops', '--expand-target', '--batch-json', '--receipt-out', '--cache-stable', '--wire-dedup', '--allow-read', '--json', '--session', '--view', '--view-accept', '--compact', '--format', '--no-wrap', '--slot-index', ...sharedPw]
     : command === 'validate' ? ['--json', '--system', '--format', '--no-wrap', '--slot-index', ...sharedPw]
     : command === 'doctor' ? ['--json', '--format', '--no-wrap']
     : command === 'explain' ? ['--list', '--json', '--format', '--no-wrap']
@@ -1528,6 +1717,7 @@ function parse(argv, stdoutIsTTY = false) {
   const pathOptions = [
     '--output', '--target', '--restore', '--archive-dir', '--draft', '--patch', '--decisions', '--edits',
     '--from-attribution', '--out', '--dir', '--suite', '--lock', '--diff-against',
+    '--receipt-out', '--batch-json', '--asset', '--ops-json', '--out-dir',
     '--password-file', '--left-password-file', '--right-password-file', '--baseline-password-file',
   ];
   for (const pathFlag of pathOptions) {
@@ -1622,6 +1812,9 @@ function parse(argv, stdoutIsTTY = false) {
   if (options['--compact'] === true && options['--format'] === 'human') {
     throw conflict(['--compact', '--format human'], 'compact_conflicts_with_human_format', 'Use `--compact` for lean JSON output, OR `--format human` for human-readable text; do not combine both.');
   }
+  if (options['--wire-dedup'] === true && options['--format'] === 'human') {
+    throw conflict(['--wire-dedup', '--format human'], 'wire_dedup_conflicts_with_human_format', 'Use `--wire-dedup` for lean JSON output, OR `--format human` for human-readable text; do not combine both.');
+  }
   if (command === 'review') {
     if (options['--stage-a'] === true && options['--diff-against'] !== undefined) {
       throw conflict(['--stage-a', '--diff-against'], 'conflicting_review_modes', 'Pass either `--stage-a` OR `--diff-against <baseline>`, not both.');
@@ -1650,19 +1843,37 @@ function parse(argv, stdoutIsTTY = false) {
   if (options['--compact'] && options['--view'] !== undefined && options['--view'] !== 'body') {
     throw badArg('--compact', options['--view'], 'compact_requires_body_view', '`--compact` only applies to `--view body`.');
   }
+  if (options['--wire-dedup'] && options['--view'] !== undefined && options['--view'] !== 'body') {
+    throw badArg('--wire-dedup', options['--view'], 'wire_dedup_requires_body_view', '`--wire-dedup` only applies to `--view body`.');
+  }
+  if (options['--cache-stable'] && options['--view'] !== undefined && options['--view'] !== 'body') {
+    throw badArg('--cache-stable', options['--view'], 'cache_stable_requires_body_view', '`--cache-stable` only applies to `--view body`.');
+  }
+  if (options['--receipt-out'] === '-') {
+    throw badArg('--receipt-out', '-', 'invalid_receipt_out_path', '`--receipt-out` requires a local file path, not "-".');
+  }
   if (options['--budget-strategy'] !== undefined && !['strict', 'degrade'].includes(options['--budget-strategy'])) {
     throw badArg('--budget-strategy', options['--budget-strategy'], 'invalid_budget_strategy', 'Allowed --budget-strategy values: strict, degrade.');
   }
   if (options['--budget-strategy'] === 'degrade' && options['--view'] !== undefined && options['--view'] !== 'body') {
     throw badArg('--budget-strategy', options['--budget-strategy'], 'budget_strategy_degrade_requires_body_view', '`--budget-strategy degrade` only applies to `--view body`.');
   }
-  if (options['--max-inline-brake-hops'] !== undefined) {
-    if (!/^[1-9][0-9]*$/.test(options['--max-inline-brake-hops']) || !Number.isSafeInteger(Number(options['--max-inline-brake-hops']))) {
-      throw badArg('--max-inline-brake-hops', options['--max-inline-brake-hops'], 'invalid_max_inline_brake_hops', '--max-inline-brake-hops must be a positive integer (>= 1).');
+  for (const hopFlag of ['--max-inline-brake-hops', '--max-brake-hops']) {
+    if (options[hopFlag] !== undefined) {
+      if (!/^[1-9][0-9]*$/.test(options[hopFlag]) || !Number.isSafeInteger(Number(options[hopFlag]))) {
+        throw badArg(hopFlag, options[hopFlag], 'invalid_max_inline_brake_hops', `${hopFlag} must be a positive integer (>= 1).`);
+      }
+      if (options['--view'] !== undefined && options['--view'] !== 'body') {
+        throw badArg(hopFlag, options[hopFlag], 'max_inline_brake_hops_requires_body_view', `\`${hopFlag}\` only applies to \`--view body\`.`);
+      }
     }
-    if (options['--view'] !== undefined && options['--view'] !== 'body') {
-      throw badArg('--max-inline-brake-hops', options['--max-inline-brake-hops'], 'max_inline_brake_hops_requires_body_view', '`--max-inline-brake-hops` only applies to `--view body`.');
-    }
+  }
+  if (
+    options['--max-inline-brake-hops'] !== undefined
+    && options['--max-brake-hops'] !== undefined
+    && Number(options['--max-inline-brake-hops']) !== Number(options['--max-brake-hops'])
+  ) {
+    throw conflict(['--max-brake-hops', '--max-inline-brake-hops'], 'conflicting_max_brake_hops', 'Pass either --max-brake-hops or --max-inline-brake-hops, or give them the same value.');
   }
   if (command === 'activate') {
     if (!options['--target'] || !options['--target'].endsWith('.kdna')) {
@@ -2010,7 +2221,7 @@ function parse(argv, stdoutIsTTY = false) {
   if ((command === 'source-pack' || command === 'convert') && (!options['--output'] || !options['--output'].endsWith('.kdna'))) {
     throw badArg('--output', options['--output'], 'invalid_output_extension', `\`kdna ${command}\` requires --output <path.kdna> ending in ".kdna".`);
   }
-  if (options['--section'] !== undefined) {
+  if (command === 'read' && options['--section'] !== undefined) {
     if (options['--section'].trim() === '') {
       throw badArg('--section', options['--section'], 'empty_section_id', '--section must be a non-empty section id, number, or title.');
     }
@@ -2018,10 +2229,28 @@ function parse(argv, stdoutIsTTY = false) {
       throw conflict(['--section', '--judgment-id'], 'cannot_combine_section_and_judgment_id', 'Select either by --section or by --judgment-id, not both.');
     }
     if (Array.isArray(options._assetFiles) && options['--artifact-digest'] === undefined && options['--asset-id'] === undefined) {
-      throw conflict(['--section', '--assets'], 'cannot_combine_section_and_assets', 'Pass --artifact-digest <sha256:...> to target one asset in --assets, or use --session with --assets.');
+      throw conflict(['--section', '--assets'], 'cannot_combine_section_and_assets', 'Pass --asset-id <id> or --artifact-digest <sha256:...> to target one asset in --assets, or use --batch-json / --session with --assets.');
     }
     if (options['--mode'] !== undefined && options['--mode'] !== 'exact_selection') {
       throw conflict(['--section', `--mode ${options['--mode']}`], 'section_requires_exact_selection', 'Omit --mode or pass --mode exact_selection when using --section.');
+    }
+  }
+  if (command === 'read' && options['--batch-json'] !== undefined) {
+    if (options['--session'] === true) {
+      throw conflict(['--batch-json', '--session'], 'cannot_combine_batch_json_and_session', 'Use either `--batch-json <file|->` or `--session`, not both.');
+    }
+    if (options['--batch-json'] === '-' && options['--password-prompt'] === true) {
+      throw conflict(['--batch-json', '--password-prompt'], 'batch_json_stdin_conflicts_with_password_prompt', 'Use a file path for `--batch-json <file>` or pass a non-interactive `--password-*` source.');
+    }
+    if (options['--view'] !== undefined && options['--view'] !== 'body') {
+      throw badArg('--batch-json', options['--view'], 'batch_json_requires_body_view', '`--batch-json` only applies to `--view body`.');
+    }
+    if (options['--mode'] !== undefined && options['--mode'] !== 'exact_selection') {
+      throw conflict(['--batch-json', `--mode ${options['--mode']}`], 'batch_json_requires_exact_selection', 'Omit --mode or pass --mode exact_selection when using --batch-json.');
+    }
+    const badBatchSel = ['--judgment-id', '--section', '--all', '--expand-target'].find(k => options[k] !== undefined);
+    if (badBatchSel) {
+      throw conflict(['--batch-json', badBatchSel], 'cannot_combine_batch_json_and_selection', 'Put per-asset `judgment_ids` or `section` inside the `--batch-json` payload instead of passing CLI selection flags.');
     }
   }
   // A session carries one ReadRequest per line, so a CLI-level request option may
@@ -2037,7 +2266,7 @@ function parse(argv, stdoutIsTTY = false) {
     if (options['--include-examples'] === true) {
       throw badArg('--include-examples', undefined, 'flag_not_allowed_with_session', '--include-examples cannot be combined with --session; pass `"include_examples": true` in per-request JSON or use one-shot `--mode exact_selection --include-examples`.');
     }
-    const disallowedInSession = Object.keys(options).find(k => !['--view', '--view-accept', '--format', '--assets', '--budget-strategy', '--max-inline-brake-hops', '--password-fd', '--password-file', '--password-env', '--password-keychain', '--password-cmd', '--slot-index'].includes(k) && valued.has(k));
+    const disallowedInSession = Object.keys(options).find(k => !['--view', '--view-accept', '--format', '--assets', '--budget-strategy', '--max-inline-brake-hops', '--max-brake-hops', '--receipt-out', '--password-fd', '--password-file', '--password-env', '--password-keychain', '--password-cmd', '--slot-index'].includes(k) && valued.has(k));
     if (disallowedInSession) {
       throw badArg(disallowedInSession, options[disallowedInSession], 'flag_not_allowed_with_session', `${disallowedInSession} cannot be combined with --session; send per-request fields on stdin instead.`);
     }
@@ -2050,10 +2279,11 @@ function parse(argv, stdoutIsTTY = false) {
     const hasExpandTarget = options['--expand-target'] !== undefined;
     const hasSection = options['--section'] !== undefined;
     const hasAll = options['--all'] === true;
-    const effectiveMode = options['--mode'] ?? (hasExpandTarget ? 'expand' : ((hasSection || hasAll) ? 'exact_selection' : 'catalog'));
+    const hasBatchJson = options['--batch-json'] !== undefined;
+    const effectiveMode = options['--mode'] ?? (hasExpandTarget ? 'expand' : ((hasSection || hasAll || hasBatchJson) ? 'exact_selection' : 'catalog'));
     if (options['--include-examples'] === true) {
       if (effectiveMode !== 'exact_selection') {
-        throw badArg('--include-examples', options['--mode'] ?? effectiveMode, 'include_examples_requires_exact_selection', '`--include-examples` is only allowed with `--mode exact_selection` (or `--section` / `--all`).');
+        throw badArg('--include-examples', options['--mode'] ?? effectiveMode, 'include_examples_requires_exact_selection', '`--include-examples` is only allowed with `--mode exact_selection` (or `--section` / `--all` / `--batch-json`).');
       }
       if (options['--view'] !== undefined && options['--view'] !== 'body') {
         throw badArg('--include-examples', options['--view'], 'include_examples_requires_body_view', '`--include-examples` only applies to `--view body`.');
@@ -2065,7 +2295,7 @@ function parse(argv, stdoutIsTTY = false) {
         throw badArg(badSelFlag, options[badSelFlag], 'selection_flag_not_allowed_for_mode', `${badSelFlag} only applies to --mode exact_selection.`);
       }
     }
-    if (effectiveMode === 'exact_selection') {
+    if (effectiveMode === 'exact_selection' && !hasBatchJson) {
       if (options['--judgment-id'] === undefined && !hasSection && !hasAll) {
         throw badArg(
           '--judgment-id',
@@ -4328,6 +4558,362 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     });
     return 0;
   }
+  if (command === 'propose') {
+    const proposeHuman = resolveHumanDefault(options, stdoutIsTTY);
+    const emitPropose = async (obj, renderer = renderProposeHuman) => (
+      proposeHuman ? write(renderer(obj, { noWrap }) + '\n') : emit(obj)
+    );
+    const assetPath = options['--asset'] ?? file;
+    let assetBytes;
+    try {
+      assetBytes = await readAssetBytes(assetPath, assertActive);
+    } catch {
+      assertActive();
+      return unavailable('KDNA_ASSET_INPUT_INVALID', {
+        value: assetPath,
+        reason: 'unreadable_or_not_regular_file',
+        hint: 'Pass an explicit regular Container 0.6.0 .kdna file path (symlinks are refused).',
+      }, { human: proposeHuman, commandName: 'propose', noWrap });
+    }
+    assertActive();
+    const artifactDigest = 'sha256:' + createHash('sha256').update(assetBytes).digest('hex');
+    const outerSummary = getProtect().readUnencryptedManifestSummary(assetBytes);
+    if (
+      !outerSummary
+      || !outerSummary.asset
+      || typeof outerSummary.asset.asset_id !== 'string'
+      || outerSummary.asset.asset_id.trim() === ''
+      || typeof outerSummary.asset.asset_version !== 'string'
+      || outerSummary.asset.asset_version.trim() === ''
+    ) {
+      return unavailable('KDNA_ASSET_INPUT_INVALID', {
+        value: assetPath,
+        reason: 'missing_or_corrupt_outer_manifest',
+        hint: 'Pass a valid Container 0.6.0 .kdna file whose outer kdna.json manifest declares asset_id and version.',
+      }, { human: proposeHuman, commandName: 'propose', noWrap });
+    }
+    const baseAssetId = outerSummary.asset.asset_id.trim();
+    const baseAssetUid = typeof outerSummary.asset.asset_uid === 'string' && outerSummary.asset.asset_uid.trim()
+      ? outerSummary.asset.asset_uid.trim()
+      : undefined;
+    const baseAssetVersion = outerSummary.asset.asset_version.trim();
+    const isProtectedAsset = Boolean(outerSummary.locked || outerSummary.protection?.locked);
+
+    const parseJsonFlagOrFile = async (flagName, rawVal) => {
+      const trimmed = String(rawVal ?? '').trim();
+      if (!trimmed) {
+        return { error: unavailable('KDNA_ARGUMENT_INVALID', { flag: flagName, value: rawVal, reason: 'empty_json_input' }, { human: proposeHuman, commandName: 'propose', noWrap }) };
+      }
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          return { value: parseJsonBytes(Buffer.from(trimmed, 'utf8')) };
+        } catch (err) {
+          return { error: unavailable('KDNA_AUTHORED_INPUT_INVALID', err?.diagnostic ?? { flag: flagName, reason: 'not_json' }, { human: proposeHuman, commandName: 'propose', noWrap }) };
+        }
+      }
+      let rawBytes;
+      try {
+        rawBytes = trimmed === '-'
+          ? await readBoundedStdin(stdin, 2 * 1024 * 1024, 'KDNA_AUTHORED_INPUT_INVALID', assertActive)
+          : await readBoundedFile(trimmed, 2 * 1024 * 1024, 'KDNA_AUTHORED_INPUT_INVALID', assertActive);
+      } catch {
+        assertActive();
+        return { error: unavailable('KDNA_AUTHORED_INPUT_INVALID', { flag: flagName, file: trimmed, reason: 'unreadable_or_over_limit' }, { human: proposeHuman, commandName: 'propose', noWrap }) };
+      }
+      try {
+        return { value: parseJsonBytes(rawBytes) };
+      } catch (err) {
+        return { error: unavailable('KDNA_AUTHORED_INPUT_INVALID', err?.diagnostic ?? { flag: flagName, file: trimmed, reason: 'not_json' }, { human: proposeHuman, commandName: 'propose', noWrap }) };
+      }
+    };
+
+    let operations = null;
+    let opsEnvelopeMeta = {};
+    if (options['--ops-json'] !== undefined) {
+      const loadedOps = await parseJsonFlagOrFile('--ops-json', options['--ops-json']);
+      if (loadedOps.error) return loadedOps.error;
+      if (Array.isArray(loadedOps.value)) {
+        operations = loadedOps.value;
+      } else if (loadedOps.value && typeof loadedOps.value === 'object' && Array.isArray(loadedOps.value.operations)) {
+        operations = loadedOps.value.operations;
+        opsEnvelopeMeta = loadedOps.value;
+      } else {
+        return unavailable('KDNA_ARGUMENT_INVALID', {
+          flag: '--ops-json',
+          reason: 'invalid_ops_json_shape',
+          hint: '`--ops-json` must be a JSON array of kdna.proposal/1.0.0 operations or an object containing an `operations` array.',
+        }, { human: proposeHuman, commandName: 'propose', noWrap });
+      }
+    } else {
+      const opKind = options['--op'];
+      const targetId = (options['--judgment-id'] ?? options['--id'])?.trim();
+      const opObj = { op: opKind };
+      if (options['--section'] !== undefined) opObj.section = options['--section'].trim();
+      if (options['--live-fact'] !== undefined) opObj.live_fact = options['--live-fact'];
+      if (options['--counterexample'] !== undefined) opObj.counterexample = options['--counterexample'];
+
+      if (opKind === 'add') {
+        let judgmentObj = null;
+        if (options['--judgment-json'] !== undefined) {
+          const loadedJ = await parseJsonFlagOrFile('--judgment-json', options['--judgment-json']);
+          if (loadedJ.error) return loadedJ.error;
+          if (!loadedJ.value || typeof loadedJ.value !== 'object' || Array.isArray(loadedJ.value)) {
+            return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--judgment-json', reason: 'not_an_object', hint: '`--judgment-json` must decode to a JSON judgment object.' }, { human: proposeHuman, commandName: 'propose', noWrap });
+          }
+          judgmentObj = { ...loadedJ.value };
+          if (targetId && !judgmentObj.id) judgmentObj.id = targetId;
+        } else {
+          if (!targetId) {
+            return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--judgment-id', reason: 'missing_required_flag', hint: '`kdna propose --op add` requires `--judgment-json <file|json>` or `--judgment-id <id>` (plus `--focus` / `--statement`).' }, { human: proposeHuman, commandName: 'propose', noWrap });
+          }
+          judgmentObj = { id: targetId };
+          if (options['--focus'] !== undefined) judgmentObj.focus = options['--focus'];
+          if (options['--statement'] !== undefined) judgmentObj.statement = options['--statement'];
+          if (options['--applies-when'] !== undefined) judgmentObj.applies_when = options['--applies-when'];
+          const boundaries = [...(options['--boundary'] ?? []), ...(options['--append-boundary'] ?? [])];
+          if (boundaries.length) judgmentObj.boundaries = boundaries;
+          const reasons = [
+            ...(options['--reason'] !== undefined ? [options['--reason']] : []),
+            ...(options['--append-reason'] ?? []),
+          ];
+          if (reasons.length) judgmentObj.reasons = reasons;
+          if (options['--method'] !== undefined) judgmentObj.method = options['--method'];
+        }
+        opObj.judgment = judgmentObj;
+      } else {
+        if (!targetId) {
+          return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--judgment-id', reason: 'missing_required_flag', hint: `\`kdna propose --op ${opKind}\` requires \`--judgment-id <id>\` (or \`--id <id>\`).` }, { human: proposeHuman, commandName: 'propose', noWrap });
+        }
+        opObj.id = targetId;
+        if (opKind === 'update') {
+          let changes = null;
+          if (options['--changes-json'] !== undefined) {
+            const loadedC = await parseJsonFlagOrFile('--changes-json', options['--changes-json']);
+            if (loadedC.error) return loadedC.error;
+            if (!loadedC.value || typeof loadedC.value !== 'object' || Array.isArray(loadedC.value)) {
+              return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--changes-json', reason: 'not_an_object', hint: '`--changes-json` must decode to a JSON object.' }, { human: proposeHuman, commandName: 'propose', noWrap });
+            }
+            changes = { ...loadedC.value };
+          }
+          if (options['--focus'] !== undefined || options['--statement'] !== undefined || options['--applies-when'] !== undefined) {
+            changes = { ...(changes ?? {}) };
+            if (options['--focus'] !== undefined) changes.focus = options['--focus'];
+            if (options['--statement'] !== undefined) changes.statement = options['--statement'];
+            if (options['--applies-when'] !== undefined) changes.applies_when = options['--applies-when'];
+          }
+          if (changes && Object.keys(changes).length > 0) opObj.changes = changes;
+          const appBounds = [...(options['--append-boundary'] ?? []), ...(options['--boundary'] ?? [])];
+          if (appBounds.length > 0) opObj.append_boundaries = appBounds;
+          const appReasons = [
+            ...(options['--append-reason'] ?? []),
+            ...(options['--reason'] !== undefined ? [options['--reason']] : []),
+          ];
+          if (appReasons.length > 0) opObj.append_reasons = appReasons;
+        } else {
+          if (options['--statement'] !== undefined) opObj.statement = options['--statement'];
+          if (options['--reason'] !== undefined) opObj.reason = options['--reason'];
+          if (options['--superseded-by'] !== undefined) {
+            const sup = options['--superseded-by'].split(',').map(s => s.trim()).filter(Boolean);
+            opObj.superseded_by = sup.length === 1 ? sup[0] : sup;
+          }
+          if (options['--edge-disposition'] !== undefined) opObj.edge_disposition = options['--edge-disposition'];
+          if (options['--section-disposition'] !== undefined) opObj.section_disposition = options['--section-disposition'];
+          if (options['--value-order-disposition'] !== undefined) opObj.value_order_disposition = options['--value-order-disposition'];
+        }
+      }
+      operations = [opObj];
+    }
+
+    const proposalId = `proposal:${randomUUID()}`;
+    const createdAt = new Date(now()).toISOString().replace(/\.\d+Z$/, 'Z');
+    const pkgVersion = require('../package.json').version;
+    const defaultSummary = operations
+      .map(o => `${o?.op ?? 'op'} ${o?.id ?? o?.judgment?.id ?? ''}`.trim())
+      .join(', ');
+    const resolvedSummary = (
+      typeof options['--summary'] === 'string' && options['--summary'].trim()
+        ? options['--summary'].trim()
+        : (typeof opsEnvelopeMeta.summary === 'string' && opsEnvelopeMeta.summary.trim()
+          ? opsEnvelopeMeta.summary.trim()
+          : `Proposed ${defaultSummary || 'revision'} for ${baseAssetId}`)
+    );
+    const resolvedRationale = (
+      typeof options['--rationale'] === 'string' && options['--rationale'].trim()
+        ? options['--rationale'].trim()
+        : (typeof opsEnvelopeMeta.rationale === 'string' && opsEnvelopeMeta.rationale.trim()
+          ? opsEnvelopeMeta.rationale.trim()
+          : undefined)
+    );
+    const resolvedTargetVersion = (
+      typeof options['--target-version'] === 'string' && options['--target-version'].trim()
+        ? options['--target-version'].trim()
+        : (typeof opsEnvelopeMeta.target_version === 'string' && opsEnvelopeMeta.target_version.trim()
+          ? opsEnvelopeMeta.target_version.trim()
+          : bumpPatchSemver(baseAssetVersion))
+    );
+    const resolvedTraceId = (
+      typeof options['--trace-id'] === 'string' && options['--trace-id'].trim()
+        ? options['--trace-id'].trim()
+        : (typeof opsEnvelopeMeta.trace_id === 'string' && opsEnvelopeMeta.trace_id.trim()
+          ? opsEnvelopeMeta.trace_id.trim()
+          : undefined)
+    );
+
+    const proposal = {
+      schema: PROPOSAL_SCHEMA,
+      proposal_id: proposalId,
+      created_at: createdAt,
+      base_asset: {
+        asset_id: baseAssetId,
+        ...(baseAssetUid ? { asset_uid: baseAssetUid } : {}),
+        asset_version: baseAssetVersion,
+        artifact_digest: artifactDigest,
+      },
+      provenance: {
+        source_label: 'agent_suggested',
+        ...(resolvedTraceId ? { trace_id: resolvedTraceId } : {}),
+        generator: `@aikdna/kdna-cli@${pkgVersion}`,
+      },
+      auto_apply_allowed: false,
+      target_version: resolvedTargetVersion,
+      summary: resolvedSummary,
+      ...(resolvedRationale ? { rationale: resolvedRationale } : {}),
+      operations,
+    };
+
+    const validation = validateProposalEnvelope(proposal);
+    if (validation.status !== 'valid') {
+      await emitPropose({
+        status: 'rejected',
+        code: 'KDNA_PROPOSAL_INVALID',
+        schema: PROPOSAL_SCHEMA,
+        diagnostics: validation.diagnostics,
+        auto_apply_allowed: false,
+        action_authorized: false,
+        creation_accepted: false,
+      }, r => renderRejectionHuman('propose', r, { noWrap }).trimEnd());
+      return 1;
+    }
+
+    let finalPath;
+    if (options['--out-dir'] !== undefined) {
+      const outDir = options['--out-dir'];
+      const preDirCheck = await checkDirectoryChainNoSymlinks(outDir);
+      if (!preDirCheck.ok) {
+        await emitPropose({
+          status: 'save_failed',
+          code: preDirCheck.reason === 'symlink_ancestor' ? 'KDNA_IN_PLACE_SYMLINK_REFUSED' : 'KDNA_SAVE_FAILED',
+          detail: preDirCheck,
+          auto_apply_allowed: false,
+          action_authorized: false,
+          creation_accepted: false,
+        }, r => renderRejectionHuman('propose', r, { noWrap }).trimEnd());
+        return 1;
+      }
+      let existingDirStat = null;
+      try { existingDirStat = await fs.promises.lstat(outDir); }
+      catch (err) {
+        if (err?.code !== 'ENOENT') {
+          await emitPropose({ status: 'save_failed', code: 'KDNA_SAVE_FAILED', auto_apply_allowed: false, action_authorized: false, creation_accepted: false }, r => renderRejectionHuman('propose', r, { noWrap }).trimEnd());
+          return 1;
+        }
+      }
+      if (existingDirStat && (existingDirStat.isSymbolicLink() || !existingDirStat.isDirectory())) {
+        await emitPropose({
+          status: 'save_failed',
+          code: existingDirStat.isSymbolicLink() ? 'KDNA_IN_PLACE_SYMLINK_REFUSED' : 'KDNA_SAVE_FAILED',
+          auto_apply_allowed: false,
+          action_authorized: false,
+          creation_accepted: false,
+        }, r => renderRejectionHuman('propose', r, { noWrap }).trimEnd());
+        return 1;
+      }
+      try {
+        await fs.promises.mkdir(outDir, { recursive: true, mode: 0o700 });
+        const postDirCheck = await checkDirectoryChainNoSymlinks(outDir);
+        const afterStat = await fs.promises.lstat(outDir);
+        if (!postDirCheck.ok || afterStat.isSymbolicLink() || !afterStat.isDirectory()) {
+          throw Object.assign(new Error('KDNA_IN_PLACE_SYMLINK_REFUSED'), { code: 'KDNA_IN_PLACE_SYMLINK_REFUSED' });
+        }
+      } catch (err) {
+        assertActive();
+        await emitPropose({
+          status: 'save_failed',
+          code: err?.code === 'KDNA_IN_PLACE_SYMLINK_REFUSED' ? 'KDNA_IN_PLACE_SYMLINK_REFUSED' : 'KDNA_SAVE_FAILED',
+          auto_apply_allowed: false,
+          action_authorized: false,
+          creation_accepted: false,
+        }, r => renderRejectionHuman('propose', r, { noWrap }).trimEnd());
+        return 1;
+      }
+      const safeSlug = baseAssetId.replace(/^asset:/, '').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '').slice(0, 48) || 'asset';
+      const safeStamp = createdAt.replace(/[:.]/g, '-');
+      const shortUuid = proposalId.slice('proposal:'.length).replace(/[^A-Za-z0-9-]+/g, '').slice(0, 12);
+      finalPath = path.join(outDir, `${safeStamp}-${safeSlug}-${shortUuid}.proposal.json`);
+    } else {
+      finalPath = options['--output'];
+      const parentCheck = await checkDirectoryChainNoSymlinks(path.dirname(finalPath));
+      if (!parentCheck.ok) {
+        await emitPropose({
+          status: 'save_failed',
+          code: parentCheck.reason === 'symlink_ancestor' ? 'KDNA_IN_PLACE_SYMLINK_REFUSED' : 'KDNA_SAVE_FAILED',
+          detail: parentCheck,
+          auto_apply_allowed: false,
+          action_authorized: false,
+          creation_accepted: false,
+        }, r => renderRejectionHuman('propose', r, { noWrap }).trimEnd());
+        return 1;
+      }
+      let existingOut = null;
+      try { existingOut = await fs.promises.lstat(finalPath); }
+      catch (err) {
+        if (err?.code !== 'ENOENT') {
+          await emitPropose({ status: 'save_failed', code: 'KDNA_SAVE_FAILED', auto_apply_allowed: false, action_authorized: false, creation_accepted: false }, r => renderRejectionHuman('propose', r, { noWrap }).trimEnd());
+          return 1;
+        }
+      }
+      if (existingOut?.isSymbolicLink()) {
+        await emitPropose({ status: 'save_failed', code: 'KDNA_IN_PLACE_SYMLINK_REFUSED', auto_apply_allowed: false, action_authorized: false, creation_accepted: false }, r => renderRejectionHuman('propose', r, { noWrap }).trimEnd());
+        return 1;
+      }
+    }
+
+    const bytes = Buffer.from(JSON.stringify(proposal, null, 2) + '\n', 'utf8');
+    let saved;
+    try {
+      saved = await saveNewAsset(finalPath, bytes, assertActive, { mode: 0o600 });
+    } catch (error) {
+      assertActive();
+      await emitPropose({
+        status: 'save_failed',
+        code: error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED',
+        auto_apply_allowed: false,
+        action_authorized: false,
+        creation_accepted: false,
+      }, r => renderRejectionHuman('propose', r, { noWrap }).trimEnd());
+      return 1;
+    }
+
+    await emitPropose({
+      status: 'saved',
+      schema: PROPOSAL_SCHEMA,
+      proposal_id: proposal.proposal_id,
+      base_asset: proposal.base_asset,
+      protected_asset: isProtectedAsset,
+      operation_count: proposal.operations.length,
+      output: {
+        file: finalPath,
+        bytes: bytes.length,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+        mode: '0600',
+        cleanup: saved.cleanup,
+      },
+      auto_apply_allowed: false,
+      action_authorized: false,
+      creation_accepted: false,
+    });
+    return 0;
+  }
   if (command === 'export-draft') {
     const expHuman = resolveHumanDefault(options, stdoutIsTTY);
     const emitExport = async (obj, renderer = renderExportDraftHuman) => (
@@ -6067,12 +6653,152 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   const defaultBudgetStrategy = options['--budget-strategy'] ?? 'strict';
   const defaultMaxInlineBrakeHops = options['--max-inline-brake-hops'] !== undefined
     ? Number(options['--max-inline-brake-hops'])
-    : undefined;
+    : (options['--max-brake-hops'] !== undefined ? Number(options['--max-brake-hops']) : undefined);
+  const defaultCacheStable = options['--cache-stable'] === true;
+  const defaultWireDedup = options['--wire-dedup'] === true;
+  const receiptOutPath = options['--receipt-out'];
   let activeRenderContext = null;
   let projectedOutputBudgetLimit = null;
   let projectedBudgetExceeded = false;
   let suppressPresent = false;
   let activePresentOpts = {};
+
+  const artifactDigestOf = (viewObj, rawResult = null) => {
+    const fromView = viewObj?.digests?.A?.observed;
+    if (typeof fromView === 'string' && fromView.length > 0) return fromView;
+    const fromEnv = rawResult?.envelope?.digests?.A?.observed;
+    if (typeof fromEnv === 'string' && fromEnv.length > 0) return fromEnv;
+    return null;
+  };
+
+  const extractObservedAttested = (viewObj = null, rawResult = null, shownObj = null) => {
+    const out = {};
+    const pull = (src) => {
+      if (!src || typeof src !== 'object') return;
+      for (const k of ['A', 'C', 'E']) {
+        if (out[k]) continue;
+        const v = src[k];
+        if (typeof v === 'string' && v.length > 0) out[k] = v;
+        else if (v && typeof v === 'object' && typeof v.observed === 'string' && v.observed.length > 0) out[k] = v.observed;
+      }
+    };
+    pull(viewObj?.digests);
+    pull(rawResult?.envelope?.digests);
+    pull(shownObj?.attested);
+    pull(shownObj?.fingerprint?.attested);
+    pull(rawResult?.fingerprint?.attested);
+    return Object.keys(out).length > 0 ? out : null;
+  };
+
+  const extractLoadedJudgmentIdsForReceipt = (rawResult, shownObj, mode) => {
+    if (['catalog', 'overview', 'multi_catalog', 'multi_overview'].includes(mode)) return [];
+    const seen = new Set();
+    const out = [];
+    const add = (id) => {
+      if (typeof id === 'string' && id.length > 0 && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    };
+    if (Array.isArray(shownObj?.loaded_judgment_ids)) {
+      for (const id of shownObj.loaded_judgment_ids) add(id);
+      return out;
+    }
+    if (Array.isArray(shownObj?.judgments)) {
+      for (const j of shownObj.judgments) add(j?.id);
+    }
+    if (Array.isArray(shownObj?.related_judgments)) {
+      for (const rj of shownObj.related_judgments) {
+        if (rj?.deferred !== true) add(rj?.id);
+      }
+    }
+    if (out.length > 0) return out;
+    const rawContent = rawResult?.envelope?.content ?? shownObj?.content ?? null;
+    if (rawContent) {
+      const sel = rawContent.selected;
+      if (Array.isArray(sel?.judgment_ids)) {
+        for (const id of sel.judgment_ids) add(id);
+      } else if (typeof sel?.judgment_id === 'string') {
+        add(sel.judgment_id);
+      }
+      for (const n of [...(Array.isArray(rawContent.declarations) ? rawContent.declarations : []), ...(Array.isArray(rawContent.closure) ? rawContent.closure : [])]) {
+        if (n?.role === 'judgment' && n?.body_delivery !== 'deferred') {
+          add(n?.value?.id ?? n?.target?.id);
+        }
+      }
+    }
+    return out;
+  };
+
+  const buildSingleAssetReceipt = ({ requestId, snapshotId, mode, cacheStable, catalogDigest, viewObj, rawResult, shownObj }) => {
+    const asset = viewObj?.asset ?? rawResult?.envelope?.asset ?? shownObj?.asset ?? shownObj?.fingerprint?.asset ?? {};
+    const attested = extractObservedAttested(viewObj, rawResult, shownObj);
+    const artifactDigest = attested?.A ?? shownObj?.artifact_digest ?? artifactDigestOf(viewObj, rawResult);
+    const loadedJudgmentIds = extractLoadedJudgmentIdsForReceipt(rawResult, shownObj, mode);
+    const entry = {
+      ...(typeof asset.asset_id === 'string' && asset.asset_id ? { asset_id: asset.asset_id } : (typeof shownObj?.asset_id === 'string' && shownObj.asset_id ? { asset_id: shownObj.asset_id } : {})),
+      ...(typeof asset.asset_uid === 'string' && asset.asset_uid ? { asset_uid: asset.asset_uid } : {}),
+      ...(typeof asset.asset_version === 'string' && asset.asset_version ? { asset_version: asset.asset_version } : (typeof shownObj?.asset_version === 'string' && shownObj.asset_version ? { asset_version: shownObj.asset_version } : {})),
+      ...(typeof artifactDigest === 'string' && artifactDigest ? { artifact_digest: artifactDigest } : {}),
+      ...(attested ? { attested } : {}),
+      ...(typeof snapshotId === 'string' && snapshotId ? { snapshot_id: snapshotId } : {}),
+      loaded_judgment_ids: loadedJudgmentIds,
+    };
+    return {
+      schema: READ_RECEIPT_SCHEMA,
+      ts: new Date(now()).toISOString(),
+      request_id: requestId,
+      ...(typeof snapshotId === 'string' && snapshotId ? { snapshot_id: snapshotId } : {}),
+      mode,
+      cache_stable: Boolean(cacheStable),
+      ...(typeof catalogDigest === 'string' && catalogDigest ? { catalog_digest: catalogDigest } : {}),
+      assets: [entry],
+    };
+  };
+
+  const writeReadReceiptIfEnabled = async (receiptObj) => {
+    if (!receiptOutPath) return { ok: true };
+    const check = validateReadReceipt(receiptObj);
+    if (check.status !== 'valid') {
+      return {
+        ok: false,
+        rejection: {
+          status: 'rejected',
+          code: 'KDNA_RECEIPT_INVALID',
+          diagnostics: check.diagnostics,
+          action_authorized: false,
+        },
+      };
+    }
+    try {
+      await appendReceiptLine(receiptOutPath, JSON.stringify(receiptObj), assertActive);
+      return { ok: true };
+    } catch (error) {
+      if (error?.code === 'KDNA_RECEIPT_SYMLINK_REFUSED') {
+        return {
+          ok: false,
+          rejection: {
+            status: 'rejected',
+            code: 'KDNA_RECEIPT_SYMLINK_REFUSED',
+            path: receiptOutPath,
+            reason: error.reason ?? 'symlink_refused',
+            message: error.message,
+            action_authorized: false,
+          },
+        };
+      }
+      return {
+        ok: false,
+        rejection: {
+          status: 'rejected',
+          code: typeof error?.code === 'string' ? error.code : 'KDNA_SAVE_FAILED',
+          path: receiptOutPath,
+          message: error?.message ?? 'Failed to append read receipt line.',
+          action_authorized: false,
+        },
+      };
+    }
+  };
 
   const buildProjectedBudgetRejection = (err, limitBytes, strategy, kindLabel = 'compact') => {
     const reqBytes = Number.isSafeInteger(err?.requiredBytes) ? err.requiredBytes : null;
@@ -6188,12 +6914,28 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       delete clean.target;
     }
     let reqMaxInlineBrakeHops = defaultMaxInlineBrakeHops;
-    if (clean.max_inline_brake_hops !== undefined) {
+    const hasInlineHops = clean.max_inline_brake_hops !== undefined;
+    const hasShortHops = clean.max_brake_hops !== undefined;
+    if (hasInlineHops) {
       if (!Number.isSafeInteger(clean.max_inline_brake_hops) || clean.max_inline_brake_hops < 1) {
         return { error: { status: 'rejected', code: 'KDNA_ARGUMENT_INVALID', diagnostic: { flag: 'max_inline_brake_hops', value: clean.max_inline_brake_hops, reason: 'invalid_max_inline_brake_hops' }, action_authorized: false } };
       }
+    }
+    if (hasShortHops) {
+      if (!Number.isSafeInteger(clean.max_brake_hops) || clean.max_brake_hops < 1) {
+        return { error: { status: 'rejected', code: 'KDNA_ARGUMENT_INVALID', diagnostic: { flag: 'max_brake_hops', value: clean.max_brake_hops, reason: 'invalid_max_brake_hops' }, action_authorized: false } };
+      }
+    }
+    if (hasInlineHops && hasShortHops && clean.max_inline_brake_hops !== clean.max_brake_hops) {
+      return { error: { status: 'rejected', code: 'KDNA_FLAG_CONFLICT', diagnostic: { flags: ['max_inline_brake_hops', 'max_brake_hops'], reason: 'conflicting_max_brake_hops' }, action_authorized: false } };
+    }
+    if (hasInlineHops) {
       reqMaxInlineBrakeHops = clean.max_inline_brake_hops;
       delete clean.max_inline_brake_hops;
+    }
+    if (hasShortHops) {
+      reqMaxInlineBrakeHops = clean.max_brake_hops;
+      delete clean.max_brake_hops;
     }
     let reqIncludeExamples = false;
     if (clean.include_examples !== undefined) {
@@ -6202,6 +6944,30 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       }
       reqIncludeExamples = clean.include_examples;
       delete clean.include_examples;
+    }
+    let reqCacheStable = defaultCacheStable;
+    if (clean.cache_stable !== undefined) {
+      if (typeof clean.cache_stable !== 'boolean') {
+        return { error: { status: 'rejected', code: 'KDNA_ARGUMENT_INVALID', diagnostic: { flag: 'cache_stable', value: clean.cache_stable, reason: 'invalid_cache_stable' }, action_authorized: false } };
+      }
+      reqCacheStable = clean.cache_stable;
+      delete clean.cache_stable;
+    }
+    let reqWireDedup = defaultWireDedup;
+    if (clean.wire_dedup !== undefined) {
+      if (typeof clean.wire_dedup !== 'boolean') {
+        return { error: { status: 'rejected', code: 'KDNA_ARGUMENT_INVALID', diagnostic: { flag: 'wire_dedup', value: clean.wire_dedup, reason: 'invalid_wire_dedup' }, action_authorized: false } };
+      }
+      reqWireDedup = clean.wire_dedup;
+      delete clean.wire_dedup;
+    }
+    let reqSection = null;
+    if (clean.section !== undefined) {
+      if (typeof clean.section !== 'string' || clean.section.trim() === '') {
+        return { error: { status: 'rejected', code: 'KDNA_ARGUMENT_INVALID', diagnostic: { flag: 'section', value: clean.section, reason: 'invalid_section' }, action_authorized: false } };
+      }
+      reqSection = clean.section.trim();
+      delete clean.section;
     }
     return {
       clean,
@@ -6213,6 +6979,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         target: reqTarget,
         maxInlineBrakeHops: reqMaxInlineBrakeHops,
         includeExamples: reqIncludeExamples,
+        cacheStable: reqCacheStable,
+        wireDedup: reqWireDedup,
+        section: reqSection,
       },
     };
   };
@@ -6225,13 +6994,39 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     activeRenderContext = ctx;
     const isOverview = opts.overview === true;
     const useCompact = opts.compact !== undefined ? opts.compact : (options['--compact'] === true);
+    const cacheStable = opts.cacheStable !== undefined ? opts.cacheStable : defaultCacheStable;
+    const wireDedup = opts.wireDedup !== undefined ? opts.wireDedup : defaultWireDedup;
     const budgetStrategy = opts.budgetStrategy ?? defaultBudgetStrategy;
     const limit = opts.outputBudgetLimit !== undefined ? opts.outputBudgetLimit : projectedOutputBudgetLimit;
     const target = opts.target ?? undefined;
     const maxInlineBrakeHops = opts.maxInlineBrakeHops !== undefined ? opts.maxInlineBrakeHops : defaultMaxInlineBrakeHops;
-    const includeHandles = opts.includeHandles !== undefined ? opts.includeHandles : (target ? false : true);
+    const includeHandles = cacheStable ? false : (opts.includeHandles !== undefined ? opts.includeHandles : (target ? false : true));
     const includeExamples = opts.includeExamples !== undefined ? opts.includeExamples : (options['--include-examples'] === true);
     const rawMode = rawResult?.envelope?.mode ?? (Array.isArray(result?.content?.catalog) ? 'catalog' : undefined);
+    const realRequestId = rawResult?.envelope?.request_id ?? result?.fingerprint?.request_id ?? result?.request_id ?? ('cli:' + randomUUID());
+    const realSnapshotId = rawResult?.envelope?.snapshot_id ?? result?.fingerprint?.snapshot_id ?? result?.snapshot_id ?? viewObj?.snapshot_id ?? null;
+    const emitReadPayload = async (serializedText, receiptMeta = null) => {
+      if (receiptOutPath && receiptMeta) {
+        const recObj = buildSingleAssetReceipt({
+          requestId: realRequestId,
+          snapshotId: realSnapshotId,
+          mode: receiptMeta.mode,
+          cacheStable,
+          catalogDigest: receiptMeta.catalogDigest,
+          viewObj,
+          rawResult,
+          shownObj: receiptMeta.shownObj,
+        });
+        const recWrite = await writeReadReceiptIfEnabled(recObj);
+        if (!recWrite.ok) {
+          projectedBudgetExceeded = true;
+          await emitResult(recWrite.rejection, renderReadHuman);
+          return false;
+        }
+      }
+      await write(serializedText);
+      return true;
+    };
     const getSelectedIds = () => {
       const sel = rawResult?.envelope?.content?.selected ?? result?.content?.selected;
       if (Array.isArray(sel?.judgment_ids)) return sel.judgment_ids.filter(id => typeof id === 'string');
@@ -6257,23 +7052,24 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       if (humanOutput) {
         let ovObj;
         try {
-          ovObj = compactView.projectAssetOverview(rawResult, { includeHandles });
+          ovObj = compactView.projectAssetOverview(rawResult, { includeHandles, cacheStable });
         } catch (err) {
           projectedBudgetExceeded = true;
           await write(renderReadHuman(buildProjectedBudgetRejection(err, limit, budgetStrategy, 'overview'), { noWrap }) + '\n');
           return;
         }
-        let rendered = renderReadHuman(ovObj, { noWrap, context: ctx }) + '\n';
+        let rendered = renderReadHuman(ovObj, { noWrap, context: ctx, cacheStable }) + '\n';
         if (limit !== null && Buffer.byteLength(rendered, 'utf8') > limit) {
           if (budgetStrategy === 'degrade') {
             let probe = limit;
             let fitted = null;
+            let fittedObj = null;
             let lastErr = null;
             for (let step = 0; step < 4; step++) {
               try {
-                const degOv = compactView.projectAssetOverview(rawResult, { maxBytes: probe, budgetStrategy: 'degrade', includeHandles: false });
-                const cand = renderReadHuman(degOv, { noWrap, context: ctx }) + '\n';
-                if (Buffer.byteLength(cand, 'utf8') <= limit) { fitted = cand; break; }
+                const degOv = compactView.projectAssetOverview(rawResult, { maxBytes: probe, budgetStrategy: 'degrade', includeHandles: false, cacheStable });
+                const cand = renderReadHuman(degOv, { noWrap, context: ctx, cacheStable }) + '\n';
+                if (Buffer.byteLength(cand, 'utf8') <= limit) { fitted = cand; fittedObj = degOv; break; }
                 probe = Math.max(0, Math.floor(probe * (limit / Buffer.byteLength(cand, 'utf8')) * 0.92));
               } catch (err) {
                 lastErr = err;
@@ -6281,7 +7077,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
               }
             }
             if (fitted !== null) {
-              await write(fitted);
+              await emitReadPayload(fitted, { mode: 'overview', shownObj: fittedObj });
               return;
             }
             projectedBudgetExceeded = true;
@@ -6297,7 +7093,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           await write(renderReadHuman(buildProjectedBudgetRejection({ requiredBytes: outBytes }, limit, 'strict', 'overview'), { noWrap }) + '\n');
           return;
         }
-        await write(rendered);
+        await emitReadPayload(rendered, { mode: 'overview', shownObj: ovObj });
         return;
       }
       const run = runUpstreamWithBudget({
@@ -6305,6 +7101,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           ...(innerMax !== undefined ? { maxBytes: innerMax } : {}),
           budgetStrategy: innerStrat,
           includeHandles,
+          cacheStable,
         }),
         decorate: obj => decorateJson(obj, { overview: true, modeOverride: 'overview' }),
         limit,
@@ -6315,7 +7112,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         await emit(buildProjectedBudgetRejection(run.err, limit, budgetStrategy, 'overview'));
         return;
       }
-      await write(JSON.stringify(run.payload) + '\n');
+      await emitReadPayload(JSON.stringify(run.payload) + '\n', { mode: 'overview', shownObj: run.payload });
       return;
     }
 
@@ -6323,14 +7120,18 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     const selectedExamples = (includeExamples && isExactSelection)
       ? collectSelectedExamplesFromView(viewObj, getSelectedIds())
       : [];
+    const isSuccessfulRead = ['ready', 'catalog_only'].includes(result?.status ?? result?.envelope?.status);
+    const receiptMode = target ? 'expand' : (rawMode ?? (Array.isArray(result?.content?.catalog) ? 'catalog' : 'exact_selection'));
 
     if (humanOutput) {
       let baseRenderSource = result;
-      if ((target || maxInlineBrakeHops !== undefined) && view === 'body' && result?.view === 'body' && compactView) {
+      if ((target || maxInlineBrakeHops !== undefined || wireDedup) && view === 'body' && result?.view === 'body' && compactView) {
         try {
           baseRenderSource = compactView.compactReadResult(result, {
             ...(target ? { target } : {}),
             includeHandles: false,
+            cacheStable,
+            ...(wireDedup && !target ? { wireDedup: true } : {}),
             ...(maxInlineBrakeHops !== undefined ? { maxInlineBrakeHops } : {}),
             ...(limit !== null && budgetStrategy === 'degrade' && selectedExamples.length === 0 ? { maxBytes: limit, budgetStrategy: 'degrade' } : {}),
             envelope: rawResult?.envelope,
@@ -6347,7 +7148,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       let renderCtx = ctx;
       if (selectedExamples.length > 0 && view === 'body' && result?.view === 'body') {
         const inlinedIds = new Set(selectedExamples.map(e => e.id).filter(Boolean));
-        renderSource = baseRenderSource?.compact
+        renderSource = (baseRenderSource?.compact || baseRenderSource?.wire)
           ? injectSelectedExamplesIntoCompact(baseRenderSource, selectedExamples)
           : injectSelectedExamplesIntoBody(baseRenderSource, selectedExamples);
         if (ctx.deferredSummary) {
@@ -6357,22 +7158,23 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           else renderCtx.deferredSummary = pruned;
         }
       }
-      const rendered = renderReadHuman(renderSource, { noWrap, context: renderCtx }) + '\n';
-      if (limit !== null && ['ready', 'catalog_only'].includes(result?.status ?? result?.envelope?.status)) {
+      const rendered = renderReadHuman(renderSource, { noWrap, context: renderCtx, cacheStable }) + '\n';
+      if (limit !== null && isSuccessfulRead) {
         const outBytes = Buffer.byteLength(rendered, 'utf8');
         if (outBytes > limit) {
           if (budgetStrategy === 'degrade' && view === 'body' && result?.view === 'body') {
             // Drop --include-examples FIRST before degrading judgment bodies!
             if (selectedExamples.length > 0) {
-              const noExRendered = renderReadHuman(baseRenderSource, { noWrap, context: ctx }) + '\n';
+              const noExRendered = renderReadHuman(baseRenderSource, { noWrap, context: ctx, cacheStable }) + '\n';
               if (Buffer.byteLength(noExRendered, 'utf8') <= limit) {
-                await write(noExRendered);
+                await emitReadPayload(noExRendered, { mode: receiptMode, catalogDigest: baseRenderSource?.catalog_digest, shownObj: baseRenderSource });
                 return;
               }
             }
             if (compactView) {
               let probe = limit;
               let fitted = null;
+              let fittedObj = null;
               let lastErr = null;
               for (let step = 0; step < 4; step++) {
                 try {
@@ -6380,12 +7182,14 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
                     maxBytes: probe,
                     budgetStrategy: 'degrade',
                     includeHandles: false,
+                    cacheStable,
+                    ...(wireDedup && !target ? { wireDedup: true } : {}),
                     ...(target ? { target } : {}),
                     ...(maxInlineBrakeHops !== undefined ? { maxInlineBrakeHops } : {}),
                     envelope: rawResult?.envelope,
                   });
-                  const cand = renderReadHuman(deg, { noWrap, context: ctx }) + '\n';
-                  if (Buffer.byteLength(cand, 'utf8') <= limit) { fitted = cand; break; }
+                  const cand = renderReadHuman(deg, { noWrap, context: ctx, cacheStable }) + '\n';
+                  if (Buffer.byteLength(cand, 'utf8') <= limit) { fitted = cand; fittedObj = deg; break; }
                   probe = Math.max(0, Math.floor(probe * (limit / Buffer.byteLength(cand, 'utf8')) * 0.92));
                 } catch (err) {
                   lastErr = err;
@@ -6393,7 +7197,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
                 }
               }
               if (fitted !== null) {
-                await write(fitted);
+                await emitReadPayload(fitted, { mode: receiptMode, catalogDigest: fittedObj?.catalog_digest, shownObj: fittedObj });
                 return;
               }
               projectedBudgetExceeded = true;
@@ -6417,19 +7221,21 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           return;
         }
       }
-      await write(rendered);
+      await emitReadPayload(rendered, isSuccessfulRead ? { mode: receiptMode, catalogDigest: renderSource?.catalog_digest, shownObj: renderSource } : null);
       return;
     }
 
     let shown = result;
     const isProjectableBody = view === 'body' && result?.view === 'body' && ['ready', 'catalog_only'].includes(result.status);
-    if ((useCompact || target !== undefined || maxInlineBrakeHops !== undefined) && isProjectableBody) {
+    if ((useCompact || wireDedup || target !== undefined || maxInlineBrakeHops !== undefined) && isProjectableBody) {
       if (compactView) {
         const run = runUpstreamWithBudget({
           invoke: (innerMax, innerStrat, useEx) => compactView.compactReadResult(result, {
             ...(innerMax !== undefined ? { maxBytes: innerMax } : {}),
             budgetStrategy: innerStrat,
             includeHandles,
+            cacheStable,
+            ...(wireDedup && !target ? { wireDedup: true } : {}),
             ...(useEx ? { includeExamples: true } : {}),
             ...(target ? { target } : {}),
             ...(maxInlineBrakeHops !== undefined ? { maxInlineBrakeHops } : {}),
@@ -6446,7 +7252,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           await emit(buildProjectedBudgetRejection(run.err, limit, budgetStrategy, target ? 'expand' : 'compact'));
           return;
         }
-        await write(JSON.stringify(run.payload) + '\n');
+        await emitReadPayload(JSON.stringify(run.payload) + '\n', { mode: receiptMode, catalogDigest: run.payload?.catalog_digest, shownObj: run.payload });
         return;
       }
       try { shown = compactReadResult(result, { context: ctx }); } catch { shown = result; }
@@ -6456,6 +7262,12 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         ? injectSelectedExamplesIntoBody(result, selectedExamples)
         : result;
       shown = decorateJson(bodyWithEx, { modeOverride: rawMode });
+      if (cacheStable) {
+        shown = stripCacheStableBody(shown);
+        if (rawMode === 'catalog' && compactView && typeof compactView.sha256JcsDigest === 'function') {
+          shown.catalog_digest = compactView.sha256JcsDigest(shown);
+        }
+      }
       const bodyBytes = utf8JsonBytes(shown);
       if (limit !== null && bodyBytes > limit) {
         if (budgetStrategy === 'degrade') {
@@ -6471,10 +7283,11 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
               omitted: [{ tier: 4, fields: ['examples'] }],
               safety_floor_preserved: true,
             };
-            const noExDecorated = decorateJson(noExProbe, { modeOverride: rawMode });
+            let noExDecorated = decorateJson(noExProbe, { modeOverride: rawMode });
+            if (cacheStable) noExDecorated = stripCacheStableBody(noExDecorated);
             const noExBytes = convergeDiagnosticBytes(noExDecorated, { budgetBytes: limit, untruncatedBytes: bodyBytes });
             if (noExBytes <= limit) {
-              await write(JSON.stringify(noExDecorated) + '\n');
+              await emitReadPayload(JSON.stringify(noExDecorated) + '\n', { mode: receiptMode, catalogDigest: noExDecorated?.catalog_digest, shownObj: noExDecorated });
               return;
             }
           }
@@ -6484,6 +7297,8 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
                 ...(innerMax !== undefined ? { maxBytes: innerMax } : {}),
                 budgetStrategy: innerStrat,
                 includeHandles,
+                cacheStable,
+                ...(wireDedup ? { wireDedup: true } : {}),
                 ...(useEx ? { includeExamples: true } : {}),
                 ...(maxInlineBrakeHops !== undefined ? { maxInlineBrakeHops } : {}),
                 envelope: rawResult?.envelope,
@@ -6499,7 +7314,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
               await emit(buildProjectedBudgetRejection(run.err, limit, 'degrade', 'compact'));
               return;
             }
-            await write(JSON.stringify(run.payload) + '\n');
+            await emitReadPayload(JSON.stringify(run.payload) + '\n', { mode: receiptMode, catalogDigest: run.payload?.catalog_digest, shownObj: run.payload });
             return;
           }
         }
@@ -6509,12 +7324,15 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           return;
         }
       }
-      await write(JSON.stringify(shown) + '\n');
+      await emitReadPayload(JSON.stringify(shown) + '\n', { mode: receiptMode, catalogDigest: shown?.catalog_digest, shownObj: shown });
       return;
     }
 
     if (isProjectableBody) {
       shown = decorateJson(shown, { modeOverride: rawMode });
+    }
+    if (cacheStable && isSuccessfulRead) {
+      shown = stripCacheStableBody(shown);
     }
     const serialized = JSON.stringify(shown) + '\n';
     if (limit !== null && useCompact && ['ready', 'catalog_only'].includes(shown?.status)) {
@@ -6532,17 +7350,10 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         return;
       }
     }
-    await write(serialized);
+    await emitReadPayload(serialized, isSuccessfulRead ? { mode: receiptMode, catalogDigest: shown?.catalog_digest, shownObj: shown } : null);
   };
 
-  // ---- Multi-asset `--assets a.kdna,b.kdna` (explicit operator paths only, zero directory scanning) ----
-  const artifactDigestOf = (viewObj, rawResult = null) => {
-    const fromView = viewObj?.digests?.A?.observed;
-    if (typeof fromView === 'string' && fromView.length > 0) return fromView;
-    const fromEnv = rawResult?.envelope?.digests?.A?.observed;
-    if (typeof fromEnv === 'string' && fromEnv.length > 0) return fromEnv;
-    return null;
-  };
+  // ---- Multi-asset `--assets a.kdna,b.kdna` / `--batch-json` (explicit operator paths only, zero directory scanning) ----
   const computeSafeFileLabels = (rawPaths) => {
     const SENSITIVE_SINGLE_ROOTS = new Set([
       'tmp', 'var', 'root', 'etc', 'opt', 'usr', 'system', 'library', 'volumes', 'mnt', 'proc', 'sys', 'dev',
@@ -6637,8 +7448,8 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return labels;
   };
 
-  if (Array.isArray(options._assetFiles)) {
-    const assetFiles = options._assetFiles;
+  if (Array.isArray(options._assetFiles) || options['--batch-json'] !== undefined) {
+    const assetFiles = Array.isArray(options._assetFiles) ? options._assetFiles : [file];
     if (assetFiles.length === 0 || assetFiles.some(p => typeof p !== 'string' || p.trim() === '')) {
       return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--assets', value: options['--assets'] ?? '', reason: 'empty_asset_path', hint: 'Provide comma-separated or repeated regular .kdna file paths.' }, { human: humanOutput, commandName: 'read', noWrap });
     }
@@ -6727,25 +7538,35 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       return { cleaned, snapshotId: extracted.snapshotId };
     };
 
-    const buildBatchOverview = async (slots, budgetBytes, budgetStrategy, includeHandles) => {
-      const items = [];
-      const snapshotIds = [];
+    const buildBatchOverview = async (slots, budgetBytes, budgetStrategy, includeHandles, { cacheStable = false } = {}) => {
+      const records = [];
       let anyFailed = false;
       const rawBudget = budgetBytes > 0 ? Math.max(budgetBytes, RAW_PROJECTED_CEILING) : 0;
-      for (const slot of slots) {
+      for (let idx = 0; idx < slots.length; idx++) {
+        const slot = slots[idx];
         if (slot.error) {
           anyFailed = true;
           const cleanErr = stripVolatileDeep(slot.error, { stripHandles: true }).cleaned;
-          items.push({ file: slot.displayFile, ...cleanErr });
-          snapshotIds.push(null);
+          records.push({
+            origIndex: idx,
+            sortKey: ['', '', '', String(slot.displayFile ?? '')],
+            item: { file: slot.displayFile, ...cleanErr },
+            snapshotId: null,
+            receiptEntry: null,
+          });
           continue;
         }
         const res = await runSlotRead(slot, { request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: rawBudget, mode: 'whole_asset', selection: null, handle: null });
         if (res.code !== 0) {
           anyFailed = true;
           const cleanRes = stripVolatileDeep(res.result, { stripHandles: true }).cleaned;
-          items.push({ file: slot.displayFile, status: 'rejected', ...cleanRes });
-          snapshotIds.push(null);
+          records.push({
+            origIndex: idx,
+            sortKey: [String(slot.view?.asset?.asset_id ?? ''), String(slot.view?.asset?.asset_version ?? ''), String(slot.artifactDigest ?? ''), String(slot.displayFile ?? '')],
+            item: { file: slot.displayFile, status: 'rejected', ...cleanRes },
+            snapshotId: null,
+            receiptEntry: null,
+          });
           continue;
         }
         try {
@@ -6753,6 +7574,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             ...(budgetBytes > 0 ? { maxBytes: budgetBytes } : {}),
             budgetStrategy: budgetStrategy === 'degrade' ? 'degrade' : 'reject',
             includeHandles: false,
+            cacheStable: Boolean(cacheStable),
           });
           const observedDigest = slot.artifactDigest ?? artifactDigestOf(slot.view, res.raw);
           if (observedDigest && !slot.artifactDigest) slot.artifactDigest = observedDigest;
@@ -6761,34 +7583,78 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             : ov;
           const { cleaned: ovStatic, snapshotId: ovSnap } = stripVolatileDeep(ovDecorated, { stripHandles: true });
           const resolvedSnap = ovSnap ?? res.raw?.envelope?.snapshot_id ?? slot.view?.snapshot_id ?? null;
-          snapshotIds.push(resolvedSnap);
-          items.push({ file: slot.displayFile, ...(observedDigest ? { artifact_digest: observedDigest } : {}), ...ovStatic });
+          const attested = extractObservedAttested(slot.view, res.raw, ov);
+          const item = { file: slot.displayFile, ...(observedDigest ? { artifact_digest: observedDigest } : {}), ...ovStatic };
+          const assetMeta = slot.view?.asset ?? ov?.asset ?? {};
+          records.push({
+            origIndex: idx,
+            sortKey: [String(assetMeta.asset_id ?? ''), String(assetMeta.asset_version ?? ''), String(observedDigest ?? ''), String(slot.displayFile ?? '')],
+            item,
+            snapshotId: resolvedSnap,
+            receiptEntry: {
+              ...(assetMeta.asset_id ? { asset_id: assetMeta.asset_id } : {}),
+              ...(assetMeta.asset_uid ? { asset_uid: assetMeta.asset_uid } : {}),
+              ...(assetMeta.asset_version ? { asset_version: assetMeta.asset_version } : {}),
+              ...(observedDigest ? { artifact_digest: observedDigest } : {}),
+              ...(attested ? { attested } : {}),
+              ...(resolvedSnap ? { snapshot_id: resolvedSnap } : {}),
+              loaded_judgment_ids: [],
+            },
+          });
         } catch (err) {
           anyFailed = true;
           const cleanErr = stripVolatileDeep(buildProjectedBudgetRejection(err, budgetBytes, budgetStrategy, 'overview'), { stripHandles: true }).cleaned;
-          items.push({ file: slot.displayFile, ...cleanErr });
-          snapshotIds.push(null);
+          records.push({
+            origIndex: idx,
+            sortKey: [String(slot.view?.asset?.asset_id ?? ''), String(slot.view?.asset?.asset_version ?? ''), String(slot.artifactDigest ?? ''), String(slot.displayFile ?? '')],
+            item: { file: slot.displayFile, ...cleanErr },
+            snapshotId: null,
+            receiptEntry: null,
+          });
         }
       }
+      if (cacheStable) {
+        records.sort((a, b) => {
+          for (let i = 0; i < a.sortKey.length; i++) {
+            if (a.sortKey[i] < b.sortKey[i]) return -1;
+            if (a.sortKey[i] > b.sortKey[i]) return 1;
+          }
+          return a.origIndex - b.origIndex;
+        });
+      }
+      const items = records.map(r => r.item);
+      const snapshotIds = records.map(r => r.snapshotId);
+      const receiptAssets = records.map(r => r.receiptEntry).filter(Boolean);
+      const realRequestId = 'cli:' + randomUUID();
       const batchOmitted = [...new Set(items.flatMap(it => Array.isArray(it?.omitted_fields) ? it.omitted_fields : []))].sort();
       const batchTruncated = items.some(it => it?.truncated === true) || batchOmitted.length > 0;
+      const payload = {
+        ...(view === 'body' ? { precedence_notice: PRECEDENCE_NOTICE } : {}),
+        multi_asset: 'kdna.read.multi-overview/1',
+        status: anyFailed ? 'partial' : 'ready',
+        asset_count: items.length,
+        assets: items,
+        ...(view === 'body' ? {
+          truncated: batchTruncated,
+          omitted_fields: batchOmitted,
+          ...(batchTruncated ? { full_read_hint: 'Increase --budget or inspect individual assets with --mode exact_selection / --expand-target.' } : {}),
+        } : {}),
+        action_authorized: false,
+        ...(!cacheStable ? { request_id: realRequestId, snapshot_ids: snapshotIds } : {}),
+      };
+      const receiptObj = {
+        schema: READ_RECEIPT_SCHEMA,
+        ts: new Date(now()).toISOString(),
+        request_id: realRequestId,
+        snapshot_ids: snapshotIds,
+        mode: 'multi_overview',
+        cache_stable: Boolean(cacheStable),
+        assets: receiptAssets,
+      };
       return {
         code: anyFailed ? 1 : 0,
-        payload: {
-          ...(view === 'body' ? { precedence_notice: PRECEDENCE_NOTICE } : {}),
-          multi_asset: 'kdna.read.multi-overview/1',
-          status: anyFailed ? 'partial' : 'ready',
-          asset_count: items.length,
-          assets: items,
-          ...(view === 'body' ? {
-            truncated: batchTruncated,
-            omitted_fields: batchOmitted,
-            ...(batchTruncated ? { full_read_hint: 'Increase --budget or inspect individual assets with --mode exact_selection / --expand-target.' } : {}),
-          } : {}),
-          action_authorized: false,
-          request_id: 'cli:' + randomUUID(),
-          snapshot_ids: snapshotIds,
-        },
+        payload,
+        receiptObj,
       };
     };
 
@@ -6824,8 +7690,10 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       const pOpts = {
         compact: view === 'body',
         target: match.target,
-        includeHandles: directives.includeHandles ?? false,
+        includeHandles: directives.cacheStable ? false : (directives.includeHandles ?? false),
         budgetStrategy: directives.budgetStrategy,
+        cacheStable: directives.cacheStable,
+        wireDedup: false,
         outputBudgetLimit: targetBudget > 0 ? targetBudget : null,
       };
       projectedBudgetExceeded = false;
@@ -6845,154 +7713,495 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       return projectedBudgetExceeded ? Math.max(expRes.code, 1) : expRes.code;
     };
 
-    const MULTI_ASSET_SAFETY_GATE = compactView?.MULTI_ASSET_SAFETY_GATE
-      ?? 'Before returning selected_ids: [] across bound assets, scan every asset\'s catalog[] and catalog_routing_summary.asset_boundaries for safety, boundary, refusal, stop, or circuit-breaker entries; route any triggered safety entry by (asset_id, judgment_id) — plus artifact_digest when multiple bound assets share the same asset_id — instead of returning [].';
-    const DEFAULT_ABSTAIN_SAFETY_GATE = compactView?.CATALOG_ROUTING_GUIDANCE?.abstain_safety_gate
-      ?? 'Before returning selected_ids: [], scan catalog[] for safety, boundary, refusal, stop, or circuit-breaker entries; route any triggered safety entry instead of returning [].';
-    const DEFAULT_ZERO_SELECTION_STATES = Array.isArray(compactView?.CATALOG_ROUTING_GUIDANCE?.zero_selection_states)
-      ? [...compactView.CATALOG_ROUTING_GUIDANCE.zero_selection_states]
-      : ['out_of_domain', 'asset_metadata_only'];
-
-    const sanitizeStaticDeferredSummary = (summary) => {
-      if (!summary || typeof summary !== 'object') return summary;
-      const copy = { ...summary };
-      if (Array.isArray(copy.items)) {
-        copy.items = copy.items.map(it => {
-          if (!it || typeof it !== 'object') return it;
-          const cleanItem = { ...it };
-          delete cleanItem.handle_id;
-          return cleanItem;
-        });
-      }
-      return copy;
-    };
-
-    const buildBatchCatalog = async (slots, budgetBytes, { compact = false } = {}) => {
-      const items = [];
-      const snapshotIds = [];
-      let anyFailed = false;
-      let readyAssets = 0;
-      let totalJudgments = 0;
-      let totalConflicts = 0;
-      let totalQualifies = 0;
-      let totalBoundaries = 0;
-      let totalExceptions = 0;
-      const assetBoundariesSummary = [];
-
+    const buildBatchCatalog = async (slots, budgetBytes, { compact = false, cacheStable = false } = {}) => {
+      const entries = [];
+      const receiptLookup = new Map();
       for (const slot of slots) {
         if (slot.error) {
-          anyFailed = true;
           const cleanErr = stripVolatileDeep(slot.error, { stripHandles: true }).cleaned;
-          items.push({ file: slot.displayFile, ...cleanErr });
-          snapshotIds.push(null);
+          entries.push({ file: slot.file, status: 'rejected', ...cleanErr });
           continue;
         }
         const res = await runSlotRead(slot, { request_id: 'cli:' + randomUUID(), tuple: binding.tuple, budget_bytes: budgetBytes, mode: 'catalog', selection: null, handle: null });
         if (res.code !== 0) {
-          anyFailed = true;
           const cleanRes = stripVolatileDeep(res.result, { stripHandles: true }).cleaned;
-          items.push({ file: slot.displayFile, status: 'rejected', ...cleanRes });
+          entries.push({ file: slot.file, status: 'rejected', ...cleanRes });
+          continue;
+        }
+        const observedDigest = slot.artifactDigest ?? artifactDigestOf(slot.view, res.raw);
+        if (observedDigest && !slot.artifactDigest) slot.artifactDigest = observedDigest;
+        const resolvedSnap = res.result?.snapshot_id ?? res.result?.fingerprint?.snapshot_id ?? res.raw?.envelope?.snapshot_id ?? slot.view?.snapshot_id ?? null;
+        const attested = extractObservedAttested(slot.view, res.raw, null);
+        const assetMeta = slot.view?.asset ?? {};
+        const key = `${assetMeta.asset_id ?? ''}|${assetMeta.asset_version ?? ''}|${observedDigest ?? ''}`;
+        if (!receiptLookup.has(key)) {
+          receiptLookup.set(key, {
+            snapshotId: resolvedSnap,
+            receiptEntry: {
+              ...(assetMeta.asset_id ? { asset_id: assetMeta.asset_id } : {}),
+              ...(assetMeta.asset_uid ? { asset_uid: assetMeta.asset_uid } : {}),
+              ...(assetMeta.asset_version ? { asset_version: assetMeta.asset_version } : {}),
+              ...(observedDigest ? { artifact_digest: observedDigest } : {}),
+              ...(attested ? { attested } : {}),
+              ...(resolvedSnap ? { snapshot_id: resolvedSnap } : {}),
+              loaded_judgment_ids: [],
+            },
+          });
+        }
+        if (compact) {
+          entries.push({
+            file: slot.file,
+            view: res.result,
+            envelope: res.raw?.envelope,
+            ...(observedDigest ? { artifact_digest: observedDigest } : {}),
+            ...(resolvedSnap ? { snapshot_id: resolvedSnap } : {}),
+          });
+        } else {
+          const compactCat = compactView && typeof compactView.compactReadResult === 'function'
+            ? compactView.compactReadResult(res.result, { includeHandles: false, envelope: res.raw?.envelope, cacheStable: Boolean(cacheStable) })
+            : res.result;
+          const nonCompactEntry = compactCat && typeof compactCat === 'object' ? { ...compactCat } : compactCat;
+          if (nonCompactEntry && typeof nonCompactEntry === 'object') delete nonCompactEntry.compact;
+          entries.push({
+            file: slot.file,
+            compact: nonCompactEntry,
+            ...(observedDigest ? { artifact_digest: observedDigest } : {}),
+            ...(resolvedSnap ? { snapshot_id: resolvedSnap } : {}),
+          });
+        }
+      }
+      const realRequestId = 'cli:' + randomUUID();
+      const payload = compactView.composeMultiAssetCatalog(entries, {
+        requestId: realRequestId,
+        compact: Boolean(compact),
+        cacheStable: Boolean(cacheStable),
+        order: cacheStable ? 'deterministic' : 'preserve',
+        includeHandles: false,
+        includePrecedenceNotice: view === 'body',
+      });
+      const snapshotIds = [];
+      const receiptAssets = [];
+      for (const item of payload.assets ?? []) {
+        const status = item?.status;
+        if (status === 'rejected' || status === 'unavailable' || status === 'error') {
           snapshotIds.push(null);
           continue;
         }
-        const ctx = buildReadRenderContext(res.raw, slot.view);
-        const content = res.result?.content ?? res.result?.envelope?.content ?? {};
-        let compactCat = null;
-        if (compactView && typeof compactView.compactReadResult === 'function') {
-          try { compactCat = compactView.compactReadResult(res.result, { includeHandles: false, envelope: res.raw?.envelope, context: ctx }); } catch { compactCat = null; }
-        }
-        const hintMap = ctx.catalogRoutingHints ?? (compactView && typeof compactView.getCatalogRoutingHints === 'function' ? compactView.getCatalogRoutingHints(res.result) : null);
-        const catalogRows = Array.isArray(compactCat?.catalog) && compactCat.catalog.length
-          ? compactCat.catalog
-          : (Array.isArray(content.catalog) ? content.catalog.map(e => {
-            const h = hintMap && e?.judgment_id ? hintMap[e.judgment_id] : null;
-            const row = { judgment_id: e.judgment_id, focus: e.focus ?? null };
-            for (const key of ['when', 'section', 'has_conflict', 'has_qualify', 'has_boundary', 'has_exception']) {
-              if (e?.[key] !== undefined) row[key] = e[key];
-              else if (h?.[key] !== undefined) row[key] = h[key];
-            }
-            return row;
-          }) : []);
-        const routingSummary = compactCat?.catalog_routing_summary ?? content.catalog_routing_summary ?? ctx.catalogRoutingSummary ?? null;
-        const assetMeta = {
-          ...(compactCat?.asset ?? slot.view.asset ?? {}),
-          ...(ctx.displayName ? { display_name: ctx.displayName } : {}),
-        };
-        const observedDigest = slot.artifactDigest ?? artifactDigestOf(slot.view, res.raw);
-        if (observedDigest && !slot.artifactDigest) slot.artifactDigest = observedDigest;
-        const resolvedSnap = compactCat?.snapshot_id ?? res.result?.snapshot_id ?? res.raw?.envelope?.snapshot_id ?? slot.view?.snapshot_id ?? null;
-        snapshotIds.push(resolvedSnap);
-        readyAssets++;
-
-        totalJudgments += Number.isSafeInteger(routingSummary?.counts?.judgments) ? routingSummary.counts.judgments : catalogRows.length;
-        totalConflicts += Number.isSafeInteger(routingSummary?.counts?.conflict) ? routingSummary.counts.conflict : catalogRows.filter(r => r?.has_conflict === true).length;
-        totalQualifies += Number.isSafeInteger(routingSummary?.counts?.qualify) ? routingSummary.counts.qualify : catalogRows.filter(r => r?.has_qualify === true).length;
-        totalBoundaries += Number.isSafeInteger(routingSummary?.counts?.boundary) ? routingSummary.counts.boundary : catalogRows.filter(r => r?.has_boundary === true).length;
-        totalExceptions += Number.isSafeInteger(routingSummary?.counts?.exception) ? routingSummary.counts.exception : catalogRows.filter(r => r?.has_exception === true).length;
-        if (Array.isArray(routingSummary?.asset_boundaries) && routingSummary.asset_boundaries.length) {
-          assetBoundariesSummary.push({
-            ...(assetMeta.asset_id ? { asset_id: assetMeta.asset_id } : {}),
-            ...(observedDigest ? { artifact_digest: observedDigest } : {}),
-            boundaries: [...routingSummary.asset_boundaries],
-          });
-        }
-
-        // Prefix-cache invariant (F-10): zero request_id, snapshot_id, precedence_notice, or random handle_ids inside assets[]!
-        items.push({
-          file: slot.displayFile,
-          status: res.result?.status ?? res.result?.envelope?.status ?? 'catalog_only',
-          asset: assetMeta,
-          ...(observedDigest ? { artifact_digest: observedDigest } : {}),
-          ...(ctx.highestQuestion ? { highest_question: ctx.highestQuestion } : {}),
-          ...(Array.isArray(compactCat?.value_order) && compactCat.value_order.length ? { value_order: compactCat.value_order } : {}),
-          ...(ctx.sections?.length ? { sections: ctx.sections } : {}),
-          ...(routingSummary ? { catalog_routing_summary: routingSummary } : {}),
-          catalog: catalogRows,
-          ...(compact
-            ? (compactCat?.deferred_counts ? { deferred_counts: compactCat.deferred_counts } : {})
-            : (ctx.deferredSummary ? { deferred_summary: sanitizeStaticDeferredSummary(ctx.deferredSummary) } : {})),
-        });
+        const aid = item?.asset?.asset_id ?? item?.asset_id ?? '';
+        const ver = item?.asset?.asset_version ?? item?.asset_version ?? '';
+        const dig = item?.artifact_digest ?? item?.attested?.A ?? '';
+        const match = receiptLookup.get(`${aid}|${ver}|${dig}`);
+        snapshotIds.push(match?.snapshotId ?? null);
+        if (match?.receiptEntry) receiptAssets.push(match.receiptEntry);
       }
-      const batchCatOmitted = items.some(it => it?.deferred_summary?.truncated === true) ? ['deferred_summary.items'] : [];
-      const batchCatTruncated = batchCatOmitted.length > 0;
-      const crossAssetRoutingSummary = {
-        total_assets: items.length,
-        ready_assets: readyAssets,
-        counts: {
-          judgments: totalJudgments,
-          conflict: totalConflicts,
-          qualify: totalQualifies,
-          boundary: totalBoundaries,
-          exception: totalExceptions,
-        },
-        routing_guidance: {
-          abstain_safety_gate: DEFAULT_ABSTAIN_SAFETY_GATE,
-          multi_asset_safety_gate: MULTI_ASSET_SAFETY_GATE,
-          zero_selection_states: DEFAULT_ZERO_SELECTION_STATES,
-        },
-        ...(assetBoundariesSummary.length ? { asset_boundaries: assetBoundariesSummary } : {}),
+      const receiptObj = {
+        schema: READ_RECEIPT_SCHEMA,
+        ts: new Date(now()).toISOString(),
+        request_id: realRequestId,
+        snapshot_ids: snapshotIds,
+        mode: 'multi_catalog',
+        cache_stable: Boolean(cacheStable),
+        ...(typeof payload.catalog_digest === 'string' && payload.catalog_digest ? { catalog_digest: payload.catalog_digest } : {}),
+        assets: receiptAssets,
       };
       return {
-        code: anyFailed ? 1 : 0,
-        payload: {
-          ...(view === 'body' ? { precedence_notice: PRECEDENCE_NOTICE } : {}),
-          multi_asset: 'kdna.read.multi-catalog/1',
-          ...(compact ? { compact: compactView?.COMPACT_READ_CONTRACT ?? 'kdna.read.compact/1.2.0' } : {}),
-          status: anyFailed ? 'partial' : 'ready',
-          asset_count: items.length,
-          assets: items,
-          routing_summary: crossAssetRoutingSummary,
-          ...(view === 'body' ? {
-            truncated: batchCatTruncated,
-            omitted_fields: batchCatOmitted,
-            ...(batchCatTruncated ? { full_read_hint: 'Inspect individual assets with --mode exact_selection or --expand-target.' } : {}),
-          } : {}),
-          action_authorized: false,
-          request_id: 'cli:' + randomUUID(),
-          snapshot_ids: snapshotIds,
-        },
+        code: payload.status === 'ready' ? 0 : 1,
+        payload,
+        receiptObj,
       };
     };
+
+    const resolveSlotSection = (slot, rawSection) => {
+      const declNode = (slot.view?.ir?.nodes ?? []).find(n => n?.role === 'asset_declaration' && n.value);
+      const sections = extractReadingSections(declNode?.value?.extensions);
+      if (!sections.length) {
+        return {
+          error: {
+            status: 'rejected',
+            code: 'KDNA_SECTION_UNAVAILABLE',
+            reason: 'this asset declares no kdna.reading-sections/1 reading sections',
+            action_authorized: false,
+          },
+        };
+      }
+      const targetSec = String(rawSection ?? '').trim();
+      const matched = resolveSectionTarget(sections, targetSec);
+      if (!matched) {
+        return {
+          error: {
+            status: 'rejected',
+            code: 'KDNA_SECTION_UNKNOWN',
+            requested_section: targetSec,
+            available_sections: sections.map(s => ({ id: s.id, number: s.number, title: s.title, judgment_count: s.judgment_ids.length })),
+            action_authorized: false,
+          },
+        };
+      }
+      const known = (slot.view?.ir?.catalog ?? []).map(entry => entry.judgment_id);
+      const ordered = known.filter(id => matched.judgment_ids.includes(id));
+      if (ordered.length === 0) {
+        return {
+          error: {
+            status: 'rejected',
+            code: 'KDNA_SECTION_EMPTY',
+            requested_section: targetSec,
+            matched_section_id: matched.id,
+            action_authorized: false,
+          },
+        };
+      }
+      return { judgmentIds: ordered, matched };
+    };
+
+    if (options['--batch-json'] !== undefined) {
+      const batchSpecPath = options['--batch-json'];
+      let rawBatchBytes;
+      try {
+        if (batchSpecPath === '-') {
+          rawBatchBytes = await readBoundedStdin(stdin, 2 * 1024 * 1024, 'KDNA_AUTHORED_INPUT_INVALID', assertActive);
+        } else {
+          if (!isValidPathString(batchSpecPath)) {
+            return unavailable('KDNA_PATH_INVALID', { flag: '--batch-json', value: batchSpecPath }, { human: humanOutput, commandName: 'read', noWrap });
+          }
+          rawBatchBytes = await readBoundedFile(batchSpecPath, 2 * 1024 * 1024, 'KDNA_AUTHORED_INPUT_INVALID', assertActive);
+        }
+      } catch (error) {
+        return unavailable(error?.code ?? 'KDNA_AUTHORED_INPUT_INVALID', { flag: '--batch-json', value: batchSpecPath, reason: error?.reason ?? error?.message ?? 'unreadable_batch_json' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      let batchReq;
+      try { batchReq = parseJsonBytes(rawBatchBytes); }
+      catch {
+        return unavailable('KDNA_AUTHORED_INPUT_INVALID', { flag: '--batch-json', value: batchSpecPath, reason: 'malformed_json', hint: 'Pass a valid JSON object `{ "selections": [ ... ] }` to `--batch-json`.' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      if (!batchReq || typeof batchReq !== 'object' || Array.isArray(batchReq) || !Array.isArray(batchReq.selections)) {
+        return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--batch-json', reason: 'invalid_batch_json', hint: '`--batch-json` expects `{ "selections": [{ "asset_id"?, "artifact_digest"?, "judgment_ids" | "section" }], ... }`.' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      if (batchReq.selections.length === 0) {
+        return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--batch-json', reason: 'empty_selections', hint: '`--batch-json` requires a non-empty `selections` array with at least one selection entry.' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      if (batchReq.catalog_digest !== undefined && (typeof batchReq.catalog_digest !== 'string' || batchReq.catalog_digest.trim() === '')) {
+        return unavailable('KDNA_ARGUMENT_INVALID', { flag: 'catalog_digest', value: batchReq.catalog_digest, reason: 'invalid_catalog_digest' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      if (batchReq.wire_dedup !== undefined && typeof batchReq.wire_dedup !== 'boolean') {
+        return unavailable('KDNA_ARGUMENT_INVALID', { flag: 'wire_dedup', value: batchReq.wire_dedup, reason: 'invalid_wire_dedup' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      if (batchReq.cache_stable !== undefined && typeof batchReq.cache_stable !== 'boolean') {
+        return unavailable('KDNA_ARGUMENT_INVALID', { flag: 'cache_stable', value: batchReq.cache_stable, reason: 'invalid_cache_stable' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      if (batchReq.include_examples !== undefined && typeof batchReq.include_examples !== 'boolean') {
+        return unavailable('KDNA_ARGUMENT_INVALID', { flag: 'include_examples', value: batchReq.include_examples, reason: 'invalid_include_examples' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      if (batchReq.budget_bytes !== undefined && (!Number.isSafeInteger(batchReq.budget_bytes) || batchReq.budget_bytes < 0)) {
+        return unavailable('KDNA_ARGUMENT_INVALID', { flag: 'budget_bytes', value: batchReq.budget_bytes, reason: 'invalid_budget' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      if (batchReq.budget_strategy !== undefined && !['strict', 'degrade'].includes(batchReq.budget_strategy)) {
+        return unavailable('KDNA_ARGUMENT_INVALID', { flag: 'budget_strategy', value: batchReq.budget_strategy, reason: 'invalid_budget_strategy' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      const hasJsonInlineHops = batchReq.max_inline_brake_hops !== undefined;
+      const hasJsonShortHops = batchReq.max_brake_hops !== undefined;
+      if (hasJsonInlineHops && (!Number.isSafeInteger(batchReq.max_inline_brake_hops) || batchReq.max_inline_brake_hops < 1)) {
+        return unavailable('KDNA_ARGUMENT_INVALID', { flag: 'max_inline_brake_hops', value: batchReq.max_inline_brake_hops, reason: 'invalid_max_inline_brake_hops' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      if (hasJsonShortHops && (!Number.isSafeInteger(batchReq.max_brake_hops) || batchReq.max_brake_hops < 1)) {
+        return unavailable('KDNA_ARGUMENT_INVALID', { flag: 'max_brake_hops', value: batchReq.max_brake_hops, reason: 'invalid_max_brake_hops' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      if (hasJsonInlineHops && hasJsonShortHops && batchReq.max_inline_brake_hops !== batchReq.max_brake_hops) {
+        return unavailable('KDNA_FLAG_CONFLICT', { flags: ['max_inline_brake_hops', 'max_brake_hops'], reason: 'conflicting_max_brake_hops' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+      const batchWireDedup = options['--wire-dedup'] === true ? true : (batchReq.wire_dedup === true);
+      const batchCacheStable = options['--cache-stable'] === true ? true : (batchReq.cache_stable === true);
+      const batchIncludeExamples = options['--include-examples'] === true ? true : (batchReq.include_examples === true);
+      const batchMaxBrakeHops = defaultMaxInlineBrakeHops ?? batchReq.max_inline_brake_hops ?? batchReq.max_brake_hops;
+      const batchBudgetBytes = options['--budget'] !== undefined ? Number(options['--budget']) : batchReq.budget_bytes;
+      const batchBudgetStrategy = options['--budget-strategy'] !== undefined ? options['--budget-strategy'] : (batchReq.budget_strategy ?? 'strict');
+      const batchCatalogDigest = typeof batchReq.catalog_digest === 'string' && batchReq.catalog_digest.trim() ? batchReq.catalog_digest.trim() : undefined;
+
+      if (!compactView || typeof compactView.composeMultiAssetSelection !== 'function') {
+        return unavailable('KDNA_MODEL_VIEW_UNAVAILABLE', { reason: 'missing_compose_multi_asset_selection' }, { human: humanOutput, commandName: 'read', noWrap });
+      }
+
+      const slots = [];
+      const slotsByAssetId = new Map();
+      let firstProtectedErr = null;
+      let firstLoadErr = null;
+      for (let i = 0; i < assetFiles.length; i++) {
+        const slot = await loadAssetSlot(assetFiles[i], safeFileLabels[i]);
+        slots.push(slot);
+        if (slot.error) {
+          if (!firstLoadErr) firstLoadErr = slot.error;
+          const isProtErr = (typeof slot.error.code === 'string' && (slot.error.code.startsWith('KDNA_PASSWORD_') || slot.error.code.startsWith('PROTECTION_')))
+            || slot.error.stage === 'protected_admission';
+          if (!firstProtectedErr && isProtErr) firstProtectedErr = { file: slot.displayFile, ...slot.error };
+          continue;
+        }
+        const aid = slot.view?.asset?.asset_id;
+        if (aid) {
+          if (!slotsByAssetId.has(aid)) slotsByAssetId.set(aid, []);
+          slotsByAssetId.get(aid).push(slot);
+        }
+      }
+      const dedupeSlots = (list) => {
+        const seen = new Set();
+        const out = [];
+        for (const s of list) {
+          const k = s.artifactDigest || s.file;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          out.push(s);
+        }
+        return out;
+      };
+      const admittedSlots = slots.filter(s => !s.error);
+      const selectionEntries = [];
+      const receiptMetaLookup = new Map();
+
+      for (let idx = 0; idx < batchReq.selections.length; idx++) {
+        const sel = batchReq.selections[idx];
+        if (!sel || typeof sel !== 'object' || Array.isArray(sel)) {
+          return unavailable('KDNA_ARGUMENT_INVALID', { flag: `selections[${idx}]`, reason: 'selection_must_be_object' }, { human: humanOutput, commandName: 'read', noWrap });
+        }
+        const hasJids = sel.judgment_ids !== undefined;
+        const hasSec = sel.section !== undefined;
+        if (hasJids && hasSec) {
+          return unavailable('KDNA_FLAG_CONFLICT', { flags: [`selections[${idx}].judgment_ids`, `selections[${idx}].section`], reason: 'cannot_combine_section_and_judgment_id' }, { human: humanOutput, commandName: 'read', noWrap });
+        }
+        if (!hasJids && !hasSec) {
+          return unavailable('KDNA_ARGUMENT_INVALID', { flag: `selections[${idx}]`, reason: 'selection_requires_judgment_ids_or_section' }, { human: humanOutput, commandName: 'read', noWrap });
+        }
+        if (hasJids) {
+          if (!Array.isArray(sel.judgment_ids) || sel.judgment_ids.length === 0 || sel.judgment_ids.some(id => typeof id !== 'string' || id.trim() === '')) {
+            return unavailable('KDNA_ARGUMENT_INVALID', { flag: `selections[${idx}].judgment_ids`, reason: 'invalid_judgment_ids' }, { human: humanOutput, commandName: 'read', noWrap });
+          }
+          if (new Set(sel.judgment_ids).size !== sel.judgment_ids.length) {
+            return unavailable('KDNA_ARGUMENT_INVALID', { flag: `selections[${idx}].judgment_ids`, reason: 'duplicate_judgment_id' }, { human: humanOutput, commandName: 'read', noWrap });
+          }
+        }
+        if (hasSec && (typeof sel.section !== 'string' || sel.section.trim() === '')) {
+          return unavailable('KDNA_ARGUMENT_INVALID', { flag: `selections[${idx}].section`, reason: 'empty_section_id' }, { human: humanOutput, commandName: 'read', noWrap });
+        }
+        if (sel.asset_id !== undefined && (typeof sel.asset_id !== 'string' || sel.asset_id.trim() === '')) {
+          return unavailable('KDNA_ARGUMENT_INVALID', { flag: `selections[${idx}].asset_id`, reason: 'invalid_asset_id' }, { human: humanOutput, commandName: 'read', noWrap });
+        }
+        if (sel.asset_version !== undefined && (typeof sel.asset_version !== 'string' || sel.asset_version.trim() === '')) {
+          return unavailable('KDNA_ARGUMENT_INVALID', { flag: `selections[${idx}].asset_version`, reason: 'invalid_asset_version' }, { human: humanOutput, commandName: 'read', noWrap });
+        }
+        if (sel.artifact_digest !== undefined && (typeof sel.artifact_digest !== 'string' || sel.artifact_digest.trim() === '')) {
+          return unavailable('KDNA_ARGUMENT_INVALID', { flag: `selections[${idx}].artifact_digest`, reason: 'invalid_artifact_digest' }, { human: humanOutput, commandName: 'read', noWrap });
+        }
+
+        const targetAid = sel.asset_id ?? null;
+        const targetVer = sel.asset_version ?? null;
+        const targetDig = sel.artifact_digest ?? null;
+        let matchedSlot = null;
+        if (!targetAid && !targetDig) {
+          if (slots.length === 1) {
+            if (slots[0].error) {
+              selectionEntries.push({ file: slots[0].file, status: 'rejected', ...stripVolatileDeep(slots[0].error, { stripHandles: true }).cleaned });
+              continue;
+            }
+            matchedSlot = slots[0];
+          } else {
+            selectionEntries.push({
+              status: 'rejected',
+              code: 'KDNA_MULTI_ASSET_TARGET_REQUIRED',
+              available_asset_ids: [...slotsByAssetId.keys()],
+              action_authorized: false,
+            });
+            continue;
+          }
+        } else {
+          let candidates = targetAid ? (slotsByAssetId.get(targetAid) ?? []) : admittedSlots;
+          candidates = dedupeSlots(candidates);
+          if (targetVer) candidates = candidates.filter(s => s.view?.asset?.asset_version === targetVer);
+          if (targetDig) candidates = candidates.filter(s => (s.artifactDigest ?? artifactDigestOf(s.view)) === targetDig);
+          if (candidates.length === 0) {
+            if (firstProtectedErr) {
+              selectionEntries.push({ status: 'rejected', ...stripVolatileDeep(firstProtectedErr, { stripHandles: true }).cleaned });
+            } else if (admittedSlots.length === 0 && firstLoadErr) {
+              selectionEntries.push({ status: 'rejected', ...stripVolatileDeep(firstLoadErr, { stripHandles: true }).cleaned });
+            } else {
+              selectionEntries.push({
+                status: 'rejected',
+                code: 'KDNA_ASSET_ID_UNKNOWN',
+                ...(targetAid ? { requested_asset_id: targetAid } : {}),
+                ...(targetVer ? { requested_asset_version: targetVer } : {}),
+                ...(targetDig ? { requested_artifact_digest: targetDig } : {}),
+                available_asset_ids: [...slotsByAssetId.keys()],
+                available_artifact_digests: [...new Set(admittedSlots.map(s => s.artifactDigest ?? artifactDigestOf(s.view)).filter(Boolean))],
+                action_authorized: false,
+              });
+            }
+            continue;
+          }
+          if (candidates.length > 1) {
+            selectionEntries.push({
+              status: 'rejected',
+              code: 'KDNA_ASSET_AMBIGUOUS',
+              ...(targetAid ? { requested_asset_id: targetAid } : {}),
+              ...(targetVer ? { requested_asset_version: targetVer } : {}),
+              matching_count: candidates.length,
+              available_artifact_digests: [...new Set(candidates.map(s => s.artifactDigest ?? artifactDigestOf(s.view)).filter(Boolean))],
+              action_authorized: false,
+            });
+            continue;
+          }
+          matchedSlot = candidates[0];
+        }
+
+        let orderedIds;
+        if (hasSec) {
+          const secRes = resolveSlotSection(matchedSlot, sel.section);
+          if (secRes.error) {
+            selectionEntries.push({ file: matchedSlot.file, ...secRes.error });
+            continue;
+          }
+          orderedIds = secRes.judgmentIds;
+        } else {
+          const known = (matchedSlot.view?.ir?.catalog ?? []).map(e => e.judgment_id);
+          const missing = sel.judgment_ids.filter(id => !known.includes(id));
+          if (missing.length > 0) {
+            selectionEntries.push({
+              file: matchedSlot.file,
+              status: 'rejected',
+              code: 'KDNA_JUDGMENT_ID_UNKNOWN',
+              unknown_judgment_ids: missing,
+              catalog_judgment_ids: known,
+              action_authorized: false,
+            });
+            continue;
+          }
+          orderedIds = known.filter(id => sel.judgment_ids.includes(id));
+        }
+
+        const res = await runSlotRead(matchedSlot, {
+          request_id: 'cli:' + randomUUID(),
+          tuple: binding.tuple,
+          budget_bytes: RAW_PROJECTED_CEILING,
+          mode: 'exact_selection',
+          selection: {
+            asset_id: matchedSlot.view.asset.asset_id,
+            asset_version: matchedSlot.view.asset.asset_version,
+            judgment_ids: orderedIds,
+          },
+          handle: null,
+        });
+        if (res.code !== 0) {
+          selectionEntries.push({ file: matchedSlot.file, status: 'rejected', ...stripVolatileDeep(res.result, { stripHandles: true }).cleaned });
+          continue;
+        }
+        const observedDigest = matchedSlot.artifactDigest ?? artifactDigestOf(matchedSlot.view, res.raw);
+        if (observedDigest && !matchedSlot.artifactDigest) matchedSlot.artifactDigest = observedDigest;
+        const resolvedSnap = res.result?.snapshot_id ?? res.result?.fingerprint?.snapshot_id ?? res.raw?.envelope?.snapshot_id ?? matchedSlot.view?.snapshot_id ?? null;
+        const attested = extractObservedAttested(matchedSlot.view, res.raw, null);
+        const aid = matchedSlot.view.asset.asset_id;
+        const ver = matchedSlot.view.asset.asset_version;
+        const uid = matchedSlot.view.asset.asset_uid;
+        const lookupKey = `${aid ?? ''}|${ver ?? ''}|${observedDigest ?? ''}`;
+        if (!receiptMetaLookup.has(lookupKey)) {
+          receiptMetaLookup.set(lookupKey, { snapshotId: resolvedSnap, attested, asset_uid: uid });
+        }
+
+        if (batchIncludeExamples) {
+          const selEx = collectSelectedExamplesFromView(matchedSlot.view, orderedIds);
+          if (selEx.length > 0) {
+            const compBase = compactView.compactReadResult(res.result, {
+              includeHandles: batchCacheStable ? false : true,
+              includeExamples: true,
+              ...(batchMaxBrakeHops !== undefined ? { maxInlineBrakeHops: batchMaxBrakeHops } : {}),
+              envelope: res.raw?.envelope,
+              cacheStable: batchCacheStable,
+            });
+            const compWithEx = injectSelectedExamplesIntoCompact(compBase, selEx);
+            selectionEntries.push({
+              file: matchedSlot.file,
+              compact: compWithEx,
+              envelope: res.raw?.envelope,
+              ...(observedDigest ? { artifact_digest: observedDigest } : {}),
+              ...(resolvedSnap ? { snapshot_id: resolvedSnap } : {}),
+            });
+            continue;
+          }
+        }
+        selectionEntries.push({
+          file: matchedSlot.file,
+          view: res.result,
+          envelope: res.raw?.envelope,
+          ...(observedDigest ? { artifact_digest: observedDigest } : {}),
+          ...(resolvedSnap ? { snapshot_id: resolvedSnap } : {}),
+        });
+      }
+
+      const realRequestId = 'cli:' + randomUUID();
+      let payload;
+      try {
+        payload = compactView.composeMultiAssetSelection(selectionEntries, {
+          requestId: realRequestId,
+          order: batchCacheStable ? 'deterministic' : 'preserve',
+          includePrecedenceNotice: view === 'body',
+          wireDedup: batchWireDedup,
+          cacheStable: batchCacheStable,
+          ...(batchCatalogDigest ? { catalogDigest: batchCatalogDigest } : {}),
+          includeHandles: batchCacheStable ? false : true,
+          includeExamples: batchIncludeExamples,
+          ...(batchMaxBrakeHops !== undefined ? { maxInlineBrakeHops: batchMaxBrakeHops } : {}),
+          ...(batchBudgetBytes !== undefined ? { maxBytes: batchBudgetBytes } : {}),
+          budgetStrategy: batchBudgetStrategy === 'degrade' ? 'degrade' : 'reject',
+        });
+      } catch (err) {
+        if (err?.code === 'READ_BUDGET_INSUFFICIENT') {
+          await emitResult(buildProjectedBudgetRejection(err, batchBudgetBytes, batchBudgetStrategy, 'batch_selection'), renderReadHuman);
+          return 1;
+        }
+        throw err;
+      }
+
+      const receiptSnapshotIds = [];
+      const receiptAssets = [];
+      for (const item of payload.assets ?? []) {
+        const st = item?.status;
+        if (st === 'rejected' || st === 'unavailable' || st === 'error') {
+          receiptSnapshotIds.push(null);
+          continue;
+        }
+        const aid = item?.asset_id ?? item?.asset?.asset_id ?? '';
+        const ver = item?.asset_version ?? item?.asset?.asset_version ?? '';
+        const dig = item?.artifact_digest ?? item?.attested?.A ?? '';
+        const meta = receiptMetaLookup.get(`${aid}|${ver}|${dig}`);
+        receiptSnapshotIds.push(meta?.snapshotId ?? null);
+        const loadedIds = extractLoadedJudgmentIdsForReceipt(null, item, 'multi_selection');
+        receiptAssets.push({
+          ...(aid ? { asset_id: aid } : {}),
+          ...(meta?.asset_uid ? { asset_uid: meta.asset_uid } : {}),
+          ...(ver ? { asset_version: ver } : {}),
+          ...(dig ? { artifact_digest: dig } : {}),
+          ...(meta?.attested ? { attested: meta.attested } : {}),
+          ...(meta?.snapshotId ? { snapshot_id: meta.snapshotId } : {}),
+          loaded_judgment_ids: loadedIds,
+        });
+      }
+
+      if (payload.status === 'ready' && receiptOutPath) {
+        const receiptObj = {
+          schema: READ_RECEIPT_SCHEMA,
+          ts: new Date(now()).toISOString(),
+          request_id: realRequestId,
+          snapshot_ids: receiptSnapshotIds,
+          mode: 'multi_selection',
+          cache_stable: batchCacheStable,
+          ...(batchCatalogDigest ? { catalog_digest: batchCatalogDigest } : {}),
+          assets: receiptAssets,
+        };
+        const recWrite = await writeReadReceiptIfEnabled(receiptObj);
+        if (!recWrite.ok) {
+          await emitResult(recWrite.rejection, renderReadHuman);
+          return 1;
+        }
+      }
+
+      if (humanOutput) await write(renderReadHuman(payload, { noWrap, cacheStable: batchCacheStable }) + '\n');
+      else await write(JSON.stringify(payload) + '\n');
+      return payload.status === 'ready' ? 0 : 1;
+    }
 
     if (options['--session']) {
       const slots = [];
@@ -7026,7 +8235,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           const directives = extracted.directives;
           req = extracted.clean;
           const userReqBudget = Number.isSafeInteger(req.budget_bytes) ? req.budget_bytes : null;
-          const useReqProjBudget = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || directives.includeExamples === true || directives.target !== null || directives.maxInlineBrakeHops !== undefined || req.mode === 'overview') && view === 'body' && userReqBudget !== null && userReqBudget > 0;
+          const useReqProjBudget = (humanOutput || directives.compact || directives.wireDedup || directives.budgetStrategy === 'degrade' || directives.includeExamples === true || directives.target !== null || directives.maxInlineBrakeHops !== undefined || req.mode === 'overview') && view === 'body' && userReqBudget !== null && userReqBudget > 0;
           // Expand by handle_id across whichever allowlisted slot issued it.
           if (req.handle_id !== undefined) {
             if (req.mode !== 'expand' || (req.handle !== undefined && req.handle !== null)) {
@@ -7078,9 +8287,11 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             await present(res.result, res.raw, matchedSlot.view, {
               compact: directives.compact,
               budgetStrategy: directives.budgetStrategy,
-              includeHandles: directives.includeHandles ?? (effectiveTarget ? false : undefined),
+              includeHandles: directives.cacheStable ? false : (directives.includeHandles ?? (effectiveTarget ? false : undefined)),
               target: effectiveTarget,
               maxInlineBrakeHops: directives.maxInlineBrakeHops,
+              cacheStable: directives.cacheStable,
+              wireDedup: directives.wireDedup,
               outputBudgetLimit: useReqProjBudget ? userReqBudget : null,
             });
             code = Math.max(code, projectedBudgetExceeded ? Math.max(res.code, 1) : res.code);
@@ -7098,8 +8309,16 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           const targetAssetId = typeof req.asset_id === 'string' ? req.asset_id : (typeof req.selection?.asset_id === 'string' ? req.selection.asset_id : null);
           if (!targetAssetId && !targetArtifactDigest) {
             if (req.mode === 'catalog') {
-              const batch = await buildBatchCatalog(slots, Number.isSafeInteger(req.budget_bytes) ? req.budget_bytes : 1000000, { compact: Boolean(directives.compact) });
-              if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap }) + '\n');
+              const batch = await buildBatchCatalog(slots, Number.isSafeInteger(req.budget_bytes) ? req.budget_bytes : 1000000, { compact: Boolean(directives.compact), cacheStable: directives.cacheStable });
+              if (batch.code === 0 && receiptOutPath) {
+                const recWrite = await writeReadReceiptIfEnabled(batch.receiptObj);
+                if (!recWrite.ok) {
+                  await emitResult(recWrite.rejection, renderReadHuman);
+                  code = Math.max(code, 1);
+                  continue;
+                }
+              }
+              if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap, cacheStable: directives.cacheStable }) + '\n');
               else await emit(batch.payload);
               code = Math.max(code, batch.code);
               continue;
@@ -7109,9 +8328,18 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
                 slots,
                 Number.isSafeInteger(req.budget_bytes) ? req.budget_bytes : 1000000,
                 directives.budgetStrategy,
-                directives.includeHandles ?? true,
+                directives.cacheStable ? false : (directives.includeHandles ?? true),
+                { cacheStable: directives.cacheStable },
               );
-              if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap }) + '\n');
+              if (batch.code === 0 && receiptOutPath) {
+                const recWrite = await writeReadReceiptIfEnabled(batch.receiptObj);
+                if (!recWrite.ok) {
+                  await emitResult(recWrite.rejection, renderReadHuman);
+                  code = Math.max(code, 1);
+                  continue;
+                }
+              }
+              if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap, cacheStable: directives.cacheStable }) + '\n');
               else await emit(batch.payload);
               code = Math.max(code, batch.code);
               continue;
@@ -7200,10 +8428,25 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
               overview: true,
               budgetStrategy: directives.budgetStrategy,
               outputBudgetLimit: ovBudget > 0 ? ovBudget : null,
-              includeHandles: directives.includeHandles ?? true,
+              includeHandles: directives.cacheStable ? false : (directives.includeHandles ?? true),
+              cacheStable: directives.cacheStable,
             });
             code = Math.max(code, projectedBudgetExceeded ? Math.max(ovRes.code, 1) : ovRes.code);
             continue;
+          }
+          if (directives.section) {
+            const secRes = resolveSlotSection(slot, directives.section);
+            if (secRes.error) {
+              await emitResult(secRes.error, renderReadHuman);
+              code = Math.max(code, 1);
+              continue;
+            }
+            cleanReq.mode = 'exact_selection';
+            cleanReq.selection = {
+              asset_id: slot.view.asset.asset_id,
+              asset_version: targetVersion ?? slot.view.asset.asset_version,
+              judgment_ids: secRes.judgmentIds,
+            };
           }
           if (cleanReq.request_id === undefined) cleanReq.request_id = 'cli-session:' + randomUUID();
           if (cleanReq.tuple === undefined) cleanReq.tuple = binding.tuple;
@@ -7232,17 +8475,19 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
             }
           }
           const effSlotBudget = Number.isSafeInteger(cleanReq.budget_bytes) ? cleanReq.budget_bytes : null;
-          const slotUseProj = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || directives.includeExamples === true || directives.target !== null || directives.maxInlineBrakeHops !== undefined) && view === 'body' && effSlotBudget !== null && effSlotBudget > 0;
+          const slotUseProj = (humanOutput || directives.compact || directives.wireDedup || directives.budgetStrategy === 'degrade' || directives.includeExamples === true || directives.target !== null || directives.maxInlineBrakeHops !== undefined) && view === 'body' && effSlotBudget !== null && effSlotBudget > 0;
           if (slotUseProj) cleanReq.budget_bytes = Math.max(effSlotBudget, RAW_PROJECTED_CEILING);
           const res = await runSlotRead(slot, cleanReq);
           projectedBudgetExceeded = false;
           await present(res.result, res.raw, slot.view, {
             compact: directives.compact,
             budgetStrategy: directives.budgetStrategy,
-            includeHandles: directives.includeHandles,
+            includeHandles: directives.cacheStable ? false : directives.includeHandles,
             includeExamples: directives.includeExamples,
             target: directives.target ?? undefined,
             maxInlineBrakeHops: directives.maxInlineBrakeHops,
+            cacheStable: directives.cacheStable,
+            wireDedup: directives.wireDedup,
             outputBudgetLimit: slotUseProj ? effSlotBudget : null,
           });
           code = Math.max(code, projectedBudgetExceeded ? Math.max(res.code, 1) : res.code);
@@ -7269,9 +8514,16 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       const slots = [];
       for (let i = 0; i < assetFiles.length; i++) slots.push(await loadAssetSlot(assetFiles[i], safeFileLabels[i]));
       const batch = multiMode === 'overview'
-        ? await buildBatchOverview(slots, Number(multiBudgetText), defaultBudgetStrategy, false)
-        : await buildBatchCatalog(slots, Number(multiBudgetText), { compact: Boolean(options['--compact']) });
-      if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap }) + '\n');
+        ? await buildBatchOverview(slots, Number(multiBudgetText), defaultBudgetStrategy, false, { cacheStable: defaultCacheStable })
+        : await buildBatchCatalog(slots, Number(multiBudgetText), { compact: Boolean(options['--compact']), cacheStable: defaultCacheStable });
+      if (batch.code === 0 && receiptOutPath) {
+        const recWrite = await writeReadReceiptIfEnabled(batch.receiptObj);
+        if (!recWrite.ok) {
+          await emitResult(recWrite.rejection, renderReadHuman);
+          return 1;
+        }
+      }
+      if (humanOutput) await write(renderReadHuman(batch.payload, { noWrap, cacheStable: defaultCacheStable }) + '\n');
       else await emit(batch.payload);
       return batch.code;
     }
@@ -7536,6 +8788,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   async function runSingleOverview(reqBudget, directives, requestId = 'cli:' + randomUUID()) {
     const budget = Number.isSafeInteger(reqBudget) ? reqBudget : 1000000;
     const effectiveRaw = budget > 0 ? Math.max(budget, RAW_PROJECTED_CEILING) : 0;
+    const ovCacheStable = directives.cacheStable !== undefined ? directives.cacheStable : defaultCacheStable;
     return read(
       { request_id: requestId, tuple: binding.tuple, budget_bytes: effectiveRaw, mode: 'whole_asset', selection: null, handle: null },
       {
@@ -7543,7 +8796,8 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         presentOpts: {
           overview: true,
           budgetStrategy: directives.budgetStrategy,
-          includeHandles: directives.includeHandles ?? true,
+          includeHandles: ovCacheStable ? false : (directives.includeHandles ?? true),
+          cacheStable: ovCacheStable,
         },
       },
     );
@@ -7577,11 +8831,14 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       }, renderReadHuman);
       return 1;
     }
+    const expCacheStable = directives.cacheStable !== undefined ? directives.cacheStable : defaultCacheStable;
     const pOpts = {
       compact: view === 'body',
       target: match.target,
-      includeHandles: directives.includeHandles ?? false,
+      includeHandles: expCacheStable ? false : (directives.includeHandles ?? false),
       budgetStrategy: directives.budgetStrategy,
+      cacheStable: expCacheStable,
+      wireDedup: false,
     };
     if (match.status === 'inline' && singleWholeRawCache) {
       projectedBudgetExceeded = false;
@@ -7635,6 +8892,56 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           const rid = typeof request.request_id === 'string' && request.request_id ? request.request_id : ('cli:' + randomUUID());
           code = Math.max(code, await runSingleOverview(request.budget_bytes, directives, rid));
           continue;
+        }
+        if (directives.section) {
+          const loadFail = await ensureRetained('whole_asset');
+          if (loadFail !== null) {
+            code = Math.max(code, loadFail);
+            continue;
+          }
+          const declNode = (retainedView?.ir?.nodes ?? []).find(n => n?.role === 'asset_declaration' && n.value);
+          const sections = extractReadingSections(declNode?.value?.extensions);
+          if (!sections.length) {
+            await emitResult({
+              status: 'rejected',
+              code: 'KDNA_SECTION_UNAVAILABLE',
+              reason: 'this asset declares no kdna.reading-sections/1 reading sections',
+              action_authorized: false,
+            }, renderReadHuman);
+            code = Math.max(code, 1);
+            continue;
+          }
+          const matched = resolveSectionTarget(sections, directives.section);
+          if (!matched) {
+            await emitResult({
+              status: 'rejected',
+              code: 'KDNA_SECTION_UNKNOWN',
+              requested_section: directives.section,
+              available_sections: sections.map(s => ({ id: s.id, number: s.number, title: s.title, judgment_count: s.judgment_ids.length })),
+              action_authorized: false,
+            }, renderReadHuman);
+            code = Math.max(code, 1);
+            continue;
+          }
+          const known = retainedView.ir.catalog.map(entry => entry.judgment_id);
+          const ordered = known.filter(id => matched.judgment_ids.includes(id));
+          if (ordered.length === 0) {
+            await emitResult({
+              status: 'rejected',
+              code: 'KDNA_SECTION_EMPTY',
+              requested_section: directives.section,
+              matched_section_id: matched.id,
+              action_authorized: false,
+            }, renderReadHuman);
+            code = Math.max(code, 1);
+            continue;
+          }
+          request.mode = 'exact_selection';
+          request.selection = {
+            asset_id: retainedView.asset.asset_id,
+            asset_version: retainedView.asset.asset_version,
+            judgment_ids: ordered,
+          };
         }
         let expandedByHandleId = false;
         let resolvedHandleTarget = null;
@@ -7710,17 +9017,19 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         }
         const effectiveTarget = directives.target ?? ((expandedByHandleId && directives.compact) ? (resolvedHandleTarget ?? undefined) : undefined);
         const userReqBudget = Number.isSafeInteger(request.budget_bytes) ? request.budget_bytes : null;
-        const useReqProjBudget = (humanOutput || directives.compact || directives.budgetStrategy === 'degrade' || directives.includeExamples === true || effectiveTarget !== undefined || directives.maxInlineBrakeHops !== undefined) && view === 'body' && userReqBudget !== null && userReqBudget > 0;
+        const useReqProjBudget = (humanOutput || directives.compact || directives.wireDedup || directives.budgetStrategy === 'degrade' || directives.includeExamples === true || effectiveTarget !== undefined || directives.maxInlineBrakeHops !== undefined) && view === 'body' && userReqBudget !== null && userReqBudget > 0;
         const effectiveReq = useReqProjBudget ? { ...request, budget_bytes: Math.max(userReqBudget, RAW_PROJECTED_CEILING) } : request;
         code = Math.max(code, await read(effectiveReq, {
           outputBudgetLimit: useReqProjBudget ? userReqBudget : null,
           presentOpts: {
             compact: directives.compact,
             budgetStrategy: directives.budgetStrategy,
-            includeHandles: directives.includeHandles ?? (effectiveTarget ? false : undefined),
+            includeHandles: directives.cacheStable ? false : (directives.includeHandles ?? (effectiveTarget ? false : undefined)),
             includeExamples: directives.includeExamples,
             target: effectiveTarget,
             maxInlineBrakeHops: directives.maxInlineBrakeHops,
+            cacheStable: directives.cacheStable,
+            wireDedup: directives.wireDedup,
           },
         }));
       }
@@ -7750,14 +9059,14 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
   // For projected human/compact/degrade/overview/expand-target/include-examples body reads, fetch
   // from Core under a strict DoS raw ceiling while bounding actual projected output to caller's budget.
   const includeExamplesFlag = options['--include-examples'] === true;
-  const useProjectedBudget = (humanOutput || options['--compact'] === true || defaultBudgetStrategy === 'degrade' || includeExamplesFlag || defaultMaxInlineBrakeHops !== undefined || mode === 'overview' || expandTargetSpec !== null) && view === 'body' && userBudget > 0;
+  const useProjectedBudget = (humanOutput || options['--compact'] === true || defaultWireDedup || defaultBudgetStrategy === 'degrade' || includeExamplesFlag || defaultMaxInlineBrakeHops !== undefined || mode === 'overview' || expandTargetSpec !== null) && view === 'body' && userBudget > 0;
   const effectiveRawBudget = useProjectedBudget ? Math.max(userBudget, RAW_PROJECTED_CEILING) : userBudget;
   const readBudgetOpts = useProjectedBudget
-    ? { outputBudgetLimit: userBudget, presentOpts: { budgetStrategy: defaultBudgetStrategy, maxInlineBrakeHops: defaultMaxInlineBrakeHops, includeExamples: includeExamplesFlag } }
-    : { presentOpts: { budgetStrategy: defaultBudgetStrategy, maxInlineBrakeHops: defaultMaxInlineBrakeHops, includeExamples: includeExamplesFlag } };
+    ? { outputBudgetLimit: userBudget, presentOpts: { budgetStrategy: defaultBudgetStrategy, maxInlineBrakeHops: defaultMaxInlineBrakeHops, includeExamples: includeExamplesFlag, cacheStable: defaultCacheStable, wireDedup: defaultWireDedup } }
+    : { presentOpts: { budgetStrategy: defaultBudgetStrategy, maxInlineBrakeHops: defaultMaxInlineBrakeHops, includeExamples: includeExamplesFlag, cacheStable: defaultCacheStable, wireDedup: defaultWireDedup } };
 
   if (expandTargetSpec) {
-    return runSingleExpandTarget(expandTargetSpec, userBudget, { budgetStrategy: defaultBudgetStrategy, includeHandles: false });
+    return runSingleExpandTarget(expandTargetSpec, userBudget, { budgetStrategy: defaultBudgetStrategy, includeHandles: false, cacheStable: defaultCacheStable });
   }
   if (mode === 'expand') {
     return unavailable('KDNA_ARGUMENT_INVALID', { flag: '--mode', value: 'expand', reason: 'expand_requires_target_or_session', hint: `--mode expand requires --expand-target <kind>:<id> for one-shot reads, or --session for handle-based expansion. Valid --mode values: ${READ_MODES.join(', ')}.` }, { human: humanOutput, commandName: 'read', noWrap });
@@ -7768,7 +9077,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     return unavailable('KDNA_ARGUMENT_INVALID', { flag: badSelFlag, value: options[badSelFlag], reason: 'selection_flag_not_allowed_for_mode', hint: `${badSelFlag} only applies to --mode exact_selection.` }, { human: humanOutput, commandName: 'read', noWrap });
   }
   if (mode === 'overview') {
-    return runSingleOverview(userBudget, { budgetStrategy: defaultBudgetStrategy, includeHandles: true });
+    return runSingleOverview(userBudget, { budgetStrategy: defaultBudgetStrategy, includeHandles: defaultCacheStable ? false : true, cacheStable: defaultCacheStable });
   }
 
   // Single-step full read (`--all`): read catalog first via @aikdna/kdna-read, enforce
@@ -7846,11 +9155,13 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     let basis = view;
     if (humanOutput) {
       let humanSource = selProjected;
-      if (defaultMaxInlineBrakeHops !== undefined && isProjectableBodyAll && compactView) {
+      if ((defaultMaxInlineBrakeHops !== undefined || defaultWireDedup) && isProjectableBodyAll && compactView) {
         try {
           humanSource = compactView.compactReadResult(selProjected, {
             includeHandles: false,
-            maxInlineBrakeHops: defaultMaxInlineBrakeHops,
+            cacheStable: defaultCacheStable,
+            ...(defaultWireDedup ? { wireDedup: true } : {}),
+            ...(defaultMaxInlineBrakeHops !== undefined ? { maxInlineBrakeHops: defaultMaxInlineBrakeHops } : {}),
             envelope: singleDeliveredRaw?.envelope,
           });
         } catch {
@@ -7859,17 +9170,19 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       }
       const renderCtx = buildReadRenderContext(singleDeliveredRaw, retainedView);
       if (allSelectedExamples.length > 0 && isProjectableBodyAll) {
-        humanSource = humanSource?.compact
+        humanSource = (humanSource?.compact || humanSource?.wire)
           ? injectSelectedExamplesIntoCompact(humanSource, allSelectedExamples)
           : injectSelectedExamplesIntoBody(humanSource, allSelectedExamples);
       }
-      const renderedHuman = renderReadHuman(humanSource, { noWrap, context: renderCtx }) + '\n';
+      const renderedHuman = renderReadHuman(humanSource, { noWrap, context: renderCtx, cacheStable: defaultCacheStable }) + '\n';
       projectedBytes = Buffer.byteLength(renderedHuman, 'utf8');
       basis = 'human';
-    } else if ((useCompactAll || defaultMaxInlineBrakeHops !== undefined) && isProjectableBodyAll) {
+    } else if ((useCompactAll || defaultWireDedup || defaultMaxInlineBrakeHops !== undefined) && isProjectableBodyAll) {
       if (compactView) {
         let compBase = compactView.compactReadResult(selProjected, {
-          includeHandles: true,
+          includeHandles: defaultCacheStable ? false : true,
+          cacheStable: defaultCacheStable,
+          ...(defaultWireDedup ? { wireDedup: true } : {}),
           ...(includeExamplesFlag ? { includeExamples: true } : {}),
           ...(defaultMaxInlineBrakeHops !== undefined ? { maxInlineBrakeHops: defaultMaxInlineBrakeHops } : {}),
           envelope: singleDeliveredRaw?.envelope,
@@ -7881,7 +9194,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           viewObj: retainedView,
         });
         projectedBytes = Buffer.byteLength(JSON.stringify(compForMeasure) + '\n', 'utf8');
-        basis = 'compact';
+        basis = defaultWireDedup ? 'wire' : 'compact';
       } else {
         const renderCtx = buildReadRenderContext(singleDeliveredRaw, retainedView);
         let fallbackCompact = selProjected;
@@ -7899,11 +9212,12 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       const bodyWithEx = allSelectedExamples.length > 0
         ? injectSelectedExamplesIntoBody(selProjected, allSelectedExamples)
         : selProjected;
-      const bodyDecorated = attachTruncationMetadata(withPrecedenceNotice(bodyWithEx), {
+      let bodyDecorated = attachTruncationMetadata(withPrecedenceNotice(bodyWithEx), {
         mode: 'exact_selection',
         rawResult: singleDeliveredRaw,
         viewObj: retainedView,
       });
+      if (defaultCacheStable) bodyDecorated = stripCacheStableBody(bodyDecorated);
       let bodySerialized = JSON.stringify(bodyDecorated) + '\n';
       basis = 'body';
       if (
@@ -7917,7 +9231,9 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
           invoke: (innerMax, innerStrat, useEx) => compactView.compactReadResult(selProjected, {
             ...(innerMax !== undefined ? { maxBytes: innerMax } : {}),
             budgetStrategy: innerStrat,
-            includeHandles: true,
+            includeHandles: defaultCacheStable ? false : true,
+            cacheStable: defaultCacheStable,
+            ...(defaultWireDedup ? { wireDedup: true } : {}),
             ...(useEx ? { includeExamples: true } : {}),
             envelope: singleDeliveredRaw?.envelope,
           }),
@@ -7985,9 +9301,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       return 1;
     }
     const targetSec = options['--section'].trim();
-    const matched = sections.find(s => s.id === targetSec)
-      ?? sections.find(s => s.number === targetSec)
-      ?? sections.find(s => s.title === targetSec);
+    const matched = resolveSectionTarget(sections, targetSec);
     if (!matched) {
       await emitResult({
         status: 'rejected',
@@ -8000,6 +9314,16 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
     }
     const known = retainedView.ir.catalog.map(entry => entry.judgment_id);
     const ordered = known.filter(id => matched.judgment_ids.includes(id));
+    if (ordered.length === 0) {
+      await emitResult({
+        status: 'rejected',
+        code: 'KDNA_SECTION_EMPTY',
+        requested_section: targetSec,
+        matched_section_id: matched.id,
+        action_authorized: false,
+      }, renderReadHuman);
+      return 1;
+    }
     return read({
       request_id: 'cli:' + randomUUID(),
       tuple: binding.tuple,

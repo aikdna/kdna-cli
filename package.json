@@ -1,6 +1,6 @@
 {
   "name": "@aikdna/kdna-cli",
-  "version": "0.49.2",
+  "version": "0.50.0",
   "description": "Official KDNA CLI: author (init, validate-input, create), selectively read (--mode catalog|exact_selection, --compact, --format human), password-protect/unprotect (protect, unprotect), and diff .kdna judgment assets offline with no account required.",
   "type": "commonjs",
   "bin": {
@@ -77,8 +77,8 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@aikdna/kdna-core": "0.39.2",
-    "@aikdna/kdna-read": "0.15.2"
+    "@aikdna/kdna-core": "0.39.3",
+    "@aikdna/kdna-read": "0.16.0"
   },
   "directories": {
     "doc": "docs",

@@ -41,7 +41,7 @@ async function publishVerified({
     'publisher retained artifact digest mismatch',
   );
   const manifest = JSON.parse(read(manifestPath).toString('utf8'));
-  const versions = { '@aikdna/kdna-cli': '0.49.2' };
+  const versions = { '@aikdna/kdna-cli': '0.50.0' };
   assert(
     Object.hasOwn(versions, manifest.name) &&
       manifest.version === versions[manifest.name] &&

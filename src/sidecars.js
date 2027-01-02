@@ -10,6 +10,19 @@
 
 const ATTRIBUTION_SCHEMA = 'kdna.attribution/1.0.0';
 const PROPOSAL_SCHEMA = 'kdna.proposal/1.0.0';
+const READ_RECEIPT_SCHEMA = 'kdna.read.receipt/1.0.0';
+
+const READ_RECEIPT_MODES = Object.freeze([
+  'catalog',
+  'overview',
+  'exact_selection',
+  'whole_asset',
+  'expand',
+  'multi_catalog',
+  'multi_overview',
+  'multi_selection',
+]);
+const READ_RECEIPT_MODE_SET = new Set(READ_RECEIPT_MODES);
 
 const CLAIM_BASES = Object.freeze(['model_self_reported', 'user_confirmed']);
 const CLAIM_BASIS_SET = new Set(CLAIM_BASES);
@@ -127,11 +140,207 @@ function bumpPatchSemver(versionText) {
 
 // ---- Extract Deterministic Facts from T_read Receipts -------------------------------
 
-function extractSingleReceiptFacts(rec) {
+const ALLOWED_READ_RECEIPT_TOP_KEYS = new Set([
+  'schema',
+  'ts',
+  'request_id',
+  'snapshot_id',
+  'snapshot_ids',
+  'mode',
+  'cache_stable',
+  'catalog_digest',
+  'assets',
+]);
+
+const ALLOWED_READ_RECEIPT_ASSET_KEYS = new Set([
+  'asset_id',
+  'asset_uid',
+  'asset_version',
+  'artifact_digest',
+  'attested',
+  'snapshot_id',
+  'loaded_judgment_ids',
+]);
+
+const ALLOWED_ATTESTED_KEYS = new Set(['A', 'C', 'E']);
+
+function validateReadReceipt(rec) {
+  const diags = [];
+  if (!isObj(rec)) {
+    return {
+      status: 'invalid',
+      schema: READ_RECEIPT_SCHEMA,
+      request_id: null,
+      mode: null,
+      cache_stable: null,
+      asset_count: 0,
+      diagnostics: [sidecarDiag('', 'invalid_type', 'Read receipt must be a JSON object.')],
+    };
+  }
+
+  checkClosedKeys(diags, '', rec, ALLOWED_READ_RECEIPT_TOP_KEYS);
+
+  if (rec.schema !== READ_RECEIPT_SCHEMA) {
+    diags.push(sidecarDiag(
+      'schema',
+      'invalid_schema',
+      `schema must equal "${READ_RECEIPT_SCHEMA}" (got ${JSON.stringify(rec.schema ?? null)}).`,
+    ));
+  }
+
+  if (typeof rec.ts !== 'string' || !ISO_UTC_RE.test(rec.ts)) {
+    diags.push(sidecarDiag('ts', 'invalid_timestamp', 'ts must be an ISO-8601 UTC timestamp ending in Z.'));
+  }
+
+  checkBoundedString(diags, 'request_id', rec.request_id, { required: true, maxLen: MAX_ID_LENGTH });
+
+  if (rec.snapshot_id !== undefined && rec.snapshot_id !== null) {
+    checkBoundedString(diags, 'snapshot_id', rec.snapshot_id, { required: false, maxLen: MAX_ID_LENGTH });
+  }
+
+  if (rec.snapshot_ids !== undefined) {
+    if (!Array.isArray(rec.snapshot_ids)) {
+      diags.push(sidecarDiag('snapshot_ids', 'invalid_type', 'snapshot_ids must be an array of strings or null.'));
+    } else {
+      rec.snapshot_ids.forEach((sid, idx) => {
+        if (sid !== null) {
+          checkBoundedString(diags, `snapshot_ids[${idx}]`, sid, { required: true, maxLen: MAX_ID_LENGTH });
+        }
+      });
+    }
+  }
+
+  if (typeof rec.mode !== 'string' || !READ_RECEIPT_MODE_SET.has(rec.mode)) {
+    diags.push(sidecarDiag(
+      'mode',
+      'invalid_mode',
+      `mode must be one of: ${READ_RECEIPT_MODES.join(', ')}.`,
+    ));
+  }
+
+  if (typeof rec.cache_stable !== 'boolean') {
+    diags.push(sidecarDiag('cache_stable', 'invalid_type', 'cache_stable must be a boolean.'));
+  }
+
+  if (rec.catalog_digest !== undefined) {
+    if (typeof rec.catalog_digest !== 'string' || !DIGEST_RE.test(rec.catalog_digest)) {
+      diags.push(sidecarDiag('catalog_digest', 'invalid_digest', 'catalog_digest must match "sha256:<64-lowercase-hex>".'));
+    }
+  }
+
+  if (!Array.isArray(rec.assets) || rec.assets.length === 0) {
+    diags.push(sidecarDiag('assets', 'missing_field', 'assets must be a non-empty array of per-asset read receipt entries.'));
+  } else {
+    rec.assets.forEach((asset, idx) => {
+      const ap = `assets[${idx}]`;
+      if (!isObj(asset)) {
+        diags.push(sidecarDiag(ap, 'invalid_type', `${ap} must be an object.`));
+        return;
+      }
+      checkClosedKeys(diags, ap, asset, ALLOWED_READ_RECEIPT_ASSET_KEYS);
+      checkBoundedString(diags, `${ap}.asset_id`, asset.asset_id, { required: true, maxLen: MAX_ID_LENGTH });
+      checkBoundedString(diags, `${ap}.asset_uid`, asset.asset_uid, { required: false, maxLen: MAX_ID_LENGTH });
+      checkBoundedString(diags, `${ap}.asset_version`, asset.asset_version, { required: true, maxLen: MAX_VERSION_LENGTH });
+      if (typeof asset.artifact_digest !== 'string' || !DIGEST_RE.test(asset.artifact_digest)) {
+        diags.push(sidecarDiag(`${ap}.artifact_digest`, 'invalid_digest', `${ap}.artifact_digest must match "sha256:<64-lowercase-hex>".`));
+      }
+      if (asset.attested !== undefined) {
+        if (!isObj(asset.attested)) {
+          diags.push(sidecarDiag(`${ap}.attested`, 'invalid_type', `${ap}.attested must be an object with A/C/E digests.`));
+        } else {
+          checkClosedKeys(diags, `${ap}.attested`, asset.attested, ALLOWED_ATTESTED_KEYS);
+          for (const k of ['A', 'C', 'E']) {
+            if (asset.attested[k] !== undefined && (typeof asset.attested[k] !== 'string' || !DIGEST_RE.test(asset.attested[k]))) {
+              diags.push(sidecarDiag(`${ap}.attested.${k}`, 'invalid_digest', `${ap}.attested.${k} must match "sha256:<64-lowercase-hex>".`));
+            }
+          }
+        }
+      }
+      if (asset.snapshot_id !== undefined && asset.snapshot_id !== null) {
+        checkBoundedString(diags, `${ap}.snapshot_id`, asset.snapshot_id, { required: false, maxLen: MAX_ID_LENGTH });
+      }
+      if (!Array.isArray(asset.loaded_judgment_ids)) {
+        diags.push(sidecarDiag(`${ap}.loaded_judgment_ids`, 'missing_field', `${ap}.loaded_judgment_ids must be an array of judgment id strings.`));
+      } else {
+        const seen = new Set();
+        asset.loaded_judgment_ids.forEach((jid, jIdx) => {
+          if (!checkBoundedString(diags, `${ap}.loaded_judgment_ids[${jIdx}]`, jid, { required: true, maxLen: MAX_ID_LENGTH })) return;
+          if (seen.has(jid)) {
+            diags.push(sidecarDiag(`${ap}.loaded_judgment_ids[${jIdx}]`, 'duplicate_judgment_id', `Duplicate judgment id "${jid}" in ${ap}.loaded_judgment_ids.`));
+          }
+          seen.add(jid);
+        });
+      }
+    });
+  }
+
+  return {
+    status: diags.length === 0 ? 'valid' : 'invalid',
+    schema: READ_RECEIPT_SCHEMA,
+    request_id: typeof rec.request_id === 'string' ? rec.request_id : null,
+    mode: typeof rec.mode === 'string' ? rec.mode : null,
+    cache_stable: typeof rec.cache_stable === 'boolean' ? rec.cache_stable : null,
+    asset_count: Array.isArray(rec.assets) ? rec.assets.length : 0,
+    diagnostics: diags,
+  };
+}
+
+function extractSingleReceiptFacts(rec, parentContext = null) {
   if (!isObj(rec)) return null;
-  // Multi-asset batch wrapper (`kdna.read.multi-catalog/1` or `kdna.read.multi-overview/1`)
+
+  // Canonical out-of-band receipt (`kdna.read.receipt/1.0.0`)
+  if (rec.schema === READ_RECEIPT_SCHEMA && Array.isArray(rec.assets)) {
+    const mode = isNonEmptyText(rec.mode) ? rec.mode.trim() : 'body';
+    const isMetadataOnly = mode === 'catalog'
+      || mode === 'overview'
+      || mode === 'multi_catalog'
+      || mode === 'multi_overview';
+    const requestId = isNonEmptyText(rec.request_id) ? rec.request_id.trim() : null;
+    const topSnap = isNonEmptyText(rec.snapshot_id) ? rec.snapshot_id.trim() : null;
+    const topSnaps = Array.isArray(rec.snapshot_ids) ? rec.snapshot_ids : null;
+    const out = [];
+    for (let idx = 0; idx < rec.assets.length; idx += 1) {
+      const a = rec.assets[idx];
+      if (!isObj(a)) continue;
+      const assetId = isNonEmptyText(a.asset_id) ? a.asset_id.trim() : null;
+      const assetVersion = isNonEmptyText(a.asset_version) ? a.asset_version.trim() : null;
+      const artifactDigest = isNonEmptyText(a.artifact_digest)
+        ? a.artifact_digest.trim()
+        : (isNonEmptyText(a.attested?.A) ? a.attested.A.trim() : null);
+      const snapId = isNonEmptyText(a.snapshot_id)
+        ? a.snapshot_id.trim()
+        : (topSnap ?? (topSnaps && isNonEmptyText(topSnaps[idx]) ? topSnaps[idx].trim() : null));
+      const loadedSet = new Set();
+      if (!isMetadataOnly && Array.isArray(a.loaded_judgment_ids)) {
+        for (const id of a.loaded_judgment_ids) {
+          if (isNonEmptyText(id)) loadedSet.add(id.trim());
+        }
+      }
+      out.push({
+        asset_id: assetId,
+        asset_version: assetVersion,
+        artifact_digest: artifactDigest,
+        request_id: requestId,
+        snapshot_id: snapId,
+        mode,
+        loaded_judgment_ids: [...loadedSet],
+      });
+    }
+    return out;
+  }
+
+  // Multi-asset batch wrapper (`kdna.read.multi-catalog/1`, `kdna.read.multi-overview/1`, `kdna.read.multi-selection/1`)
   if (Array.isArray(rec.assets) && typeof rec.multi_asset === 'string') {
-    return rec.assets.map(extractSingleReceiptFacts).filter(Boolean).flat();
+    const parentReq = isNonEmptyText(rec.request_id) ? rec.request_id.trim() : null;
+    const parentSnaps = Array.isArray(rec.snapshot_ids) ? rec.snapshot_ids : null;
+    return rec.assets
+      .map((item, idx) => extractSingleReceiptFacts(item, {
+        request_id: parentReq,
+        snapshot_id: parentSnaps && isNonEmptyText(parentSnaps[idx]) ? parentSnaps[idx].trim() : null,
+        multi_asset: rec.multi_asset,
+      }))
+      .filter(Boolean)
+      .flat();
   }
 
   const env = isObj(rec.envelope) ? rec.envelope : null;
@@ -155,36 +364,50 @@ function extractSingleReceiptFacts(rec) {
 
   const artifactDigest = isNonEmptyText(rec.artifact_digest)
     ? rec.artifact_digest.trim()
-    : (isNonEmptyText(fp?.attested?.A)
-      ? fp.attested.A.trim()
-      : (isNonEmptyText(env?.digests?.A?.observed)
-        ? env.digests.A.observed.trim()
-        : (isNonEmptyText(rec.digests?.A?.observed) ? rec.digests.A.observed.trim() : null)));
+    : (isNonEmptyText(rec.attested?.A)
+      ? rec.attested.A.trim()
+      : (isNonEmptyText(fp?.attested?.A)
+        ? fp.attested.A.trim()
+        : (isNonEmptyText(env?.digests?.A?.observed)
+          ? env.digests.A.observed.trim()
+          : (isNonEmptyText(rec.digests?.A?.observed) ? rec.digests.A.observed.trim() : null))));
 
   const requestId = isNonEmptyText(rec.request_id)
     ? rec.request_id.trim()
     : (isNonEmptyText(fp?.request_id)
       ? fp.request_id.trim()
-      : (isNonEmptyText(env?.request_id) ? env.request_id.trim() : null));
+      : (isNonEmptyText(env?.request_id)
+        ? env.request_id.trim()
+        : (isNonEmptyText(parentContext?.request_id) ? parentContext.request_id.trim() : null)));
 
   const snapshotId = isNonEmptyText(rec.snapshot_id)
     ? rec.snapshot_id.trim()
     : (isNonEmptyText(fp?.snapshot_id)
       ? fp.snapshot_id.trim()
-      : (isNonEmptyText(env?.snapshot_id) ? env.snapshot_id.trim() : null));
+      : (isNonEmptyText(env?.snapshot_id)
+        ? env.snapshot_id.trim()
+        : (isNonEmptyText(parentContext?.snapshot_id) ? parentContext.snapshot_id.trim() : null)));
 
   const viewContract = typeof rec.view_contract === 'string' ? rec.view_contract : '';
+  const parentMulti = typeof parentContext?.multi_asset === 'string' ? parentContext.multi_asset : '';
   const status = typeof (rec.status ?? env?.status) === 'string' ? (rec.status ?? env.status) : '';
   const mode = typeof (rec.mode ?? env?.mode) === 'string'
     ? (rec.mode ?? env.mode)
-    : (viewContract.startsWith('kdna.read.overview/') ? 'overview' : (status === 'catalog_only' ? 'catalog' : 'body'));
+    : (parentMulti === 'kdna.read.multi-selection/1'
+      ? 'exact_selection'
+      : (parentMulti === 'kdna.read.multi-overview/1' || viewContract.startsWith('kdna.read.overview/') || typeof rec.overview === 'string'
+        ? 'overview'
+        : (parentMulti === 'kdna.read.multi-catalog/1' || status === 'catalog_only'
+          ? 'catalog'
+          : 'body')));
 
   // Catalog and overview receipts NEVER load full judgment bodies!
   const isMetadataOnly = mode === 'catalog'
     || mode === 'overview'
     || status === 'catalog_only'
     || viewContract.startsWith('kdna.read.overview/')
-    || (Array.isArray(rec.catalog) && !Array.isArray(rec.loaded_judgment_ids) && !isObj(rec.content) && !env);
+    || typeof rec.overview === 'string'
+    || (Array.isArray(rec.catalog) && !Array.isArray(rec.loaded_judgment_ids) && !Array.isArray(rec.judgments) && !isObj(rec.content) && !env);
 
   const loadedSet = new Set();
   if (!isMetadataOnly) {
@@ -196,6 +419,7 @@ function extractSingleReceiptFacts(rec) {
       for (const list of [rec.selected_judgments, rec.judgments, rec.related_judgments]) {
         if (Array.isArray(list)) {
           for (const entry of list) {
+            if (entry?.deferred === true) continue;
             const jid = entry?.id ?? entry?.judgment_id;
             if (isNonEmptyText(jid)) loadedSet.add(jid.trim());
           }
@@ -210,6 +434,7 @@ function extractSingleReceiptFacts(rec) {
           if (!Array.isArray(list)) continue;
           for (const node of list) {
             if (node?.role && node.role !== 'judgment') continue;
+            if (node?.deferred === true || node?.body_delivery === 'deferred') continue;
             const jid = node?.value?.id ?? node?.judgment_id ?? (node?.role === 'judgment' ? node?.id : null);
             if (isNonEmptyText(jid)) loadedSet.add(jid.trim());
           }
@@ -231,7 +456,28 @@ function extractSingleReceiptFacts(rec) {
 
 function extractReadReceiptFacts(receiptsInput) {
   if (!receiptsInput) return [];
-  const rawList = Array.isArray(receiptsInput) ? receiptsInput : [receiptsInput];
+  let rawList;
+  if (typeof receiptsInput === 'string') {
+    const trimmed = receiptsInput.trim();
+    if (!trimmed) return [];
+    try {
+      const parsed = JSON.parse(trimmed);
+      rawList = Array.isArray(parsed) ? parsed : [parsed];
+    } catch {
+      rawList = [];
+      for (const line of trimmed.split('\n')) {
+        const cleanLine = line.trim();
+        if (!cleanLine) continue;
+        try {
+          rawList.push(JSON.parse(cleanLine));
+        } catch {
+          return [];
+        }
+      }
+    }
+  } else {
+    rawList = Array.isArray(receiptsInput) ? receiptsInput : [receiptsInput];
+  }
   const out = [];
   for (const item of rawList) {
     const extracted = extractSingleReceiptFacts(item);
@@ -1065,6 +1311,8 @@ function compileProposalsFromAttribution(trace, options = {}) {
 module.exports = {
   ATTRIBUTION_SCHEMA,
   PROPOSAL_SCHEMA,
+  READ_RECEIPT_SCHEMA,
+  READ_RECEIPT_MODES,
   CLAIM_BASES,
   DISPOSITIONS,
   PROPOSAL_OPS,
@@ -1072,6 +1320,7 @@ module.exports = {
   MAX_TEXT_LENGTH,
   normalizeAssetId,
   bumpPatchSemver,
+  validateReadReceipt,
   extractReadReceiptFacts,
   validateAttributionTrace,
   validateProposalEnvelope,

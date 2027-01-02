@@ -29,10 +29,10 @@ const HIDDEN_COMMANDS = Object.freeze([
   'validate', 'inspect', 'review', 'unprotect', 'compile', 'validate-input',
   'export-draft', 'draft-patch', 'triage-apply', 'activate', 'hub-manifest', 'test', 'resolve', 'git-setup',
   'source-open', 'source-pack', 'convert', 'attribution-check',
-  'proposal-check', 'proposal-pack', 'doctor', 'explain', 'help',
+  'proposal-check', 'proposal-pack', 'propose', 'doctor', 'explain', 'help',
 ]);
 
-const ALL_31_COMMANDS = Object.freeze([...PRIMARY_COMMANDS, ...HIDDEN_COMMANDS]);
+const ALL_32_COMMANDS = Object.freeze([...PRIMARY_COMMANDS, ...HIDDEN_COMMANDS]);
 
 function runCli(args, opts = {}) {
   return spawnSync(process.execPath, [CLI_BIN, ...args], {
@@ -77,10 +77,10 @@ function createSampleAsset(dir, name = 'sample') {
   return { draftPath, assetPath };
 }
 
-test('Stage 2 (a): default --help is slim (<= 35 lines, < 2 KB, 8 primary verbs) and help --all / per-command help cover all 31 commands', () => {
+test('Stage 2 (a): default --help is slim (<= 35 lines, < 2 KB, 8 primary verbs) and help --all / per-command help cover all 32 commands', () => {
   assert.equal(PRIMARY_COMMANDS.length, 8);
-  assert.equal(HIDDEN_COMMANDS.length, 23);
-  assert.equal(ALL_31_COMMANDS.length, 31);
+  assert.equal(HIDDEN_COMMANDS.length, 24);
+  assert.equal(ALL_32_COMMANDS.length, 32);
 
   const baseline = runCli(['--help']);
   assert.equal(baseline.status, 0, baseline.stderr);
@@ -88,7 +88,7 @@ test('Stage 2 (a): default --help is slim (<= 35 lines, < 2 KB, 8 primary verbs)
   const bytes = Buffer.byteLength(baseline.stdout, 'utf8');
   assert.ok(lines.length <= 35, `Expected <= 35 lines in default --help, got ${lines.length}`);
   assert.ok(bytes < 2048, `Expected < 2048 bytes in default --help, got ${bytes}`);
-  assert.ok(baseline.stdout.includes('Run "kdna help --all" to see all 31 commands.'));
+  assert.ok(baseline.stdout.includes('Run "kdna help --all" to see all 32 commands.'));
   assert.ok(!baseline.stdout.includes('hub-manifest'), 'hub-manifest must remain hidden from default --help');
   for (const verb of PRIMARY_COMMANDS) {
     assert.ok(lines.some(l => l.startsWith('  ') && l.trimStart().startsWith(`${verb} `)), `Missing primary verb ${verb} in slim help`);
@@ -104,12 +104,12 @@ test('Stage 2 (a): default --help is slim (<= 35 lines, < 2 KB, 8 primary verbs)
     const full = runCli(args);
     assert.equal(full.status, 0, `${args.join(' ')}: ${full.stderr}`);
     assert.ok(full.stdout.length > baseline.stdout.length * 4, 'Full help must include full reference');
-    for (const cmd of ALL_31_COMMANDS) {
+    for (const cmd of ALL_32_COMMANDS) {
       assert.ok(full.stdout.includes(`kdna ${cmd}`), `${args.join(' ')} missing command: ${cmd}`);
     }
   }
 
-  for (const cmd of ALL_31_COMMANDS) {
+  for (const cmd of ALL_32_COMMANDS) {
     const viaFlag = runCli([cmd, '--help']);
     assert.equal(viaFlag.status, 0, `${cmd} --help failed: ${viaFlag.stderr}`);
     assert.ok(viaFlag.stdout.includes(`kdna ${cmd}`), `${cmd} --help missing usage line`);
