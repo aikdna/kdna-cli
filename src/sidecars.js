@@ -81,11 +81,16 @@ function checkBoundedString(diags, field, value, { required = false, maxLen = MA
   return true;
 }
 
-function checkClosedKeys(diags, basePath, obj, allowedSet, specialForbidden = null) {
+function checkClosedKeys(diags, basePath, obj, allowedSet, specialForbidden = null, { skipNormalizedKeys = null } = {}) {
   for (const key of Object.keys(obj)) {
-    const fieldPath = basePath ? `${basePath}.${key}` : key;
-    if (specialForbidden && Object.hasOwn(specialForbidden, key)) {
-      const rule = specialForbidden[key];
+    const cleanKey = stripProposalControlChars(key);
+    const lowerKey = cleanKey.toLowerCase();
+    const fieldPath = basePath ? `${basePath}.${cleanKey}` : cleanKey;
+    if (skipNormalizedKeys && skipNormalizedKeys.has(lowerKey)) {
+      continue;
+    }
+    if (specialForbidden && Object.hasOwn(specialForbidden, lowerKey)) {
+      const rule = specialForbidden[lowerKey];
       diags.push(sidecarDiag(fieldPath, rule.code, rule.message, rule.hint));
       continue;
     }
@@ -965,29 +970,359 @@ const ALLOWED_OPERATION_KEYS = new Set([
   'counterexample',
 ]);
 
+const MAX_PROPOSAL_NESTING_DEPTH = 20;
+const PROPOSAL_BANNED_KEYS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  'confirmation_record',
+]);
+
+// Unicode Bidi override/isolate/mark controls (U+202A..U+202E, U+2066..U+2069,
+// U+200E, U+200F, U+061C), Unicode Tag characters (U+E0000..U+E007F), zero-width
+// space / BOM (U+200B, U+FEFF), and ASCII C0/DEL/CR controls (preserving \n and \t).
+const PROPOSAL_CONTROL_CHAR_RE = /[\x00-\x08\x0B\x0C\x0D\x0E-\x1F\x7F\u061C\u200B\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/gu;
+
+function stripProposalControlChars(text) {
+  if (typeof text !== 'string') return '';
+  return text.replace(PROPOSAL_CONTROL_CHAR_RE, '');
+}
+
 function scanNestedForbiddenConfirmation(diags, basePath, obj, depth = 0) {
-  if (!isObj(obj) || depth > 5) return;
-  for (const [k, v] of Object.entries(obj)) {
-    const p = basePath ? `${basePath}.${k}` : k;
-    if (k === 'confirmation_record') {
+  if (obj === null || obj === undefined) return;
+  if (depth > MAX_PROPOSAL_NESTING_DEPTH) {
+    diags.push(sidecarDiag(
+      basePath || '(root)',
+      'nesting_depth_exceeded',
+      `Proposal JSON nesting depth exceeds maximum of ${MAX_PROPOSAL_NESTING_DEPTH}.`,
+    ));
+    return;
+  }
+  if (Array.isArray(obj)) {
+    obj.forEach((item, idx) => {
+      scanNestedForbiddenConfirmation(diags, `${basePath}[${idx}]`, item, depth + 1);
+    });
+    return;
+  }
+  if (!isObj(obj)) return;
+  const seenNormalizedKeys = new Set();
+  for (const [rawKey, v] of Object.entries(obj)) {
+    const cleanKey = stripProposalControlChars(rawKey);
+    const lowerKey = cleanKey.toLowerCase();
+    const p = basePath ? `${basePath}.${cleanKey}` : cleanKey;
+    if (lowerKey === 'confirmation_record') {
       diags.push(sidecarDiag(
         p,
         'forbidden_confirmation_record',
         FORBIDDEN_CONFIRMATION_RULE.confirmation_record.message,
         FORBIDDEN_CONFIRMATION_RULE.confirmation_record.hint,
       ));
-    } else if (isObj(v)) {
+    } else if (lowerKey === '__proto__' || lowerKey === 'constructor' || lowerKey === 'prototype') {
+      diags.push(sidecarDiag(
+        p,
+        'forbidden_proto_key',
+        `Prototype-pollution key "${cleanKey}" is forbidden in proposal envelopes.`,
+      ));
+    }
+    if (seenNormalizedKeys.has(cleanKey)) {
+      diags.push(sidecarDiag(
+        p,
+        'duplicate_normalized_key',
+        `Duplicate normalized key "${cleanKey}" after stripping invisible Unicode Bidi/Tag characters is forbidden.`,
+      ));
+    } else {
+      seenNormalizedKeys.add(cleanKey);
+    }
+    if (isObj(v) || Array.isArray(v)) {
       scanNestedForbiddenConfirmation(diags, p, v, depth + 1);
-    } else if (Array.isArray(v)) {
-      v.forEach((item, idx) => {
-        if (isObj(item)) scanNestedForbiddenConfirmation(diags, `${p}[${idx}]`, item, depth + 1);
-      });
     }
   }
 }
 
+function scanAndSanitizeProposalControlChars(value) {
+  const affectedFields = [];
+  let strippedCount = 0;
+
+  function walk(node, fieldPath, depth) {
+    if (node === null || node === undefined) return node;
+    if (depth > MAX_PROPOSAL_NESTING_DEPTH) {
+      throw Object.assign(
+        new Error(`Proposal JSON nesting depth exceeds maximum of ${MAX_PROPOSAL_NESTING_DEPTH}.`),
+        { code: 'KDNA_PROPOSAL_DEPTH_EXCEEDED', field: fieldPath || '(root)' },
+      );
+    }
+    if (typeof node === 'string') {
+      const matches = node.match(PROPOSAL_CONTROL_CHAR_RE);
+      if (matches && matches.length > 0) {
+        strippedCount += matches.length;
+        if (fieldPath && !affectedFields.includes(fieldPath)) {
+          affectedFields.push(fieldPath);
+        }
+        return node.replace(PROPOSAL_CONTROL_CHAR_RE, '');
+      }
+      return node;
+    }
+    if (Array.isArray(node)) {
+      return node.map((item, idx) => walk(item, `${fieldPath}[${idx}]`, depth + 1));
+    }
+    if (isObj(node)) {
+      const out = Object.create(null);
+      const seenKeys = new Set();
+      for (const [rawKey, rawVal] of Object.entries(node)) {
+        const keyMatches = rawKey.match(PROPOSAL_CONTROL_CHAR_RE);
+        let key = rawKey;
+        if (keyMatches && keyMatches.length > 0) {
+          strippedCount += keyMatches.length;
+          key = rawKey.replace(PROPOSAL_CONTROL_CHAR_RE, '');
+          const kp = fieldPath ? `${fieldPath}.${key}` : key;
+          if (!affectedFields.includes(kp)) affectedFields.push(kp);
+        }
+        const childPath = fieldPath ? `${fieldPath}.${key}` : key;
+        const lowerKey = key.toLowerCase();
+        if (PROPOSAL_BANNED_KEYS.has(lowerKey)) {
+          throw Object.assign(
+            new Error(`Forbidden proposal key "${key}" at "${childPath}".`),
+            {
+              code: lowerKey === 'confirmation_record'
+                ? 'KDNA_PROPOSAL_FORBIDDEN_CONFIRMATION'
+                : 'KDNA_PROPOSAL_FORBIDDEN_KEY',
+              field: childPath,
+              key,
+            },
+          );
+        }
+        if (seenKeys.has(key)) {
+          throw Object.assign(
+            new Error(`Duplicate normalized proposal key "${key}" at "${childPath}" after stripping invisible Unicode Bidi/Tag characters.`),
+            {
+              code: 'KDNA_PROPOSAL_KEY_COLLISION',
+              field: childPath,
+              key,
+            },
+          );
+        }
+        seenKeys.add(key);
+        Object.defineProperty(out, key, {
+          value: walk(rawVal, childPath, depth + 1),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return out;
+    }
+    return node;
+  }
+
+  const sanitized = walk(value, '', 0);
+  return {
+    sanitized,
+    sanitized_control_chars: strippedCount > 0,
+    stripped_count: strippedCount,
+    affected_fields: affectedFields,
+  };
+}
+
+const HIGH_RISK_BRAKE_FIELD_NAMES = new Set([
+  'boundaries',
+  'boundary',
+  'exceptions',
+  'exception',
+  'misuse',
+  'misuses',
+  'conflict',
+  'conflicts',
+  'qualify',
+  'qualifies',
+  'calibration',
+  'lifecycle',
+  'relations',
+  'relation',
+  'relationships',
+  'brakes',
+  'brake',
+  'conflict_edges',
+  'qualify_edges',
+  'append_boundaries',
+  'edge_disposition',
+  'value_order_disposition',
+]);
+
+function assessProposalHighRisk(proposal) {
+  const reasons = [];
+  let touchesBrakeField = false;
+  const addReason = (code) => {
+    if (!reasons.includes(code)) reasons.push(code);
+  };
+
+  function scanBrakeFields(node, depth = 0) {
+    if (node === null || node === undefined) return;
+    if (depth > MAX_PROPOSAL_NESTING_DEPTH) {
+      addReason('nesting_depth_exceeded');
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) scanBrakeFields(item, depth + 1);
+      return;
+    }
+    if (!isObj(node)) return;
+    for (const [rawK, v] of Object.entries(node)) {
+      const lower = stripProposalControlChars(rawK).toLowerCase();
+      if (HIGH_RISK_BRAKE_FIELD_NAMES.has(lower)) {
+        touchesBrakeField = true;
+        addReason(`touches_brake_field:${lower}`);
+      }
+      if (lower === 'role' && typeof v === 'string' && stripProposalControlChars(v).trim().toLowerCase() === 'calibration') {
+        touchesBrakeField = true;
+        addReason('touches_brake_field:calibration');
+      }
+      if (lower === 'kind' && typeof v === 'string') {
+        const lk = stripProposalControlChars(v).trim().toLowerCase();
+        if (lk === 'conflict' || lk === 'qualify') {
+          touchesBrakeField = true;
+          addReason(`touches_brake_field:${lk}`);
+        }
+      }
+      if (isObj(v) || Array.isArray(v)) scanBrakeFields(v, depth + 1);
+    }
+  }
+
+  const ops = Array.isArray(proposal?.operations) ? proposal.operations : [];
+  if (ops.length > 1) {
+    addReason('multiple_operations');
+  }
+  for (const opObj of ops) {
+    if (!isObj(opObj)) continue;
+    if (opObj.op === 'remove') addReason('op_remove');
+    if (opObj.op === 'withdraw') addReason('op_withdraw');
+    if (Array.isArray(opObj.append_boundaries) && opObj.append_boundaries.length > 0) {
+      touchesBrakeField = true;
+      addReason('touches_brake_field:boundaries');
+    }
+    if (opObj.edge_disposition !== undefined) {
+      touchesBrakeField = true;
+      addReason('touches_brake_field:edge_disposition');
+    }
+    if (opObj.value_order_disposition !== undefined) {
+      touchesBrakeField = true;
+      addReason('touches_brake_field:value_order_disposition');
+    }
+    if (Array.isArray(opObj.append_reasons)) {
+      for (const r of opObj.append_reasons) {
+        if (isObj(r) && typeof r.role === 'string' && r.role.trim().toLowerCase() === 'calibration') {
+          touchesBrakeField = true;
+          addReason('touches_brake_field:calibration');
+        }
+      }
+    }
+    if (isObj(opObj.changes)) scanBrakeFields(opObj.changes, 0);
+    if (isObj(opObj.judgment)) scanBrakeFields(opObj.judgment, 0);
+  }
+
+  const isHighRisk = reasons.length > 0;
+  return {
+    is_high_risk: isHighRisk,
+    risk_level: isHighRisk ? 'high' : 'standard',
+    touches_brake_field: touchesBrakeField,
+    operation_count: ops.length,
+    reasons,
+  };
+}
+
+function formatDiffPreviewValue(val) {
+  if (val === undefined) return null;
+  if (val === null) return 'null';
+  if (typeof val === 'string') return stripProposalControlChars(val);
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  try {
+    return stripProposalControlChars(JSON.stringify(val));
+  } catch {
+    return stripProposalControlChars(String(val));
+  }
+}
+
+function buildProposalDraftDiffPreview(beforeDraft, afterDraft, proposal) {
+  const beforeMap = new Map();
+  for (const j of (Array.isArray(beforeDraft?.judgments) ? beforeDraft.judgments : [])) {
+    if (isObj(j) && typeof j.id === 'string') beforeMap.set(j.id, j);
+  }
+  const afterMap = new Map();
+  for (const j of (Array.isArray(afterDraft?.judgments) ? afterDraft.judgments : [])) {
+    if (isObj(j) && typeof j.id === 'string') afterMap.set(j.id, j);
+  }
+  const ops = Array.isArray(proposal?.operations) ? proposal.operations : [];
+  const entries = [];
+  for (let i = 0; i < ops.length; i++) {
+    const opObj = ops[i];
+    if (!isObj(opObj)) continue;
+    const targetId = stripProposalControlChars(opObj.op === 'add' ? (opObj.judgment?.id ?? '') : (opObj.id ?? ''));
+    const beforeJ = beforeMap.get(targetId) ?? null;
+    const afterJ = afterMap.get(targetId) ?? null;
+    const fields = [];
+    if (opObj.op === 'add' && isObj(afterJ)) {
+      for (const k of Object.keys(afterJ).sort()) {
+        fields.push({ field: stripProposalControlChars(k), kind: 'added', before: null, after: formatDiffPreviewValue(afterJ[k]) });
+      }
+    } else if (opObj.op === 'remove') {
+      fields.push({
+        field: 'judgment',
+        kind: 'removed',
+        before: beforeJ ? formatDiffPreviewValue(beforeJ.statement ?? beforeJ.focus ?? beforeJ) : null,
+        after: null,
+      });
+    } else if (opObj.op === 'withdraw') {
+      fields.push({
+        field: 'lifecycle.status',
+        kind: 'modified',
+        before: formatDiffPreviewValue(beforeJ?.lifecycle?.status ?? 'active'),
+        after: formatDiffPreviewValue(afterJ?.lifecycle?.status ?? 'withdrawn'),
+      });
+      if (opObj.reason || opObj.statement) {
+        fields.push({
+          field: 'reason',
+          kind: 'added',
+          before: null,
+          after: formatDiffPreviewValue(opObj.reason ?? opObj.statement),
+        });
+      }
+    } else if (opObj.op === 'update') {
+      const touchedKeys = new Set();
+      if (isObj(opObj.changes)) {
+        for (const k of Object.keys(opObj.changes)) touchedKeys.add(k);
+      }
+      if (Array.isArray(opObj.append_boundaries) && opObj.append_boundaries.length > 0) touchedKeys.add('boundaries');
+      if (Array.isArray(opObj.append_reasons) && opObj.append_reasons.length > 0) touchedKeys.add('reasons');
+      for (const k of [...touchedKeys].sort()) {
+        const bVal = beforeJ ? beforeJ[k] : undefined;
+        const aVal = afterJ ? afterJ[k] : undefined;
+        fields.push({
+          field: stripProposalControlChars(k),
+          kind: bVal === undefined ? 'added' : 'modified',
+          before: formatDiffPreviewValue(bVal),
+          after: formatDiffPreviewValue(aVal),
+        });
+      }
+    }
+    entries.push({
+      index: i,
+      op: stripProposalControlChars(opObj.op ?? ''),
+      target_id: targetId,
+      fields,
+    });
+  }
+  return entries;
+}
+
 function validateOperationStringsLength(diags, basePath, value, depth = 0) {
-  if (depth > 6 || value === null || value === undefined) return;
+  if (value === null || value === undefined) return;
+  if (depth > MAX_PROPOSAL_NESTING_DEPTH) {
+    diags.push(sidecarDiag(
+      basePath || '(root)',
+      'nesting_depth_exceeded',
+      `Proposal operation nesting depth exceeds maximum of ${MAX_PROPOSAL_NESTING_DEPTH}.`,
+    ));
+    return;
+  }
   if (typeof value === 'string') {
     if (value.length > MAX_TEXT_LENGTH) {
       diags.push(sidecarDiag(basePath, 'field_too_long', `${basePath} exceeds maximum length of ${MAX_TEXT_LENGTH} characters (${value.length}).`));
@@ -1015,7 +1350,12 @@ function validateProposalEnvelope(proposal) {
     };
   }
 
-  checkClosedKeys(diags, '', proposal, ALLOWED_PROPOSAL_TOP_KEYS, FORBIDDEN_CONFIRMATION_RULE);
+  // Whole-tree fail-closed security scan: depth > 20, case/Bidi/Tag-obfuscated
+  // confirmation_record & prototype keys, and duplicate normalized keys.
+  scanNestedForbiddenConfirmation(diags, '', proposal, 0);
+  checkClosedKeys(diags, '', proposal, ALLOWED_PROPOSAL_TOP_KEYS, FORBIDDEN_CONFIRMATION_RULE, {
+    skipNormalizedKeys: PROPOSAL_BANNED_KEYS,
+  });
 
   if (proposal.schema !== PROPOSAL_SCHEMA) {
     diags.push(sidecarDiag(
@@ -1036,7 +1376,9 @@ function validateProposalEnvelope(proposal) {
   if (!isObj(proposal.base_asset)) {
     diags.push(sidecarDiag('base_asset', 'missing_field', 'base_asset is required ({asset_id, asset_uid?, asset_version, artifact_digest}).'));
   } else {
-    checkClosedKeys(diags, 'base_asset', proposal.base_asset, ALLOWED_BASE_ASSET_KEYS, FORBIDDEN_CONFIRMATION_RULE);
+    checkClosedKeys(diags, 'base_asset', proposal.base_asset, ALLOWED_BASE_ASSET_KEYS, FORBIDDEN_CONFIRMATION_RULE, {
+      skipNormalizedKeys: PROPOSAL_BANNED_KEYS,
+    });
     checkBoundedString(diags, 'base_asset.asset_id', proposal.base_asset.asset_id, { required: true, maxLen: MAX_ID_LENGTH });
     checkBoundedString(diags, 'base_asset.asset_uid', proposal.base_asset.asset_uid, { required: false, maxLen: MAX_ID_LENGTH });
     checkBoundedString(diags, 'base_asset.asset_version', proposal.base_asset.asset_version, { required: true, maxLen: MAX_VERSION_LENGTH });
@@ -1048,7 +1390,9 @@ function validateProposalEnvelope(proposal) {
   if (!isObj(proposal.provenance)) {
     diags.push(sidecarDiag('provenance', 'missing_field', 'provenance is required ({source_label: "agent_suggested", ...}).'));
   } else {
-    checkClosedKeys(diags, 'provenance', proposal.provenance, ALLOWED_PROVENANCE_KEYS, FORBIDDEN_CONFIRMATION_RULE);
+    checkClosedKeys(diags, 'provenance', proposal.provenance, ALLOWED_PROVENANCE_KEYS, FORBIDDEN_CONFIRMATION_RULE, {
+      skipNormalizedKeys: PROPOSAL_BANNED_KEYS,
+    });
     if (proposal.provenance.source_label !== 'agent_suggested') {
       diags.push(sidecarDiag(
         'provenance.source_label',
@@ -1098,9 +1442,9 @@ function validateProposalEnvelope(proposal) {
         diags.push(sidecarDiag(opPath, 'invalid_type', `${opPath} must be an object.`));
         return;
       }
-      checkClosedKeys(diags, opPath, opObj, ALLOWED_OPERATION_KEYS, FORBIDDEN_CONFIRMATION_RULE);
-      if (isObj(opObj.judgment)) scanNestedForbiddenConfirmation(diags, `${opPath}.judgment`, opObj.judgment);
-      if (isObj(opObj.changes)) scanNestedForbiddenConfirmation(diags, `${opPath}.changes`, opObj.changes);
+      checkClosedKeys(diags, opPath, opObj, ALLOWED_OPERATION_KEYS, FORBIDDEN_CONFIRMATION_RULE, {
+        skipNormalizedKeys: PROPOSAL_BANNED_KEYS,
+      });
 
       if (typeof opObj.op !== 'string' || !PROPOSAL_OP_SET.has(opObj.op)) {
         diags.push(sidecarDiag(`${opPath}.op`, 'invalid_operation', `${opPath}.op must be one of: ${PROPOSAL_OPS.join(', ')}.`));
@@ -1325,4 +1669,9 @@ module.exports = {
   validateAttributionTrace,
   validateProposalEnvelope,
   compileProposalsFromAttribution,
+  PROPOSAL_CONTROL_CHAR_RE,
+  stripProposalControlChars,
+  scanAndSanitizeProposalControlChars,
+  assessProposalHighRisk,
+  buildProposalDraftDiffPreview,
 };

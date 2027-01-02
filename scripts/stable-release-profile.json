@@ -1,7 +1,7 @@
 {
   "channel": "stable",
-  "version": "0.50.0",
-  "base_commit": "44a2d5dbdc483067b69133fa90f986546afa855c",
+  "version": "0.51.0",
+  "base_commit": "31ee1515f7021975ad8b7c215d6d291fc6bf7537",
   "companions": [
     {
       "name": "@aikdna/kdna-core",

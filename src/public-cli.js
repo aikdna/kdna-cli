@@ -16,9 +16,10 @@ const {
   measureCatalogBudgetMetrics, QUALITY_CONTRACT,
 } = require('./lint-core.js');
 const {
-  PROPOSAL_SCHEMA, READ_RECEIPT_SCHEMA, bumpPatchSemver,
+  PROPOSAL_SCHEMA, READ_RECEIPT_SCHEMA, normalizeAssetId, bumpPatchSemver,
   validateReadReceipt, extractReadReceiptFacts,
   validateAttributionTrace, validateProposalEnvelope, compileProposalsFromAttribution,
+  scanAndSanitizeProposalControlChars, assessProposalHighRisk, buildProposalDraftDiffPreview,
 } = require('./sidecars.js');
 const { activateAsset, parseStrictSemver } = require('./activate.js');
 const {
@@ -26,7 +27,7 @@ const {
   renderRejectionHuman, renderProtectHuman, renderUnprotectHuman, renderCreateHuman,
   renderCompileHuman, renderDoctorHuman, renderExplainHuman, renderLintHuman,
   renderExportDraftHuman, renderDraftPatchHuman, renderActivateHuman,
-  renderAttributionCheckHuman, renderProposalCheckHuman, renderProposalPackHuman, renderProposeHuman,
+  renderAttributionCheckHuman, renderProposalCheckHuman, renderProposalPackHuman, renderProposalApplyHuman, renderProposeHuman,
   renderPullHuman, renderHubManifestHuman, renderTestHuman, renderResolveHuman, renderGitSetupHuman,
   compactReadResult, buildReviewDocument,
   renderReviewHuman, renderReviewStageAMarkdown, renderReviewStageAHuman,
@@ -152,7 +153,7 @@ function authoringGuidance(input,rejected){
 }
 const commands = new Set([
   'init', 'compile', 'validate-input', 'lint', 'create', 'export-draft', 'draft-patch', 'triage-apply',
-  'activate', 'attribution-check', 'proposal-check', 'proposal-pack', 'propose',
+  'activate', 'attribution-check', 'proposal-check', 'proposal-pack', 'proposal-apply', 'propose',
   'pull', 'hub-manifest', 'test', 'resolve', 'git-setup', 'extract-trace',
   'protect', 'unprotect', 'diff', 'review', 'source-open', 'source-pack', 'convert',
   'inspect', 'validate', 'read', 'doctor', 'explain', 'plan', 'load',
@@ -1046,6 +1047,17 @@ const COMMAND_HELP = {
     '  Deterministically compiles overridden_by_live_fact and gap events from a validated kdna.attribution/1.0.0',
     '  trace into unapplied RFC-0023 Track A kdna.proposal/1.0.0 envelopes (mode 0600).',
   ],
+  'proposal-apply': [
+    'kdna proposal-apply <draft.json> --proposal <file.proposal.json> [--apply (--output <next.draft.json> | --in-place)]',
+    '  [--dry-run] [--auto-lineage] [--allow-high-risk] [--allow-shrink] [--allow-drop-brake] [--max-shrink-pct <0-100>]',
+    '  [--expected-digest <sha256:...>] [--base-asset <file.kdna>] [--format human|json] [--json] [--no-wrap]',
+    '  Explicit human-reviewed application of a validated kdna.proposal/1.0.0 envelope onto a kdna.draft/1 file.',
+    '  Defaults to fail-safe read-only --dry-run preview (ZERO disk writes unless explicit --apply is passed).',
+    '  Validates base_asset.asset_id (and artifact_digest when --expected-digest or --base-asset is given), strips',
+    '  hidden Unicode Bidi and Unicode Tag (U+E0000..U+E007F) control characters with an explicit warning, and enforces',
+    '  high-risk safety brakes (remove/withdraw, multiple operations, or brake fields: boundaries/exceptions/misuse/',
+    '  conflict/qualify/calibration require --allow-high-risk alongside draft-patch G1-G5 regression guards).',
+  ],
   propose: [
     'kdna propose --asset <file.kdna> (--op add|update|withdraw|remove ... | --ops-json <ops.json|->)',
     '  (--out-dir <dir> | --output <file.proposal.json>) [--summary <text>] [--rationale <text>]',
@@ -1314,7 +1326,7 @@ const slimHelp = () => [
   '  kdna <command> --help | kdna help <command>   Detailed usage for any command',
   '  kdna --version | -v                           Print CLI version',
   '',
-  'Run "kdna help --all" to see all 32 commands.',
+  'Run "kdna help --all" to see all 33 commands.',
 ].join('\n') + '\n';
 const fullHelp = [
   ...COMMAND_HELP.init,
@@ -1329,6 +1341,7 @@ const fullHelp = [
   ...COMMAND_HELP['attribution-check'],
   ...COMMAND_HELP['proposal-check'],
   ...COMMAND_HELP['proposal-pack'],
+  ...COMMAND_HELP['proposal-apply'],
   ...COMMAND_HELP.propose,
   ...COMMAND_HELP.pull,
   ...COMMAND_HELP['hub-manifest'],
@@ -1454,7 +1467,7 @@ function parse(argv, stdoutIsTTY = false) {
     '--layer', '--lock', '--hard-floor', '--compression',
     '--git', '--max-commits', '--since', '--input', '--pr-comments', '--redlines',
     '--title', '--language', '--max-judgments', '--author', '--domain', '--summary', '--now',
-    '--edits', '--patch', '--decisions', '--view', '--view-accept', '--draft',
+    '--edits', '--patch', '--proposal', '--expected-digest', '--base-asset', '--decisions', '--view', '--view-accept', '--draft',
     '--as-of', '--stale-after-days', '--fail-on', '--max-shrink-pct',
     '--diff-against', '--baseline-slot-index', '--baseline-password-env', '--baseline-password-file',
     '--password-fd', '--password-file', '--password-env', '--password-keychain', '--password-cmd',
@@ -1466,7 +1479,7 @@ function parse(argv, stdoutIsTTY = false) {
   const booleanFlags = new Set([
     '--allow-create', '--allow-read', '--allow-source', '--allow-lossy', '--allow-same-version',
     '--allow-compressed-protected', '--allow-private-index', '--confirm-human', '--allow-warnings',
-    '--allow-shrink', '--allow-drop-brake', '--uncompressed',
+    '--allow-shrink', '--allow-drop-brake', '--allow-high-risk', '--apply', '--uncompressed',
     '--report-only', '--force', '--strict',
     '--auto-lineage', '--in-place', '--emit-patch', '--with-suite', '--bilingual',
     '--global', '--no-gitattributes', '--dry-run', '--git-external-diff', '--structural-parity',
@@ -1668,6 +1681,11 @@ function parse(argv, stdoutIsTTY = false) {
     : command === 'attribution-check' ? ['--receipt', '--format', '--no-wrap', '--json']
     : command === 'proposal-check' ? ['--format', '--no-wrap', '--json']
     : command === 'proposal-pack' ? ['--from-attribution', '--receipt', '--output', '--format', '--no-wrap', '--json']
+    : command === 'proposal-apply' ? [
+      '--proposal', '--dry-run', '--apply', '--output', '--in-place', '--auto-lineage',
+      '--allow-high-risk', '--allow-shrink', '--allow-drop-brake', '--max-shrink-pct',
+      '--expected-digest', '--base-asset', '--format', '--no-wrap', '--json',
+    ]
     : command === 'propose' ? [
       '--asset', '--op', '--ops-json', '--out-dir', '--output',
       '--summary', '--rationale', '--target-version', '--trace-id',
@@ -2134,6 +2152,39 @@ function parse(argv, stdoutIsTTY = false) {
     }
     if (!options['--patch'] || !options['--patch'].endsWith('.json')) {
       throw badArg('--patch', options['--patch'], options['--patch'] ? 'invalid_patch_extension' : 'missing_required_flag', '`kdna draft-patch` requires `--patch <patch.json>` ending in ".json".');
+    }
+    if (options['--max-shrink-pct'] !== undefined) {
+      const rawPct = String(options['--max-shrink-pct']).trim();
+      const numPct = Number(rawPct);
+      if (rawPct === '' || !Number.isFinite(numPct) || numPct < 0 || numPct > 100) {
+        throw badArg('--max-shrink-pct', options['--max-shrink-pct'], 'invalid_max_shrink_pct', '--max-shrink-pct must be a finite number from 0 through 100.');
+      }
+    }
+  }
+  if (command === 'proposal-apply') {
+    if (!options['--proposal'] || !options['--proposal'].endsWith('.json')) {
+      throw badArg('--proposal', options['--proposal'], options['--proposal'] ? 'invalid_proposal_extension' : 'missing_required_flag', '`kdna proposal-apply` requires `--proposal <file.proposal.json>` ending in ".json".');
+    }
+    if (options['--apply'] === true && options['--dry-run'] === true) {
+      throw conflict(['--apply', '--dry-run'], 'cannot_combine_apply_and_dry_run', 'Pass either `--apply` (write changes) or `--dry-run` (default read-only preview), not both.');
+    }
+    if (options['--in-place'] === true && options['--output'] !== undefined) {
+      throw conflict(['--in-place', '--output'], 'cannot_combine_in_place_and_output', 'Pass either `--in-place` or `--output <next.draft.json>`, not both.');
+    }
+    if (options['--apply'] === true) {
+      if (options['--in-place'] !== true) {
+        if (!options['--output'] || !options['--output'].endsWith('.json')) {
+          throw badArg('--output', options['--output'], 'invalid_output_extension', '`kdna proposal-apply --apply` requires `--output <next.draft.json>` (ending in ".json") or `--in-place`.');
+        }
+      } else if (!file || !file.endsWith('.json')) {
+        throw badArg(null, file, 'invalid_output_extension', '`kdna proposal-apply --apply --in-place` requires a target draft path ending in ".json".');
+      }
+    } else if (options['--output'] !== undefined || options['--in-place'] === true) {
+      const targetFlag = options['--in-place'] === true ? '--in-place' : '--output';
+      throw badArg(targetFlag, options['--output'], 'write_target_requires_apply', '`kdna proposal-apply` defaults to read-only --dry-run; pass `--apply` alongside `--output` or `--in-place` to write to disk.');
+    }
+    if (options['--expected-digest'] !== undefined && !/^sha256:[0-9a-f]{64}$/.test(options['--expected-digest'])) {
+      throw badArg('--expected-digest', options['--expected-digest'], 'invalid_expected_digest', '--expected-digest must be a lowercase sha256:<64-hex-chars> digest.');
     }
     if (options['--max-shrink-pct'] !== undefined) {
       const rawPct = String(options['--max-shrink-pct']).trim();
@@ -4852,6 +4903,11 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
       finalPath = path.join(outDir, `${safeStamp}-${safeSlug}-${shortUuid}.proposal.json`);
     } else {
       finalPath = options['--output'];
+      const rawLeaf = path.basename(finalPath);
+      if (!rawLeaf || rawLeaf === '.' || rawLeaf === '..' || finalPath.endsWith('/') || finalPath.endsWith('\\')) {
+        await emitPropose({ status: 'save_failed', code: 'KDNA_SAVE_FAILED', auto_apply_allowed: false, action_authorized: false, creation_accepted: false }, r => renderRejectionHuman('propose', r, { noWrap }).trimEnd());
+        return 1;
+      }
       const parentCheck = await checkDirectoryChainNoSymlinks(path.dirname(finalPath));
       if (!parentCheck.ok) {
         await emitPropose({
@@ -4864,6 +4920,7 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         }, r => renderRejectionHuman('propose', r, { noWrap }).trimEnd());
         return 1;
       }
+      finalPath = path.join(parentCheck.resolvedPath, rawLeaf);
       let existingOut = null;
       try { existingOut = await fs.promises.lstat(finalPath); }
       catch (err) {
@@ -4909,6 +4966,405 @@ async function runCommand(argv, write, stdin, assertActive, now, cleanups, rawSt
         cleanup: saved.cleanup,
       },
       auto_apply_allowed: false,
+      action_authorized: false,
+      creation_accepted: false,
+    });
+    return 0;
+  }
+  if (command === 'proposal-apply') {
+    const propApplyHuman = resolveHumanDefault(options, stdoutIsTTY);
+    const emitPropApply = async (obj, renderer = renderProposalApplyHuman) => (
+      propApplyHuman ? write(renderer(obj, { noWrap }) + '\n') : emit(obj)
+    );
+    const applyMode = options['--apply'] === true;
+    const dryRun = !applyMode;
+    const inPlace = options['--in-place'] === true;
+    const autoLineage = options['--auto-lineage'] === true;
+    const allowHighRisk = options['--allow-high-risk'] === true;
+    const allowShrink = options['--allow-shrink'] === true;
+    const allowDropBrake = options['--allow-drop-brake'] === true;
+    const maxShrinkPct = options['--max-shrink-pct'] !== undefined ? Number(options['--max-shrink-pct']) : undefined;
+    const targetPath = inPlace ? file : options['--output'];
+    let safeTargetPath = null;
+
+    if (applyMode) {
+      const targetLeaf = typeof targetPath === 'string' ? path.basename(targetPath) : '';
+      if (!isValidPathString(targetPath) || targetPath.endsWith('/') || targetPath.endsWith('\\') || !targetLeaf || targetLeaf === '.' || targetLeaf === '..') {
+        const failObj = {
+          status: 'save_failed',
+          code: 'KDNA_SAVE_FAILED',
+          written: false,
+          auto_apply_allowed: false,
+          human_approval_required: true,
+          action_authorized: false,
+          creation_accepted: false,
+        };
+        await emitPropApply(failObj, r => renderRejectionHuman('proposal-apply', r, { noWrap }).trimEnd());
+        return 1;
+      }
+      const dirCheck = await checkDirectoryChainNoSymlinks(path.dirname(targetPath));
+      if (!dirCheck.ok) {
+        const failObj = {
+          status: 'save_failed',
+          code: dirCheck.reason === 'symlink_ancestor' ? 'KDNA_IN_PLACE_SYMLINK_REFUSED' : 'KDNA_SAVE_FAILED',
+          detail: dirCheck,
+          written: false,
+          auto_apply_allowed: false,
+          human_approval_required: true,
+          action_authorized: false,
+          creation_accepted: false,
+        };
+        await emitPropApply(failObj, r => renderRejectionHuman('proposal-apply', r, { noWrap }).trimEnd());
+        return 1;
+      }
+      safeTargetPath = path.join(dirCheck.resolvedPath, targetLeaf);
+      let preStat = null;
+      try {
+        preStat = await fs.promises.lstat(safeTargetPath);
+      } catch (err) {
+        if (err?.code !== 'ENOENT') {
+          const failObj = {
+            status: 'save_failed',
+            code: 'KDNA_SAVE_FAILED',
+            written: false,
+            auto_apply_allowed: false,
+            human_approval_required: true,
+            action_authorized: false,
+            creation_accepted: false,
+          };
+          await emitPropApply(failObj, r => renderRejectionHuman('proposal-apply', r, { noWrap }).trimEnd());
+          return 1;
+        }
+      }
+      if (preStat && preStat.isSymbolicLink()) {
+        const failObj = {
+          status: 'save_failed',
+          code: 'KDNA_IN_PLACE_SYMLINK_REFUSED',
+          written: false,
+          auto_apply_allowed: false,
+          human_approval_required: true,
+          action_authorized: false,
+          creation_accepted: false,
+        };
+        await emitPropApply(failObj, r => renderRejectionHuman('proposal-apply', r, { noWrap }).trimEnd());
+        return 1;
+      }
+    }
+
+    const loadedDraft = await readJson(file);
+    if (loadedDraft.error) return loadedDraft.error;
+    const loadedProposal = await readJson(options['--proposal']);
+    if (loadedProposal.error) return loadedProposal.error;
+
+    const rawProposal = loadedProposal.value;
+    const checked = validateProposalEnvelope(rawProposal);
+    if (checked.status !== 'valid') {
+      await emitPropApply({
+        status: 'rejected',
+        ok: false,
+        written: false,
+        code: 'KDNA_PROPOSAL_INVALID',
+        diagnostics: checked.diagnostics,
+        auto_apply_allowed: false,
+        human_approval_required: true,
+        action_authorized: false,
+      }, r => renderRejectionHuman('proposal-apply', r, { noWrap }).trimEnd());
+      return 1;
+    }
+
+    const draftAssetId = loadedDraft.value?.asset?.id;
+    const draftNormId = normalizeAssetId(draftAssetId);
+    const propNormId = normalizeAssetId(rawProposal.base_asset.asset_id);
+    if (draftNormId !== propNormId) {
+      await emitPropApply({
+        status: 'rejected',
+        ok: false,
+        written: false,
+        code: 'KDNA_PROPOSAL_ASSET_MISMATCH',
+        diagnostics: [{
+          field: 'base_asset.asset_id',
+          code: 'proposal_asset_mismatch',
+          message: `Proposal base_asset.asset_id "${rawProposal.base_asset.asset_id}" (${propNormId}) does not match draft asset.id "${draftAssetId}" (${draftNormId}).`,
+        }],
+        auto_apply_allowed: false,
+        human_approval_required: true,
+        action_authorized: false,
+      }, r => renderRejectionHuman('proposal-apply', r, { noWrap }).trimEnd());
+      return 1;
+    }
+
+    let verifiedDigest = null;
+    if (options['--expected-digest'] !== undefined) {
+      if (rawProposal.base_asset.artifact_digest !== options['--expected-digest']) {
+        await emitPropApply({
+          status: 'rejected',
+          ok: false,
+          written: false,
+          code: 'KDNA_PROPOSAL_DIGEST_MISMATCH',
+          diagnostics: [{
+            field: 'base_asset.artifact_digest',
+            code: 'proposal_digest_mismatch',
+            message: `Proposal base_asset.artifact_digest "${rawProposal.base_asset.artifact_digest}" does not match --expected-digest "${options['--expected-digest']}".`,
+          }],
+          auto_apply_allowed: false,
+          human_approval_required: true,
+          action_authorized: false,
+        }, r => renderRejectionHuman('proposal-apply', r, { noWrap }).trimEnd());
+        return 1;
+      }
+      verifiedDigest = options['--expected-digest'];
+    }
+
+    if (options['--base-asset'] !== undefined) {
+      let baseBytes;
+      try {
+        baseBytes = await readAssetBytes(options['--base-asset'], assertActive);
+      } catch {
+        assertActive();
+        return unavailable('KDNA_ASSET_INPUT_INVALID', {
+          flag: '--base-asset',
+          value: options['--base-asset'],
+          reason: 'unreadable_or_not_regular_file',
+          hint: 'Pass a regular Container 0.6.0 .kdna file path to --base-asset (symlinks are refused).',
+        }, { human: propApplyHuman, commandName: 'proposal-apply', noWrap });
+      }
+      assertActive();
+      const actualDigest = 'sha256:' + createHash('sha256').update(baseBytes).digest('hex');
+      if (rawProposal.base_asset.artifact_digest !== actualDigest) {
+        await emitPropApply({
+          status: 'rejected',
+          ok: false,
+          written: false,
+          code: 'KDNA_PROPOSAL_DIGEST_MISMATCH',
+          diagnostics: [{
+            field: 'base_asset.artifact_digest',
+            code: 'proposal_base_asset_digest_mismatch',
+            message: `Proposal base_asset.artifact_digest "${rawProposal.base_asset.artifact_digest}" does not match --base-asset digest "${actualDigest}".`,
+          }],
+          auto_apply_allowed: false,
+          human_approval_required: true,
+          action_authorized: false,
+        }, r => renderRejectionHuman('proposal-apply', r, { noWrap }).trimEnd());
+        return 1;
+      }
+      const outerSummary = getProtect().readUnencryptedManifestSummary(baseBytes);
+      if (outerSummary?.asset?.asset_id && normalizeAssetId(outerSummary.asset.asset_id) !== propNormId) {
+        await emitPropApply({
+          status: 'rejected',
+          ok: false,
+          written: false,
+          code: 'KDNA_PROPOSAL_ASSET_MISMATCH',
+          diagnostics: [{
+            field: 'base_asset.asset_id',
+            code: 'proposal_base_asset_id_mismatch',
+            message: `Proposal base_asset.asset_id "${rawProposal.base_asset.asset_id}" does not match --base-asset asset_id "${outerSummary.asset.asset_id}".`,
+          }],
+          auto_apply_allowed: false,
+          human_approval_required: true,
+          action_authorized: false,
+        }, r => renderRejectionHuman('proposal-apply', r, { noWrap }).trimEnd());
+        return 1;
+      }
+      verifiedDigest = actualDigest;
+    }
+
+    let ctrlScan;
+    try {
+      ctrlScan = scanAndSanitizeProposalControlChars(rawProposal);
+    } catch (err) {
+      await emitPropApply({
+        status: 'rejected',
+        ok: false,
+        written: false,
+        code: 'KDNA_PROPOSAL_INVALID',
+        diagnostics: [{
+          field: err?.field || '',
+          code: err?.code || 'proposal_key_invalid',
+          message: err?.message || 'Proposal contains forbidden or colliding normalized keys.',
+        }],
+        auto_apply_allowed: false,
+        human_approval_required: true,
+        action_authorized: false,
+      }, r => renderRejectionHuman('proposal-apply', r, { noWrap }).trimEnd());
+      return 1;
+    }
+    const sanitizedProposal = ctrlScan.sanitized;
+    const highRisk = assessProposalHighRisk(sanitizedProposal);
+
+    const patched = applyDraftPatch(loadedDraft.value, sanitizedProposal, {
+      autoLineage,
+      dryRun,
+      allowShrink,
+      allowDropBrake,
+      ...(maxShrinkPct !== undefined ? { maxShrinkPct } : {}),
+    });
+
+    if (patched.status !== 'ready') {
+      if (patched.code === 'KDNA_PATCH_REGRESSION_GUARD') {
+        await emitPropApply({
+          status: 'error',
+          code: 'KDNA_PATCH_REGRESSION_GUARD',
+          written: false,
+          proposal_id: sanitizedProposal.proposal_id,
+          message: patched.message,
+          violations: patched.violations,
+          high_risk: highRisk,
+          sanitized_control_chars: ctrlScan.sanitized_control_chars,
+          ...(ctrlScan.sanitized_control_chars ? {
+            sanitized_control_char_count: ctrlScan.stripped_count,
+            sanitized_control_char_fields: ctrlScan.affected_fields,
+          } : {}),
+          ...(patched.shrink_audit ? { shrink_audit: patched.shrink_audit } : {}),
+          ...(patched.regression_overrides ? { regression_overrides: patched.regression_overrides } : {}),
+          auto_apply_allowed: false,
+          human_approval_required: true,
+          action_authorized: false,
+        });
+        return 1;
+      }
+      const rej = {
+        ...patched,
+        written: false,
+        proposal_id: sanitizedProposal.proposal_id,
+        sanitized_control_chars: ctrlScan.sanitized_control_chars,
+        auto_apply_allowed: false,
+        human_approval_required: true,
+        action_authorized: false,
+      };
+      await emitPropApply(rej, r => renderRejectionHuman('proposal-apply', r, { noWrap }).trimEnd());
+      return 1;
+    }
+
+    const diffPreview = buildProposalDraftDiffPreview(loadedDraft.value, patched.draft, sanitizedProposal);
+    const revisionGuidance = buildRevisionGuidance({
+      version: patched.draft?.asset?.version,
+      previousVersion: loadedDraft.value?.asset?.version ?? null,
+      lineage: patched.draft?.asset?.lineage,
+      command: 'draft-patch',
+    });
+
+    if (dryRun) {
+      await emitPropApply({
+        status: 'dry_run',
+        written: false,
+        format: DRAFT_FORMAT,
+        schema: PROPOSAL_SCHEMA,
+        proposal_id: sanitizedProposal.proposal_id,
+        base_asset: sanitizedProposal.base_asset,
+        ...(verifiedDigest ? { verified_digest: verifiedDigest } : {}),
+        sanitized_control_chars: ctrlScan.sanitized_control_chars,
+        ...(ctrlScan.sanitized_control_chars ? {
+          sanitized_control_char_count: ctrlScan.stripped_count,
+          sanitized_control_char_fields: ctrlScan.affected_fields,
+          control_char_warning: 'Hidden Unicode Bidi or Unicode Tag (U+E0000..U+E007F) characters were detected and stripped from proposal text.',
+        } : {}),
+        high_risk: highRisk,
+        diff_preview: diffPreview,
+        ...(patched.auto_lineage_added ? { auto_lineage_added: patched.auto_lineage_added } : {}),
+        ...(revisionGuidance ? { revision_guidance: revisionGuidance } : {}),
+        judgment_count: patched.draft.judgments.length,
+        changed_judgment_ids: patched.changed_judgment_ids,
+        affected_by_change: patched.affected_by_change,
+        shrink_audit: patched.shrink_audit,
+        field_changes: patched.field_changes ?? [],
+        ...(patched.regression_overrides ? { regression_overrides: patched.regression_overrides } : {}),
+        advisories: patched.advisories ?? [],
+        auto_apply_allowed: false,
+        human_approval_required: true,
+        action_authorized: false,
+      });
+      return 0;
+    }
+
+    if (highRisk.is_high_risk && !allowHighRisk) {
+      await emitPropApply({
+        status: 'error',
+        code: 'KDNA_PROPOSAL_HIGH_RISK_BLOCKED',
+        written: false,
+        schema: PROPOSAL_SCHEMA,
+        proposal_id: sanitizedProposal.proposal_id,
+        base_asset: sanitizedProposal.base_asset,
+        ...(verifiedDigest ? { verified_digest: verifiedDigest } : {}),
+        sanitized_control_chars: ctrlScan.sanitized_control_chars,
+        ...(ctrlScan.sanitized_control_chars ? {
+          sanitized_control_char_count: ctrlScan.stripped_count,
+          sanitized_control_char_fields: ctrlScan.affected_fields,
+          control_char_warning: 'Hidden Unicode Bidi or Unicode Tag (U+E0000..U+E007F) characters were detected and stripped from proposal text.',
+        } : {}),
+        high_risk: highRisk,
+        diff_preview: diffPreview,
+        message: `Refusing to apply high-risk proposal "${sanitizedProposal.proposal_id}" without --allow-high-risk (${highRisk.reasons.join(', ')}).`,
+        auto_apply_allowed: false,
+        human_approval_required: true,
+        action_authorized: false,
+      });
+      return 1;
+    }
+
+    const outBytes = Buffer.from(JSON.stringify(patched.draft, null, 2) + '\n', 'utf8');
+    let saved;
+    try {
+      const postDirCheck = await checkDirectoryChainNoSymlinks(path.dirname(targetPath));
+      if (!postDirCheck.ok) {
+        throw Object.assign(
+          new Error(postDirCheck.reason === 'symlink_ancestor' ? 'KDNA_IN_PLACE_SYMLINK_REFUSED' : 'KDNA_SAVE_FAILED'),
+          { code: postDirCheck.reason === 'symlink_ancestor' ? 'KDNA_IN_PLACE_SYMLINK_REFUSED' : 'KDNA_SAVE_FAILED' },
+        );
+      }
+      const verifiedWritePath = path.join(postDirCheck.resolvedPath, path.basename(targetPath));
+      if (safeTargetPath && verifiedWritePath !== safeTargetPath) {
+        throw Object.assign(new Error('KDNA_IN_PLACE_SYMLINK_REFUSED'), { code: 'KDNA_IN_PLACE_SYMLINK_REFUSED' });
+      }
+      saved = inPlace
+        ? await saveInPlaceAtomic(verifiedWritePath, outBytes, assertActive, { mode: 0o600 })
+        : await saveNewAsset(verifiedWritePath, outBytes, assertActive, { mode: 0o600 });
+    } catch (error) {
+      assertActive();
+      const errCode = error?.code === 'KDNA_IN_PLACE_SYMLINK_REFUSED'
+        ? 'KDNA_IN_PLACE_SYMLINK_REFUSED'
+        : (error.message === 'KDNA_OUTPUT_EXISTS' ? error.message : 'KDNA_SAVE_FAILED');
+      await emitPropApply({
+        status: 'save_failed',
+        code: errCode,
+        written: false,
+        auto_apply_allowed: false,
+        human_approval_required: true,
+        action_authorized: false,
+        creation_accepted: false,
+      }, r => renderRejectionHuman('proposal-apply', r, { noWrap }).trimEnd());
+      return 1;
+    }
+
+    await emitPropApply({
+      status: 'saved',
+      written: true,
+      format: DRAFT_FORMAT,
+      schema: PROPOSAL_SCHEMA,
+      proposal_id: sanitizedProposal.proposal_id,
+      base_asset: sanitizedProposal.base_asset,
+      ...(verifiedDigest ? { verified_digest: verifiedDigest } : {}),
+      ...(inPlace ? { in_place: true } : {}),
+      ...(patched.auto_lineage_added ? { auto_lineage_added: patched.auto_lineage_added } : {}),
+      ...(revisionGuidance ? { revision_guidance: revisionGuidance } : {}),
+      sanitized_control_chars: ctrlScan.sanitized_control_chars,
+      ...(ctrlScan.sanitized_control_chars ? {
+        sanitized_control_char_count: ctrlScan.stripped_count,
+        sanitized_control_char_fields: ctrlScan.affected_fields,
+        control_char_warning: 'Hidden Unicode Bidi or Unicode Tag (U+E0000..U+E007F) characters were detected and stripped from proposal text.',
+      } : {}),
+      high_risk: highRisk,
+      high_risk_override: highRisk.is_high_risk && allowHighRisk,
+      diff_preview: diffPreview,
+      output: { file: targetPath, bytes: outBytes.length, sha256: createHash('sha256').update(outBytes).digest('hex'), cleanup: saved.cleanup },
+      judgment_count: patched.draft.judgments.length,
+      changed_judgment_ids: patched.changed_judgment_ids,
+      affected_by_change: patched.affected_by_change,
+      shrink_audit: patched.shrink_audit,
+      field_changes: patched.field_changes ?? [],
+      ...(patched.regression_overrides ? { regression_overrides: patched.regression_overrides } : {}),
+      advisories: patched.advisories,
+      auto_apply_allowed: false,
+      human_approval_required: true,
       action_authorized: false,
       creation_accepted: false,
     });

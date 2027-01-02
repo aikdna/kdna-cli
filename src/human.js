@@ -723,6 +723,18 @@ const ERROR_CODES = Object.freeze({
     summary: '`kdna.proposal/1.0.0` `base_asset` does not match the target `kdna.draft/1` asset identity (`asset_id` / `asset_uid`).',
     next: 'Apply the proposal only to a draft matching `base_asset.asset_id` and `base_asset.asset_uid`.',
   },
+  KDNA_PROPOSAL_DIGEST_MISMATCH: {
+    category: 'sidecar',
+    exit_code: 1,
+    summary: '`kdna.proposal/1.0.0` `base_asset.artifact_digest` does not match the expected digest (`--expected-digest` or `--base-asset`).',
+    next: 'Re-generate the proposal against the current baseline `.kdna` file or verify the supplied `--expected-digest` / `--base-asset`.',
+  },
+  KDNA_PROPOSAL_HIGH_RISK_BLOCKED: {
+    category: 'sidecar',
+    exit_code: 1,
+    summary: '`kdna proposal-apply --apply` blocked a high-risk proposal (remove/withdraw, multiple operations, or brake field edits: boundaries/exceptions/misuse/conflict/qualify/calibration); no files were modified.',
+    next: 'Inspect the dry-run diff preview carefully, then re-run with `--apply --allow-high-risk` (plus `--allow-drop-brake` / `--allow-shrink` if regression guards also trigger).',
+  },
   KDNA_PULL_INSECURE_TRANSPORT: {
     category: 'io',
     exit_code: 1,
@@ -4347,6 +4359,88 @@ function renderProposalPack(result, options = {}) {
   return `Packed ${result.proposal_count ?? files.length} kdna.proposal/1.0.0 envelope(s) (mode 0600, agent_suggested) -> ${files.join(', ')}`;
 }
 
+const HUMAN_PROPOSAL_CTRL_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\u{E0000}-\u{E007F}]/gu;
+function cleanProposalHumanText(val) {
+  return String(val ?? '').replace(HUMAN_PROPOSAL_CTRL_RE, '');
+}
+
+function renderProposalApply(result, options = {}) {
+  const wrapOpts = { noWrap: options?.noWrap === true };
+  if (isObject(result) && result.code === 'KDNA_PROPOSAL_HIGH_RISK_BLOCKED') {
+    const reasons = Array.isArray(result.high_risk?.reasons) ? result.high_risk.reasons : [];
+    const lines = [
+      `proposal-apply: BLOCKED KDNA_PROPOSAL_HIGH_RISK_BLOCKED (no files written, proposal=${cleanProposalHumanText(result.proposal_id ?? '?')})`,
+    ];
+    if (reasons.length > 0) {
+      lines.push(wrap(`  High-risk brakes triggered: ${reasons.map(cleanProposalHumanText).join(', ')}`, '  ', WIDTH, wrapOpts));
+    }
+    if (result.sanitized_control_chars === true) {
+      lines.push(wrap('  WARNING: Unicode Bidi/Tag control characters were detected and stripped from proposal preview text.', '  ', WIDTH, wrapOpts));
+    }
+    lines.push(wrap('Next: ' + nextStep('KDNA_PROPOSAL_HIGH_RISK_BLOCKED', 'proposal-apply'), '', WIDTH, wrapOpts));
+    return lines.join('\n');
+  }
+  if (isObject(result) && result.code === 'KDNA_PATCH_REGRESSION_GUARD') {
+    const lines = [
+      'proposal-apply: BLOCKED KDNA_PATCH_REGRESSION_GUARD (no files written)',
+    ];
+    if (typeof result.message === 'string' && result.message) {
+      lines.push(wrap(cleanProposalHumanText(result.message), '  ', WIDTH, wrapOpts));
+    }
+    for (const v of (Array.isArray(result.violations) ? result.violations : [])) {
+      lines.push(wrap(formatPatchGuardViolation(v), '  ', WIDTH, wrapOpts));
+    }
+    lines.push(wrap('Next: ' + nextStep('KDNA_PATCH_REGRESSION_GUARD', 'proposal-apply'), '', WIDTH, wrapOpts));
+    return lines.join('\n');
+  }
+  if (!isObject(result) || (result.status !== 'saved' && result.status !== 'dry_run')) {
+    return renderRejection('proposal-apply', result, options).trimEnd();
+  }
+  const changed = Array.isArray(result.changed_judgment_ids) ? result.changed_judgment_ids.map(cleanProposalHumanText) : [];
+  const pid = cleanProposalHumanText(result.proposal_id ?? '?');
+  const risk = result.high_risk ?? {};
+  const riskTag = risk.is_high_risk ? `, risk=high (${(risk.reasons ?? []).join(', ')})` : ', risk=standard';
+  const linTag = result.auto_lineage_added
+    ? `, auto_lineage=${cleanProposalHumanText(result.auto_lineage_added.source_asset_id)}@${cleanProposalHumanText(result.auto_lineage_added.source_version)}`
+    : '';
+  const lines = result.status === 'dry_run'
+    ? [
+        `Proposal apply [DRY RUN] (${pid}, written=false, ${pluralJudgments(result.judgment_count ?? 0)}, changed=${changed.length}${riskTag}${linTag})`,
+      ]
+    : [
+        `Applied proposal ${pid} (${pluralJudgments(result.judgment_count ?? 0)}, changed=${changed.length}${result.in_place ? ', in-place' : ''}${riskTag}${linTag}) -> ${cleanProposalHumanText(result.output?.file ?? '?')}`,
+      ];
+  if (result.sanitized_control_chars === true) {
+    const fields = Array.isArray(result.sanitized_control_char_fields) ? result.sanitized_control_char_fields.join(', ') : '';
+    lines.push(wrap(`  WARNING: Stripped ${result.sanitized_control_char_count ?? 1} hidden Unicode Bidi/Tag character(s)${fields ? ` in [${cleanProposalHumanText(fields)}]` : ''}.`, '  ', WIDTH, wrapOpts));
+  }
+  if (result.verified_digest) {
+    lines.push(`  Digest verified: ${cleanProposalHumanText(result.verified_digest)}`);
+  }
+  if (Array.isArray(result.diff_preview) && result.diff_preview.length > 0) {
+    lines.push(`  Diff preview (${result.diff_preview.length} operation(s)):`);
+    for (const opDiff of result.diff_preview) {
+      lines.push(`  - [${cleanProposalHumanText(opDiff.op).toUpperCase()}] ${cleanProposalHumanText(opDiff.target_id)}`);
+      for (const f of (Array.isArray(opDiff.fields) ? opDiff.fields : [])) {
+        lines.push(`      [${cleanProposalHumanText(f.kind)}] ${cleanProposalHumanText(f.field)}`);
+        if (f.before !== null && f.before !== undefined) {
+          lines.push(wrap(`        - ${cleanProposalHumanText(f.before)}`, '        ', WIDTH, wrapOpts));
+        }
+        if (f.after !== null && f.after !== undefined) {
+          lines.push(wrap(`        + ${cleanProposalHumanText(f.after)}`, '        ', WIDTH, wrapOpts));
+        }
+      }
+    }
+  }
+  if (result.status === 'dry_run') {
+    const applyHint = risk.is_high_risk
+      ? 'No files were written (default --dry-run). Re-run with `--apply --allow-high-risk (--output <next.draft.json> | --in-place)` after reviewing.'
+      : 'No files were written (default --dry-run). Re-run with `--apply (--output <next.draft.json> | --in-place)` to apply.';
+    lines.push(wrap(`  ${applyHint}`, '  ', WIDTH, wrapOpts));
+  }
+  return lines.join('\n');
+}
+
 function renderPropose(result, options = {}) {
   if (!isObject(result) || result.status !== 'saved') {
     return renderRejection('propose', result, options).trimEnd();
@@ -4623,6 +4717,7 @@ function renderActivateHuman(result, options) { return safe(r => renderActivate(
 function renderAttributionCheckHuman(result, options) { return safe(r => renderAttributionCheck(r, options), result, 'attribution-check'); }
 function renderProposalCheckHuman(result, options) { return safe(r => renderProposalCheck(r, options), result, 'proposal-check'); }
 function renderProposalPackHuman(result, options) { return safe(r => renderProposalPack(r, options), result, 'proposal-pack'); }
+function renderProposalApplyHuman(result, options) { return safe(r => renderProposalApply(r, options), result, 'proposal-apply'); }
 function renderProposeHuman(result, options) { return safe(r => renderPropose(r, options), result, 'propose'); }
 function renderPullHuman(result, options) { return safe(r => renderPull(r, options), result, 'pull'); }
 function renderHubManifestHuman(result, options) { return safe(r => renderHubManifest(r, options), result, 'hub-manifest'); }
@@ -4656,6 +4751,7 @@ module.exports = {
   renderAttributionCheckHuman,
   renderProposalCheckHuman,
   renderProposalPackHuman,
+  renderProposalApplyHuman,
   renderProposeHuman,
   renderPullHuman,
   renderHubManifestHuman,

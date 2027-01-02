@@ -387,24 +387,50 @@ async function checkDirectoryChainNoSymlinks(targetDir, { platform = process.pla
     return { ok: false, reason: 'invalid_path', path: targetDir };
   }
   const p = pathModuleFor(platform);
-  let resolved;
-  try {
-    resolved = normalizePathForPlatform(targetDir, platform);
-  } catch {
-    return { ok: false, reason: 'invalid_path', path: targetDir };
+  const rawInput = platform === 'win32' ? targetDir.replace(/\//g, '\\') : targetDir;
+  let parsedRoot;
+  let rawSegments;
+  if (p.isAbsolute(rawInput)) {
+    parsedRoot = p.parse(rawInput).root;
+    rawSegments = rawInput.slice(parsedRoot.length).split(p.sep).filter(Boolean);
+  } else {
+    const cwdRaw = platform === 'win32' ? process.cwd().replace(/\//g, '\\') : process.cwd();
+    parsedRoot = p.parse(cwdRaw).root;
+    const cwdSegments = cwdRaw.slice(parsedRoot.length).split(p.sep).filter(Boolean);
+    const relSegments = rawInput.split(p.sep).filter(Boolean);
+    rawSegments = [...cwdSegments, ...relSegments];
   }
-  const parsed = p.parse(resolved);
-  const rel = resolved.slice(parsed.root.length);
-  const segments = rel.split(p.sep).filter(Boolean);
-  let cursor = parsed.root;
-  for (const seg of segments) {
-    cursor = p.join(cursor, seg);
+
+  // Walk EVERY raw segment BEFORE collapsing `..` so `sym-to-sub/../sibling`
+  // hits `lstat(sym-to-sub)` and fails closed instead of being lexically collapsed.
+  const stack = [];
+  let seenMissing = false;
+  for (const seg of rawSegments) {
+    if (seg === '.') continue;
+    if (seg === '..') {
+      if (seenMissing) {
+        return {
+          ok: false,
+          reason: 'invalid_path',
+          path: p.join(parsedRoot, ...stack, '..'),
+        };
+      }
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+    if (seenMissing) {
+      stack.push(seg);
+      continue;
+    }
+    const cursor = p.join(parsedRoot, ...stack, seg);
     let st;
     try {
       st = await fsPromises.lstat(cursor);
     } catch (err) {
       if (err && err.code === 'ENOENT') {
-        return { ok: true };
+        seenMissing = true;
+        stack.push(seg);
+        continue;
       }
       return { ok: false, reason: 'stat_failed', path: cursor };
     }
@@ -412,7 +438,18 @@ async function checkDirectoryChainNoSymlinks(targetDir, { platform = process.pla
       if (platform === 'darwin' && DARWIN_SYSTEM_SYMLINKS.has(cursor)) {
         try {
           const linkTarget = await fsPromises.readlink(cursor);
-          if (linkTarget === DARWIN_SYSTEM_SYMLINKS.get(cursor)) continue;
+          if (linkTarget === DARWIN_SYSTEM_SYMLINKS.get(cursor)) {
+            stack.length = 0;
+            for (const targetSeg of linkTarget.split('/').filter(Boolean)) {
+              const targetCursor = p.join(parsedRoot, ...stack, targetSeg);
+              const targetStat = await fsPromises.lstat(targetCursor);
+              if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
+                return { ok: false, reason: 'symlink_ancestor', path: cursor };
+              }
+              stack.push(targetSeg);
+            }
+            continue;
+          }
         } catch { /* fall through to refuse */ }
       }
       return { ok: false, reason: 'symlink_ancestor', path: cursor };
@@ -420,20 +457,28 @@ async function checkDirectoryChainNoSymlinks(targetDir, { platform = process.pla
     if (!st.isDirectory()) {
       return { ok: false, reason: 'not_directory', path: cursor };
     }
+    stack.push(seg);
   }
-  return { ok: true };
+  return { ok: true, resolvedPath: p.join(parsedRoot, ...stack) };
 }
 
 async function saveInPlaceAtomic(file, bytes, assertActive = () => {}, options = {}) {
-  if (!isValidPathString(file)) throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED' });
+  if (!isValidPathString(file) || file.endsWith('/') || file.endsWith('\\')) {
+    throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED' });
+  }
+  const leafName = path.basename(file);
+  if (!leafName || leafName === '.' || leafName === '..') {
+    throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED' });
+  }
   assertActive();
   const dirCheck = await checkDirectoryChainNoSymlinks(path.dirname(file));
   if (!dirCheck.ok) {
     throw Object.assign(new Error('KDNA_IN_PLACE_SYMLINK_REFUSED'), { code: 'KDNA_IN_PLACE_SYMLINK_REFUSED', detail: dirCheck });
   }
+  const safeFile = path.join(dirCheck.resolvedPath, leafName);
   let preStat;
   try {
-    preStat = await fs.lstat(file);
+    preStat = await fs.lstat(safeFile);
   } catch {
     throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED', reason: 'target_missing_or_unreadable' });
   }
@@ -445,7 +490,7 @@ async function saveInPlaceAtomic(file, bytes, assertActive = () => {}, options =
   }
   const mode = Number.isInteger(options?.mode) ? options.mode : 0o600;
   const stageMode = process.platform === 'win32' ? (mode | 0o200) : mode;
-  const temporary = path.join(path.dirname(file), '.kdna-inplace-' + randomUUID());
+  const temporary = path.join(dirCheck.resolvedPath, '.kdna-inplace-' + randomUUID());
   let handle = null;
   let owned = false;
   let replaced = false;
@@ -458,24 +503,24 @@ async function saveInPlaceAtomic(file, bytes, assertActive = () => {}, options =
     await handle.close();
     handle = null;
     assertActive();
-    const recheck = await fs.lstat(file);
+    const recheck = await fs.lstat(safeFile);
     if (recheck.isSymbolicLink() || !recheck.isFile()) {
       throw Object.assign(new Error('KDNA_IN_PLACE_SYMLINK_REFUSED'), { code: 'KDNA_IN_PLACE_SYMLINK_REFUSED', reason: 'target_changed_to_symlink' });
     }
     try {
-      await fs.rename(temporary, file);
+      await fs.rename(temporary, safeFile);
       replaced = true;
     } catch (renameErr) {
       if (process.platform === 'win32' && ['EEXIST', 'EPERM', 'EBUSY', 'EACCES'].includes(renameErr?.code)) {
-        const backup = path.join(path.dirname(file), '.kdna-inplace-bak-' + randomUUID());
-        await fs.chmod(file, 0o600).catch(() => undefined);
-        await fs.rename(file, backup);
+        const backup = path.join(dirCheck.resolvedPath, '.kdna-inplace-bak-' + randomUUID());
+        await fs.chmod(safeFile, 0o600).catch(() => undefined);
+        await fs.rename(safeFile, backup);
         try {
-          await fs.rename(temporary, file);
+          await fs.rename(temporary, safeFile);
           replaced = true;
           await fs.unlink(backup).catch(() => undefined);
         } catch (swapErr) {
-          await fs.rename(backup, file).catch(() => undefined);
+          await fs.rename(backup, safeFile).catch(() => undefined);
           throw swapErr;
         }
       } else {
@@ -483,7 +528,7 @@ async function saveInPlaceAtomic(file, bytes, assertActive = () => {}, options =
       }
     }
     if (process.platform === 'win32' && stageMode !== mode) {
-      await fs.chmod(file, mode).catch(() => undefined);
+      await fs.chmod(safeFile, mode).catch(() => undefined);
     }
   } catch (error) {
     if (error?.code === 'KDNA_IN_PLACE_SYMLINK_REFUSED') throw error;
@@ -505,10 +550,13 @@ async function appendReceiptLine(filePath, lineUtf8, assertActive = () => {}, de
   if (!isValidPathString(filePath) || filePath.endsWith('/') || filePath.endsWith('\\')) {
     throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED', reason: 'invalid_receipt_path' });
   }
-  const normalized = normalizePathForPlatform(filePath, platform);
   const p = pathModuleFor(platform);
-  const parentDir = p.dirname(normalized);
-  const preDirCheck = await checkDirectoryChainNoSymlinks(parentDir, { platform, fsPromises });
+  const rawPath = platform === 'win32' ? filePath.replace(/\//g, '\\') : filePath;
+  const leafName = p.basename(rawPath);
+  if (!leafName || leafName === '.' || leafName === '..') {
+    throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED', reason: 'invalid_receipt_path' });
+  }
+  const preDirCheck = await checkDirectoryChainNoSymlinks(p.dirname(rawPath), { platform, fsPromises });
   if (!preDirCheck.ok) {
     if (preDirCheck.reason === 'symlink_ancestor') {
       throw Object.assign(new Error('KDNA_RECEIPT_SYMLINK_REFUSED'), {
@@ -519,6 +567,8 @@ async function appendReceiptLine(filePath, lineUtf8, assertActive = () => {}, de
     }
     throw Object.assign(new Error('KDNA_SAVE_FAILED'), { code: 'KDNA_SAVE_FAILED', detail: preDirCheck });
   }
+  const parentDir = preDirCheck.resolvedPath;
+  const normalized = p.join(parentDir, leafName);
   try {
     await fsPromises.mkdir(parentDir, { recursive: true, mode: 0o700 });
   } catch (err) {

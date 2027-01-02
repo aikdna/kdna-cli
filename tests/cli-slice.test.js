@@ -47,7 +47,7 @@ function session(makeRequest, args=[]) {
  });
 }
 test('exact package/source record retains the public tuple and same Core module identity',()=>{
- assert.equal(pkg.version,'0.50.0');assert.equal(pkg.dependencies['@aikdna/kdna-core'],'0.39.3');assert.equal(pkg.dependencies['@aikdna/kdna-read'],'0.16.0');
+ assert.equal(pkg.version,'0.51.0');assert.equal(pkg.dependencies['@aikdna/kdna-core'],'0.39.3');assert.equal(pkg.dependencies['@aikdna/kdna-read'],'0.16.0');
  assert.equal(binding.tuple.read,'kdna.read/0.7.0-candidate');assert.equal(binding.tuple.container,'0.6.0');
  assert.deepEqual(binding.route_contracts, [
   {
